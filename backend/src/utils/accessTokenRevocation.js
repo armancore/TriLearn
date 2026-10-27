@@ -67,12 +67,15 @@ const getRequestAccessToken = (/** @type {Pick<import("express").Request, "heade
   return typeof cookieToken === 'string' && cookieToken.trim() ? cookieToken.trim() : null
 }
 
+// Access tokens live for minutes; no revocation record needs to outlive a day.
+const MAX_REVOCATION_TTL_SECONDS = 24 * 60 * 60
+
 const getRemainingTtlSeconds = (/** @type {unknown} */ exp) => {
   if (typeof exp !== "number" || !Number.isFinite(exp)) {
     return 0
   }
 
-  return Math.max(0, exp - Math.floor(Date.now() / 1000))
+  return Math.min(MAX_REVOCATION_TTL_SECONDS, Math.max(0, exp - Math.floor(Date.now() / 1000)))
 }
 
 const createRevocationUnavailableError = () => Object.assign(
@@ -109,12 +112,32 @@ const revokeAccessTokenPayload = async (/** @type {{jti?: string, exp?: number} 
   }
 }
 
+// Only tokens this server signed may create revocation records: an unverified
+// token would let any caller choose the Redis key and its lifetime.
+const verifyAccessTokenForRevocation = (/** @type {string} */ token) => {
+  const accessSecret = process.env.JWT_ACCESS_SECRET
+  if (!accessSecret) {
+    return null
+  }
+
+  try {
+    const payload = jwt.verify(token, accessSecret)
+    return typeof payload === 'object' && payload?.type === 'access' ? payload : null
+  } catch {
+    return null
+  }
+}
+
 const revokeAccessToken = async (/** @type {string | null} */ token, /** @type {{ throwOnFailure?: boolean | undefined; } | undefined} */ options) => {
   if (!token) {
     return false
   }
 
-  const payload = jwt.decode(token)
+  const payload = verifyAccessTokenForRevocation(token)
+  if (!payload) {
+    return false
+  }
+
   return revokeAccessTokenPayload(payload, options)
 }
 
