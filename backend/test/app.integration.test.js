@@ -305,6 +305,60 @@ test('validateMobileClient rejects mobile app versions below MIN_MOBILE_VERSION'
   }
 })
 
+test('mobile logout still reaches the handler after MIN_MOBILE_VERSION is raised', async () => {
+  const originalMinMobileVersion = process.env.MIN_MOBILE_VERSION
+  process.env.MIN_MOBILE_VERSION = '2.0.0'
+
+  try {
+    const authRoutesPath = require.resolve('../src/routes/auth.routes')
+    const authControllerPath = require.resolve('../src/controllers/auth.controller')
+    const previousRoutes = require.cache[authRoutesPath]
+    const previousController = require.cache[authControllerPath]
+    let logoutCalls = 0
+    const stub = (_req, res) => res.json({ ok: true })
+    const controller = new Proxy({}, {
+      get: (_target, name) => name === 'logout'
+        ? (_req, res) => { logoutCalls += 1; res.json({ loggedOut: true }) }
+        : stub
+    })
+    require.cache[authControllerPath] = { id: authControllerPath, filename: authControllerPath, loaded: true, exports: controller }
+    delete require.cache[authRoutesPath]
+
+    try {
+      const authRoutes = require('../src/routes/auth.routes')
+      const testApp = express()
+      testApp.use(express.json())
+      testApp.use('/auth', authRoutes)
+
+      const logoutResponse = await request(testApp)
+        .post('/auth/logout/mobile')
+        .set('X-Client-Type', 'mobile')
+        .set('X-App-Version', '1.0.0')
+        .send({ refreshToken: 'token' })
+      assert.equal(logoutResponse.status, 200)
+      assert.equal(logoutCalls, 1)
+
+      const refreshResponse = await request(testApp)
+        .post('/auth/refresh/mobile')
+        .set('X-Client-Type', 'mobile')
+        .set('X-App-Version', '1.0.0')
+        .send({ refreshToken: 'token' })
+      assert.equal(refreshResponse.status, 426)
+    } finally {
+      if (previousRoutes) require.cache[authRoutesPath] = previousRoutes
+      else delete require.cache[authRoutesPath]
+      if (previousController) require.cache[authControllerPath] = previousController
+      else delete require.cache[authControllerPath]
+    }
+  } finally {
+    if (originalMinMobileVersion === undefined) {
+      delete process.env.MIN_MOBILE_VERSION
+    } else {
+      process.env.MIN_MOBILE_VERSION = originalMinMobileVersion
+    }
+  }
+})
+
 test('validateMobileClient records valid mobile app versions on the request logger', async () => {
   const logContext = []
   const testApp = express()

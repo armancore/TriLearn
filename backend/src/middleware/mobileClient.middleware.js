@@ -41,7 +41,7 @@ const hasMobileClientHeaders = (/** @type {import('express').Request} */ req) =>
   return SEMVER_PATTERN.test(clientVersion) && SEMVER_PATTERN.test(appVersion)
 }
 
-const validateMobileClient = (/** @type {import('express').Request} */ req, /** @type {import('express').Response} */ res, /** @type {import('express').NextFunction} */ next) => {
+const createMobileClientValidator = ({ enforceMinimumVersion }) => (/** @type {import('express').Request} */ req, /** @type {import('express').Response} */ res, /** @type {import('express').NextFunction} */ next) => {
   const clientType = String(req.get('x-client-type') || '').trim().toLowerCase()
   const appVersion = String(req.get('x-app-version') || '').trim()
 
@@ -52,6 +52,10 @@ const validateMobileClient = (/** @type {import('express').Request} */ req, /** 
   req.mobileAppVersion = appVersion
   if (req.logger && typeof req.logger.child === 'function') {
     req.logger = req.logger.child({ mobileAppVersion: appVersion })
+  }
+
+  if (!enforceMinimumVersion) {
+    return next()
   }
 
   const minVersion = getMinimumMobileVersion()
@@ -68,9 +72,16 @@ const validateMobileClient = (/** @type {import('express').Request} */ req, /** 
   return next()
 }
 
+const validateMobileClient = createMobileClientValidator({ enforceMinimumVersion: true })
+
+// For routes that only end a session (logout): an outdated app must still be
+// able to revoke its credentials, so the minimum-version gate is skipped.
+const validateMobileClientHeaders = createMobileClientValidator({ enforceMinimumVersion: false })
+
 module.exports = {
   SEMVER_PATTERN,
   compareSemver,
   hasMobileClientHeaders,
-  validateMobileClient
+  validateMobileClient,
+  validateMobileClientHeaders
 }

@@ -34,7 +34,7 @@ const {
 } = require('../middleware/rateLimit.middleware')
 const { uploadImage, validateUploadedImage } = require('../middleware/upload.middleware')
 const { validate } = require('../middleware/validate.middleware')
-const { validateMobileClient } = require('../middleware/mobileClient.middleware')
+const { validateMobileClient, validateMobileClientHeaders } = require('../middleware/mobileClient.middleware')
 const { attachCsrfCookie } = require('../middleware/csrf.middleware')
 const { schemas } = require('../validators/schemas')
 
@@ -86,7 +86,7 @@ router.post('/refresh', refreshLimiter, refresh)
  */
 router.post('/refresh/mobile', validateMobileClient, refreshLimiter, refreshMobile)
 router.post('/logout', logoutLimiter, logout)
-router.post('/logout/mobile', validateMobileClient, logoutLimiter, logout)
+router.post('/logout/mobile', validateMobileClientHeaders, logoutLimiter, logout)
 router.post('/logout-all', logoutLimiter, protect, logoutAll)
 router.get('/me', protect, getMe)
 router.get('/activity', protect, getActivity)

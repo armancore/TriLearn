@@ -173,7 +173,10 @@ test('journey: student signs in and loads their profile', async () => {
     '../middleware/rateLimit.middleware': noOpRateLimits,
     '../middleware/upload.middleware': uploadMiddleware,
     '../middleware/validate.middleware': noOpValidate,
-    '../middleware/mobileClient.middleware': { validateMobileClient: (_req, _res, next) => next() },
+    '../middleware/mobileClient.middleware': {
+      validateMobileClient: (_req, _res, next) => next(),
+      validateMobileClientHeaders: (_req, _res, next) => next()
+    },
     '../validators/schemas': { schemas }
   })
   const app = mountJsonRoute('/api/v1/auth', authRoutes)
