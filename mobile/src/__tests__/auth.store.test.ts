@@ -83,6 +83,20 @@ describe('auth store persistence', () => {
     );
   });
 
+  it('recovers to a signed-out, hydrated state when the stored session is corrupt', async () => {
+    useAuthStore.setState({ user: testUser, refreshToken: 'stale-refresh', isHydrated: false });
+    (SecureStore.getItemAsync as jest.Mock).mockImplementationOnce(async () => '{not valid json');
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await useAuthStore.persist.rehydrate();
+
+    const state = useAuthStore.getState();
+    expect(state.isHydrated).toBe(true);
+    expect(state.user).toBeNull();
+    expect(state.refreshToken).toBeNull();
+    warn.mockRestore();
+  });
+
   it('keeps access tokens out of the SecureStore persistence payload', async () => {
     useAuthStore.getState().setSession({
       user: testUser,

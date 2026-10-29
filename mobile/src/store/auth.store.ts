@@ -117,10 +117,17 @@ export const useAuthStore = create<AuthState>()(
         pushToken: state.pushToken,
       }),
       onRehydrateStorage: () => (state, error) => {
-        if (error) {
+        if (error || !state) {
+          // Zustand passes no state when the stored session cannot be read
+          // (e.g. corrupt JSON). Recover through the live store to a signed-out
+          // session, which also overwrites the unreadable value.
           console.warn('Failed to hydrate auth session', error);
+          const store = useAuthStore.getState();
+          store.clearSession();
+          store.setHydrated(true);
+          return;
         }
-        state?.setHydrated(true);
+        state.setHydrated(true);
       },
     },
   ),
