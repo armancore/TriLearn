@@ -42,7 +42,9 @@ const getRefreshStorageScope = () => {
 }
 const REFRESH_STORAGE_SCOPE = getRefreshStorageScope()
 const REFRESH_COOLDOWN_STORAGE_KEY = `trilearn.auth.refresh.${REFRESH_STORAGE_SCOPE}.cooldownUntil`
-const REFRESH_LOCK_STORAGE_KEY = `trilearn.auth.refresh.${REFRESH_STORAGE_SCOPE}.lock`
+// The fallback lock must be shared by every tab of the origin: all tabs send the
+// same refresh cookie, so a per-tab key would let them rotate it concurrently.
+export const REFRESH_LOCK_STORAGE_KEY = 'trilearn.auth.refresh.lock'
 const CSRF_COOKIE_NAME = 'csrfToken'
 const CSRF_HEADER_NAME = 'X-CSRF-Token'
 const CSRF_SAFE_METHODS = new Set(['get', 'head', 'options'])

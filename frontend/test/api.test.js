@@ -299,4 +299,23 @@ describe('api auth persistence', () => {
     expect(requestConfig.headers.Authorization).toBeUndefined()
     expect(refreshClient.post).not.toHaveBeenCalled()
   })
+
+  it('uses one refresh lock key for every tab, whatever its session scope', async () => {
+    const loadLockKey = async () => {
+      vi.resetModules()
+      vi.doMock('axios', () => ({
+        default: { create: vi.fn(() => createAxiosClient()) }
+      }))
+      const { REFRESH_LOCK_STORAGE_KEY } = await import('../src/utils/api')
+      return REFRESH_LOCK_STORAGE_KEY
+    }
+
+    window.sessionStorage.setItem('trilearn.auth.refresh.scope', 'tab-a')
+    const tabAKey = await loadLockKey()
+    window.sessionStorage.setItem('trilearn.auth.refresh.scope', 'tab-b')
+    const tabBKey = await loadLockKey()
+
+    expect(tabAKey).toBe(tabBKey)
+    expect(tabAKey).not.toContain('tab-a')
+  })
 })
