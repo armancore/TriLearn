@@ -41,7 +41,7 @@ const hasMobileClientHeaders = (/** @type {import('express').Request} */ req) =>
   return SEMVER_PATTERN.test(clientVersion) && SEMVER_PATTERN.test(appVersion)
 }
 
-const createMobileClientValidator = ({ enforceMinimumVersion }) => (/** @type {import('express').Request} */ req, /** @type {import('express').Response} */ res, /** @type {import('express').NextFunction} */ next) => {
+const createMobileClientValidator = (/** @type {{ enforceMinimumVersion: boolean }} */ { enforceMinimumVersion }) => (/** @type {import('express').Request} */ req, /** @type {import('express').Response} */ res, /** @type {import('express').NextFunction} */ next) => {
   const clientType = String(req.get('x-client-type') || '').trim().toLowerCase()
   const appVersion = String(req.get('x-app-version') || '').trim()
 
