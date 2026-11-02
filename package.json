@@ -9,7 +9,7 @@
   "lint-staged": {
     "backend/src/**/*.{js,jsx}": "npm --prefix backend run lint:staged --",
     "frontend/src/**/*.{js,jsx}": "npm --prefix frontend run lint:staged --",
-    "mobile/src/**/*.{ts,tsx}": "npm --prefix mobile run lint:staged --"
+    "mobile/{src,app}/**/*.{ts,tsx}": "npm --prefix mobile run lint:staged --"
   },
   "devDependencies": {
     "husky": "^9.1.7",
