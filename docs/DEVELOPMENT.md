@@ -73,4 +73,4 @@ where `flooredTimestamp = Math.floor(Date.now() / 30000)`. The backend accepts t
 
 This is a shared app-build secret, not a per-device secret. Rotation requires
 a coordinated backend and mobile app rollout; see
-[ADR 0003](docs/adr/0003-mobile-client-shared-secret.md).
+[ADR 0003](adr/0003-mobile-client-shared-secret.md).

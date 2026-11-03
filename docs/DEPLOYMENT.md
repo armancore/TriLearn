@@ -4,7 +4,7 @@
 
 - Set `NODE_ENV=production`
 - Provide a production `DATABASE_URL`
-- Generate real backend secrets with [backend/scripts/gen-env.sh](backend/scripts/gen-env.sh), then replace any local connection strings with production values
+- Generate real backend secrets with [backend/scripts/gen-env.sh](../backend/scripts/gen-env.sh), then replace any local connection strings with production values
 - Run `npm run prisma:migrate:deploy` and `npm run backfill:uploaded-files` before starting the app
 - Expose `GET /health` for container and platform health checks, and set `HEALTHCHECK_KEY` for public load balancers
 - Configure `SENTRY_DSN` or an equivalent external error alerting service
@@ -155,13 +155,13 @@ X-Forwarded-Proto: https
 
 The backend uses that header when deciding whether refresh cookies can use
 `Secure` and `SameSite=None` for cross-origin browser refresh. See
-[ADR 0001](docs/adr/0001-auth-token-transport.md).
+[ADR 0001](adr/0001-auth-token-transport.md).
 
 ## Mobile client version enforcement
 
 Mobile requests include `X-Client-Version` and `X-App-Version` headers on
 every API request. The backend validates mobile versions in
-[mobileClient.middleware.js](backend/src/middleware/mobileClient.middleware.js).
+[mobileClient.middleware.js](../backend/src/middleware/mobileClient.middleware.js).
 
 Set the minimum supported app version with:
 
@@ -328,13 +328,13 @@ The response for `text/html` should include `Content-Security-Policy`.
 
 ## Docker
 
-The backend includes [backend/Dockerfile](backend/Dockerfile) for containerized deployment.
+The backend includes [backend/Dockerfile](../backend/Dockerfile) for containerized deployment.
 
-Use [docker-compose.prod.yml](docker-compose.prod.yml) for production compose
+Use [docker-compose.prod.yml](../docker-compose.prod.yml) for production compose
 deployments. It builds the backend image and runs it without mounting the source
 directory. The production compose file explicitly targets the final Dockerfile
 stage and resets backend volumes so the development source bind mount cannot be
-carried into a layered production compose invocation. [docker-compose.yml](docker-compose.yml)
+carried into a layered production compose invocation. [docker-compose.yml](../docker-compose.yml)
 is for development only.
 
 For production, run the production file directly:
@@ -344,7 +344,7 @@ docker compose -f docker-compose.prod.yml up -d --build
 ```
 
 Do not use plain `docker compose up` for production; that uses
-[docker-compose.yml](docker-compose.yml), the development stack.
+[docker-compose.yml](../docker-compose.yml), the development stack.
 
 Example:
 
