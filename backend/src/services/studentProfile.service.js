@@ -140,37 +140,17 @@ const getStudentProfile = async (/** @type {ReturnType<typeof import('../utils/c
     })
     instructorSubjectIds = new Set(subjects.map((subject) => subject.id))
 
-    if (instructorSubjectIds.size === 0) {
-      const response = result.ok({
-        student,
-        attendance: [],
-        marks: {},
-        assignments: [],
-        taskSubmissions: [],
-        absenceTickets: [],
-        disciplinary: [],
-        summary: {
-          overallAttendancePct: 0,
-          totalSubjects: 0,
-          totalAssignments: 0,
-          submittedAssignments: 0,
-          avgGradePoint: 0,
-          totalDisciplinaryRecords: 0
-        }
-      })
+    // Instructors may only view students currently enrolled in a subject they teach.
+    const teachesStudent = instructorSubjectIds.size > 0 && await prisma.subjectEnrollment.findFirst({
+      where: {
+        studentId: student.id,
+        subjectId: { in: Array.from(instructorSubjectIds) }
+      },
+      select: { id: true }
+    })
 
-      await recordAuditLog({
-        actorId: context.user.id,
-        actorRole: role,
-        action: 'STUDENT_PROFILE_VIEWED',
-        entityType: 'Student',
-        entityId: student.id,
-        metadata: {
-          studentUserId: student.user.id
-        }
-      })
-
-      return response
+    if (!teachesStudent) {
+      return result.withStatus(403, { message: 'You can only view students enrolled in your subjects' })
     }
   }
 

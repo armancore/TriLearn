@@ -112,12 +112,31 @@ test('instructor profile tickets stay in assigned subjects; admin retains full h
   const svc = load('studentProfile.service', {
     student: { findFirst: async () => ({ id: 'student', user: { id: 'user' } }) },
     subject: { findMany: async () => [{ id: 'own-subject' }] },
+    subjectEnrollment: { findFirst: async () => ({ id: 'enrollment' }) },
     ...Object.fromEntries(['attendance', 'mark', 'submission', 'taskSubmission', 'disciplinaryRecord'].map(name => [name, { findMany: async () => [] }])),
     absenceTicket: { findMany: async ({ where }) => tickets.filter(t => !where.attendance || where.attendance.subjectId.in.includes(t.attendance.subjectId)) }
   })
   const context = { user: { id: 'teacher-user', role: 'INSTRUCTOR' }, instructor: { id: 'teacher' }, params: { studentId: 'student' } }
   assert.deepEqual((await call(svc.getStudentProfile, context)).body.absenceTickets.map(t => t.id), ['own'])
   assert.equal((await call(svc.getStudentProfile, { ...context, user: { role: 'ADMIN' } })).body.absenceTickets.length, 2)
+})
+
+test('instructors cannot view profiles of students outside their subjects', async () => {
+  const enrollmentQueries = []
+  const loadWith = (subjects, enrollment) => load('studentProfile.service', {
+    student: { findFirst: async () => ({ id: 'student', fatherPhone: 'private', user: { id: 'user' } }) },
+    subject: { findMany: async () => subjects },
+    subjectEnrollment: { findFirst: async ({ where }) => { enrollmentQueries.push(where); return enrollment } }
+  })
+  const context = { user: { id: 'teacher-user', role: 'INSTRUCTOR' }, instructor: { id: 'teacher' }, params: { studentId: 'student' } }
+
+  const noSubjects = await call(loadWith([], null).getStudentProfile, context)
+  assert.equal(noSubjects.statusCode, 403)
+  assert.equal(noSubjects.body.student, undefined)
+
+  const notEnrolled = await call(loadWith([{ id: 'own-subject' }], null).getStudentProfile, context)
+  assert.equal(notEnrolled.statusCode, 403)
+  assert.deepEqual(enrollmentQueries.at(-1), { studentId: 'student', subjectId: { in: ['own-subject'] } })
 })
 
 test('profile completion rejects changed section, accepts unchanged or omitted section without writing it', async () => {
