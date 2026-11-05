@@ -368,7 +368,7 @@ const coordinatorCanManageUser = (/** @type {ReturnType<typeof import('../utils/
 
   const coordinatorDepartments = getCoordinatorDepartments(context)
   if (coordinatorDepartments.length === 0) {
-    return ['STUDENT', 'INSTRUCTOR', 'GATEKEEPER'].includes(user.role)
+    return false
   }
 
   const targetDepartments = getManagedUserDepartments(user)

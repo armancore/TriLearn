@@ -65,7 +65,7 @@ const canManageDepartment = (/** @type {ReturnType<typeof import('../utils/contr
 
   const coordinatorDepartments = getCoordinatorDepartments(context)
   if (coordinatorDepartments.length === 0) {
-    return true
+    return context?.user?.role !== 'COORDINATOR'
   }
 
   return coordinatorDepartments.includes(department.name)
