@@ -4,12 +4,29 @@ const normalizeEmail = (/** @type {unknown} */ value) => String(value || '').tri
 
 const sanitizeOptionalPlainText = (/** @type {string | null | undefined} */ value) => (value == null ? value : sanitizePlainText(value))
 
-/** @param {import("@prisma/client").Prisma.TransactionClient} client @param {{emails?: string[], studentIds?: string[]}} [options] */
-const deleteStaleDeletedStudentAccounts = async (client, { emails = [], studentIds = [] } = {}) => {
+const buildArchivedEmail = (/** @type {string} */ userId) => `archived+${userId}@archived.trilearn.invalid`
+
+const buildArchivedRollNumber = (/** @type {string} */ rollNumber, /** @type {string} */ userId) => (
+  `${rollNumber}-ARCHIVED-${String(userId).replace(/-/g, '').slice(0, 12).toUpperCase()}`
+)
+
+/**
+ * Frees the email and roll number held by archived (soft-deleted) student
+ * accounts so they can be reused, without deleting the archived records.
+ *
+ * `allowedDepartments` limits which archived accounts may be released: `null`
+ * means any (admins); otherwise only archived students in those departments.
+ * Accounts outside it keep their identifiers, so the caller's normal
+ * "already exists" checks reject the reuse.
+ *
+ * @param {import("@prisma/client").Prisma.TransactionClient} client
+ * @param {{emails?: string[], studentIds?: string[], allowedDepartments?: string[] | null}} [options]
+ */
+const releaseArchivedStudentIdentifiers = async (client, { emails = [], studentIds = [], allowedDepartments = null } = {}) => {
   if (
     !client?.user ||
     typeof client.user.findMany !== 'function' ||
-    typeof client.user.deleteMany !== 'function'
+    typeof client.user.update !== 'function'
   ) {
     return 0
   }
@@ -39,29 +56,39 @@ const deleteStaleDeletedStudentAccounts = async (client, { emails = [], studentI
     })
   }
 
-  const staleUsers = await client.user.findMany({
+  const archivedUsers = await client.user.findMany({
     where: {
       deletedAt: { not: null },
       OR: orFilters
     },
-    select: { id: true }
-  })
-
-  if (staleUsers.length === 0) {
-    return 0
-  }
-
-  const result = await client.user.deleteMany({
-    where: {
-      id: { in: staleUsers.map((user) => user.id) }
+    select: {
+      id: true,
+      student: { select: { rollNumber: true, department: true } }
     }
   })
 
-  return result.count || staleUsers.length
+  const releasable = archivedUsers.filter((user) => (
+    allowedDepartments === null ||
+    Boolean(user.student?.department && allowedDepartments.includes(user.student.department))
+  ))
+
+  for (const user of releasable) {
+    await client.user.update({
+      where: { id: user.id },
+      data: {
+        email: buildArchivedEmail(user.id),
+        ...(user.student?.rollNumber
+          ? { student: { update: { rollNumber: buildArchivedRollNumber(user.student.rollNumber, user.id) } } }
+          : {})
+      }
+    })
+  }
+
+  return releasable.length
 }
 
 module.exports = {
   normalizeEmail,
   sanitizeOptionalPlainText,
-  deleteStaleDeletedStudentAccounts
+  releaseArchivedStudentIdentifiers
 }

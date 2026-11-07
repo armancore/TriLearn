@@ -22,7 +22,7 @@ const { clearStatsCache } = require('../utils/statsCache')
 const {
   normalizeEmail,
   sanitizeOptionalPlainText,
-  deleteStaleDeletedStudentAccounts
+  releaseArchivedStudentIdentifiers
 } = require('../utils/adminHelpers')
 const {
   getInstructorDepartments,
@@ -1206,23 +1206,7 @@ const createStudent = async (context, result = createServiceResponder()) => {
   const normalizedEmail = email.trim().toLowerCase()
   const normalizedSection = normalizeSectionValue(section)
 
-  await deleteStaleDeletedStudentAccounts(prisma, {
-    emails: [normalizedEmail],
-    studentIds: [normalizedStudentId]
-  })
-
-  const [existingUser, existingStudent] = await Promise.all([
-    prisma.user.findUnique({ where: { email: normalizedEmail } }),
-    prisma.student.findUnique({ where: { rollNumber: normalizedStudentId } })
-  ])
-  if (existingUser) {
-    return result.withStatus(400, { message: 'Student email already exists' })
-  }
-
-  if (existingStudent) {
-    return result.withStatus(400, { message: 'Student ID already exists' })
-  }
-
+  // Authorize and validate before touching any existing account.
   if (normalizedDepartment) {
     const validDepartment = await ensureDepartmentExists(normalizedDepartment)
     if (!validDepartment) {
@@ -1243,6 +1227,24 @@ const createStudent = async (context, result = createServiceResponder()) => {
 
   if (!validSection) {
     return result.withStatus(400, { message: 'Please create this section under the selected department and semester first' })
+  }
+
+  await releaseArchivedStudentIdentifiers(prisma, {
+    emails: [normalizedEmail],
+    studentIds: [normalizedStudentId],
+    allowedDepartments: context.user?.role === 'COORDINATOR' ? coordinatorDepartments : null
+  })
+
+  const [existingUser, existingStudent] = await Promise.all([
+    prisma.user.findUnique({ where: { email: normalizedEmail } }),
+    prisma.student.findUnique({ where: { rollNumber: normalizedStudentId } })
+  ])
+  if (existingUser) {
+    return result.withStatus(400, { message: 'Student email already exists' })
+  }
+
+  if (existingStudent) {
+    return result.withStatus(400, { message: 'Student ID already exists' })
   }
 
   const { user, temporaryPassword, emailVerificationToken } = await createStudentAccountRecord({

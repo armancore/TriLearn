@@ -17,7 +17,7 @@ const { sanitizePlainText } = require('../utils/sanitize')
 const {
   normalizeEmail,
   sanitizeOptionalPlainText,
-  deleteStaleDeletedStudentAccounts
+  releaseArchivedStudentIdentifiers
 } = require('../utils/adminHelpers')
 const { normalizeDepartmentList } = require('../utils/instructorDepartments')
 
@@ -288,8 +288,9 @@ const createStudentFromApplication = async (context, result = createServiceRespo
 
   const normalizedApplicationEmail = normalizeEmail(application.email)
 
-  await deleteStaleDeletedStudentAccounts(prisma, {
-    emails: [normalizedApplicationEmail]
+  await releaseArchivedStudentIdentifiers(prisma, {
+    emails: [normalizedApplicationEmail],
+    allowedDepartments: context.user?.role === 'COORDINATOR' ? coordinatorDepartments : null
   })
 
   const existingUser = await prisma.user.findUnique({ where: { email: normalizedApplicationEmail } })

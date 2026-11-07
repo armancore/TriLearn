@@ -2765,7 +2765,7 @@ test('createGatekeeper scopes coordinator-created gatekeepers to their departmen
     '../utils/adminHelpers': {
       normalizeEmail: (value) => String(value || '').trim().toLowerCase(),
       sanitizeOptionalPlainText: (value) => value || null,
-      deleteStaleDeletedStudentAccounts: async () => {}
+      releaseArchivedStudentIdentifiers: async () => 0
     },
     '../utils/security': {
       hashPassword: async () => 'hashed-password',
@@ -2855,7 +2855,7 @@ test('createGatekeeper releases a soft-deleted account email before creating the
     '../utils/adminHelpers': {
       normalizeEmail: (value) => String(value || '').trim().toLowerCase(),
       sanitizeOptionalPlainText: (value) => value || null,
-      deleteStaleDeletedStudentAccounts: async () => {}
+      releaseArchivedStudentIdentifiers: async () => 0
     },
     '../utils/security': {
       hashPassword: async () => 'hashed-password',

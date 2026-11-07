@@ -25,7 +25,7 @@ const {
 } = require('../jobs/notificationQueue')
 const {
   sanitizeOptionalPlainText,
-  deleteStaleDeletedStudentAccounts
+  releaseArchivedStudentIdentifiers
 } = require('../utils/adminHelpers')
 const { normalizeDepartmentList } = require('../utils/instructorDepartments')
 
@@ -455,9 +455,10 @@ const processStudentImportFile = async (context, result = createServiceResponder
         }))
 
         const { createdRows, conflictFailures } = await prisma.$transaction(async (tx) => {
-          await deleteStaleDeletedStudentAccounts(tx, {
+          await releaseArchivedStudentIdentifiers(tx, {
             emails: preparedRows.map((row) => row.email),
-            studentIds: preparedRows.map((row) => row.studentId)
+            studentIds: preparedRows.map((row) => row.studentId),
+            allowedDepartments: context?.user?.role === 'COORDINATOR' ? coordinatorDepartments : null
           })
 
           const [existingUsers, existingStudents] = await Promise.all([
