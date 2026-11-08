@@ -281,6 +281,11 @@ const createStudentFromApplication = async (context, result = createServiceRespo
     return result.withStatus(403, { message: 'You can only manage applications in your own department' })
   }
 
+  // The destination department must be in scope too, not just the one applied for.
+  if (context.user?.role === 'COORDINATOR' && !coordinatorDepartments.includes(normalizedDepartment)) {
+    return result.withStatus(403, { message: 'You can only create students in your own department' })
+  }
+
   const validDepartment = await ensureDepartmentExists(normalizedDepartment)
   if (!validDepartment) {
     return result.withStatus(400, { message: 'Please select a valid department' })

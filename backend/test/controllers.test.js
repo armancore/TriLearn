@@ -2610,6 +2610,65 @@ test('createStudentFromApplication blocks coordinators from converting another d
   })
 })
 
+test('createStudentFromApplication blocks coordinators from converting into another department', async () => {
+  const { createStudentFromApplication } = loadWithMocks(resolveFromTest('src', 'controllers', 'admin.controller.js'), {
+    '../utils/prisma': {
+      department: {
+        findFirst: async () => ({ name: 'BCA', code: 'BCA' })
+      },
+      studentApplication: {
+        findUnique: async () => ({
+          id: 'application-1',
+          preferredDepartment: 'BCA',
+          linkedUserId: null,
+          status: 'PENDING'
+        })
+      }
+    },
+    'bcryptjs': {
+      hash: async () => 'hashed'
+    },
+    '../utils/enrollment': {
+      enrollStudentInMatchingSubjects: async () => {}
+    },
+    '../utils/logger': {
+      error: () => {}
+    },
+    '../services/department.service': {
+      ensureDepartmentExists: async () => true
+    },
+    '../utils/audit': {
+      recordAuditLog: async () => {}
+    },
+    '../utils/mailer': {
+      sendMail: async () => {}
+    },
+    '../utils/emailTemplates': {
+      welcomeTemplate: () => ({ subject: 'Welcome', html: '<p>Welcome</p>', text: 'Welcome' })
+    }
+  })
+
+  const req = {
+    params: { id: 'application-1' },
+    body: {
+      studentId: 'STU-001',
+      department: 'BBS',
+      semester: 1,
+      section: 'A'
+    },
+    user: { id: 'coordinator-user-1', role: 'COORDINATOR' },
+    coordinator: { department: 'BCA' }
+  }
+  const res = createResponse()
+
+  await createStudentFromApplication(req, res)
+
+  assert.equal(res.statusCode, 403)
+  assert.deepEqual(res.body, {
+    message: 'You can only create students in your own department'
+  })
+})
+
 test('createInstructor allows coordinators to create instructors in their own department', async () => {
   const createCalls = []
   const { createInstructor } = loadWithMocks(resolveFromTest('src', 'controllers', 'admin.controller.js'), {
