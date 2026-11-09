@@ -240,3 +240,24 @@ test('login authenticated against an old password cannot issue after a concurren
   await login()
   assert.equal(created, 1)
 })
+
+test('coordinator subjects default to their department and department-less subjects are out of scope', async () => {
+  const created = []
+  const coordinatorContext = { user: { id: 'coord-user', role: 'COORDINATOR' }, coordinator: { department: 'CS' } }
+  const { createSubject, getSubjectEnrollments } = load('subject.service', {
+    subject: {
+      findUnique: async ({ where }) => (where.code ? null : { id: 'global', department: null, semester: 1, enrollments: [] }),
+      create: async ({ data }) => { created.push(data); return { id: 'new', ...data } }
+    },
+    department: { findFirst: async () => ({ name: 'CS' }) },
+    student: { findMany: async () => [] },
+    subjectEnrollment: { createMany: async () => ({ count: 0 }), deleteMany: async () => ({ count: 0 }) },
+    $transaction: async (ops) => ops
+  })
+
+  await call(createSubject, { ...coordinatorContext, body: { name: 'Algorithms', code: 'CS101', semester: 1 } })
+  assert.equal(created[0]?.department, 'CS')
+
+  const roster = await call(getSubjectEnrollments, { ...coordinatorContext, params: { id: 'global' } })
+  assert.equal(roster.statusCode, 403)
+})

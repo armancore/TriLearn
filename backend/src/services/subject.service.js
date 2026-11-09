@@ -32,7 +32,9 @@ const ensureCoordinatorDepartmentScope = async (/** @type {ReturnType<typeof imp
     return null
   }
 
-  if (departmentValue && !coordinatorDepartments.includes(departmentValue)) {
+  // A subject with no department is institution-wide, so it is outside every
+  // coordinator's scope.
+  if (!departmentValue || !coordinatorDepartments.includes(departmentValue)) {
     result.withStatus(403, { message })
     return null
   }
@@ -161,7 +163,9 @@ const getEnrollmentTargetStudents = async (/** @type {{ instructor: ({ user: { n
  */
 const createSubject = async (context, result = createServiceResponder()) => {
     const { name, code, description, semester, department, instructorId } = context.body
-  const normalizedDepartment = department?.trim() || null
+  // Coordinators create subjects in their own department when none is given.
+  const normalizedDepartment = department?.trim() ||
+    (context.user?.role === 'COORDINATOR' ? context.coordinator?.department || null : null)
 
   const existingSubject = await prisma.subject.findUnique({
     where: { code }
@@ -325,12 +329,16 @@ const getSubjectById = async (context, result = createServiceResponder()) => {
 const updateSubject = async (context, result = createServiceResponder()) => {
     const { id } = context.params
   const { name, description, semester, department, instructorId } = context.body
-  const normalizedDepartment = department?.trim() || null
 
   const subject = await prisma.subject.findUnique({ where: { id } })
   if (!subject) {
     return result.withStatus(404, { message: 'Subject not found' })
   }
+
+  // A partial update that omits the department keeps the current one.
+  const normalizedDepartment = department === undefined
+    ? subject.department
+    : department?.trim() || null
 
   const departmentAliases = await ensureCoordinatorDepartmentScope(context, result, subject.department)
   if (context.user.role === 'COORDINATOR' && !departmentAliases) {
