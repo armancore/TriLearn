@@ -357,6 +357,24 @@ const isCoordinatorInstructorDepartmentUpdate = (/** @type {ReturnType<typeof im
   hasInstructorDepartmentUpdate
 )
 
+// Fields safe to return from identity-management endpoints: never the password
+// verifier, reset or verification tokens, or lockout state.
+const PUBLIC_USER_SELECT = /** @type {const} */ ({
+  id: true,
+  name: true,
+  email: true,
+  role: true,
+  phone: true,
+  address: true,
+  avatar: true,
+  isActive: true,
+  mustChangePassword: true,
+  profileCompleted: true,
+  emailVerified: true,
+  createdAt: true,
+  updatedAt: true
+})
+
 const coordinatorCanManageUser = (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, /** @type {ManagedUser | null} */ user) => {
   if (context?.user?.role !== 'COORDINATOR') {
     return true
@@ -1375,15 +1393,20 @@ const updateUser = async (context, result = createServiceResponder()) => {
     phone: sanitizedPhone,
     address: sanitizedAddress
   })
-  const updatedUser = Object.keys(userUpdateData).length > 0
-    ? await prisma.user.update({
-        where: { id },
-        data: userUpdateData
-      })
-    : user
+
+  // The instructor-membership path lets a coordinator add their own department
+  // to an instructor outside it. It must not also edit that instructor's
+  // contact details.
+  if (Object.keys(userUpdateData).length > 0 && !coordinatorCanManageUser(context, user)) {
+    return result.withStatus(403, { message: 'You can only manage users in your own department' })
+  }
+
+  // Validate every requested change before writing any of them.
+  const instructorDepartments = user.role === 'INSTRUCTOR' && hasInstructorDepartmentUpdate
+    ? await resolveInstructorDepartmentsInput({ department, departments })
+    : null
 
   if (user.role === 'INSTRUCTOR' && hasInstructorDepartmentUpdate) {
-    const instructorDepartments = await resolveInstructorDepartmentsInput({ department, departments })
     if (!instructorDepartments?.primaryDepartment) {
       return result.withStatus(400, { message: 'Please select at least one valid department' })
     }
@@ -1407,33 +1430,10 @@ const updateUser = async (context, result = createServiceResponder()) => {
         return result.withStatus(403, { message: 'You can only manage your own department assignments for instructors' })
       }
     }
-
-    await prisma.$transaction(async (tx) => {
-      const updatedInstructor = await tx.instructor.update({
-        where: { userId: id },
-        data: {
-          department: instructorDepartments.primaryDepartment
-        },
-        select: { id: true }
-      })
-
-      await syncInstructorDepartmentMemberships(
-        tx,
-        updatedInstructor.id,
-        instructorDepartments.departments
-      )
-    })
   }
 
-  if (user.role === 'COORDINATOR' && normalizedDepartment !== null) {
-    if (getCoordinatorDepartments(context).length > 0) {
-      return result.withStatus(403, { message: 'You can only manage users in your own department' })
-    }
-
-    await prisma.coordinator.update({
-      where: { userId: id },
-      data: { department: normalizedDepartment }
-    })
+  if (user.role === 'COORDINATOR' && normalizedDepartment !== null && getCoordinatorDepartments(context).length > 0) {
+    return result.withStatus(403, { message: 'You can only manage users in your own department' })
   }
 
   if (user.role === 'STUDENT') {
@@ -1472,7 +1472,42 @@ const updateUser = async (context, result = createServiceResponder()) => {
         return result.withStatus(400, { message: 'Please choose a section that exists for the selected department and semester' })
       }
     }
+  }
 
+  const updatedUser = Object.keys(userUpdateData).length > 0
+    ? await prisma.user.update({
+        where: { id },
+        data: userUpdateData,
+        select: PUBLIC_USER_SELECT
+      })
+    : user
+
+  if (instructorDepartments?.primaryDepartment) {
+    await prisma.$transaction(async (tx) => {
+      const updatedInstructor = await tx.instructor.update({
+        where: { userId: id },
+        data: {
+          department: instructorDepartments.primaryDepartment
+        },
+        select: { id: true }
+      })
+
+      await syncInstructorDepartmentMemberships(
+        tx,
+        updatedInstructor.id,
+        instructorDepartments.departments
+      )
+    })
+  }
+
+  if (user.role === 'COORDINATOR' && normalizedDepartment !== null) {
+    await prisma.coordinator.update({
+      where: { userId: id },
+      data: { department: normalizedDepartment }
+    })
+  }
+
+  if (user.role === 'STUDENT') {
     const shouldResetGraduation = semester !== undefined
 
     const updatedStudent = await prisma.student.update({

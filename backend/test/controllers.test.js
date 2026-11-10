@@ -6498,3 +6498,61 @@ test('controller adapter handles non-Error integration failures without exposing
   assert.equal(res.statusCode, 500);
   assert.equal(JSON.stringify(res.body).includes('private integration failure'), false);
 });
+
+const loadUpdateUserWith = (prismaOverrides) => loadWithMocks(resolveFromTest('src', 'controllers', 'admin.controller.js'), {
+  '../utils/prisma': prismaOverrides,
+  '../utils/enrollment': { enrollStudentInMatchingSubjects: async () => {}, syncStudentEnrollmentForSemester: async () => {} },
+  '../utils/logger': { error: () => {} },
+  '../services/department.service': { ensureDepartmentExists: async () => true },
+  '../utils/audit': { recordAuditLog: async () => {} },
+  '../utils/mailer': { sendMail: async () => {} },
+  '../utils/emailTemplates': { welcomeTemplate: () => ({ subject: 'Welcome', html: '<p>Welcome</p>', text: 'Welcome' }) }
+}).updateUser
+
+test('updateUser never selects authentication fields for the response', async () => {
+  const userUpdates = []
+  const updateUser = loadUpdateUserWith({
+    user: {
+      findFirst: async () => ({ id: 'user-1', role: 'GATEKEEPER', student: null, instructor: null, coordinator: null }),
+      update: async (payload) => { userUpdates.push(payload); return { id: 'user-1', name: payload.data.name } }
+    }
+  })
+  const res = createResponse()
+  await updateUser({ params: { id: 'user-1' }, body: { name: 'Gate Keeper' }, user: { id: 'admin-1', role: 'ADMIN' } }, res)
+
+  assert.equal(res.statusCode, 200)
+  const select = userUpdates[0].select
+  assert.ok(select, 'update must use an explicit select')
+  for (const field of ['password', 'passwordResetTokenHash', 'emailVerificationToken', 'failedLoginAttempts', 'lockedUntil']) {
+    assert.equal(select[field], undefined, `${field} must not be selected`)
+  }
+})
+
+test('updateUser refuses contact edits on an out-of-department instructor before writing anything', async () => {
+  const writes = []
+  const updateUser = loadUpdateUserWith({
+    user: {
+      findFirst: async () => ({
+        id: 'instructor-user',
+        role: 'INSTRUCTOR',
+        student: null,
+        coordinator: null,
+        instructor: { department: 'EE', departmentMemberships: [] }
+      }),
+      update: async (payload) => { writes.push(payload); return payload }
+    },
+    instructor: { update: async (payload) => { writes.push(payload); return { id: 'i' } } },
+    department: { findMany: async () => [{ name: 'CS' }, { name: 'EE' }], findFirst: async () => ({ name: 'CS' }) },
+    $transaction: async (callback) => callback({ instructor: { update: async () => ({ id: 'i' }) } })
+  })
+  const res = createResponse()
+  await updateUser({
+    params: { id: 'instructor-user' },
+    body: { phone: '9800000000', departments: ['EE', 'CS'] },
+    user: { id: 'coord-user', role: 'COORDINATOR' },
+    coordinator: { department: 'CS' }
+  }, res)
+
+  assert.equal(res.statusCode, 403)
+  assert.deepEqual(writes, [])
+})
