@@ -122,6 +122,10 @@ const syncMatchingStudentsForSubject = async (/** @type {{subjectId: string, sem
   const matchingStudentIds = matchingStudents.map((student) => student.id)
 
   if (matchingStudentIds.length === 0) {
+    // No student matches the subject's cohort any more, so every existing
+    // enrollment is obsolete and must not keep granting access.
+    await prisma.subjectEnrollment.deleteMany({ where: { subjectId } })
+
     return {
       enrolledCount: 0,
       studentIds: []

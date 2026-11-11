@@ -76,7 +76,7 @@ test('enrollStudentInMatchingSubjects targets shared and department subjects', a
   })
 })
 
-test('syncMatchingStudentsForSubject returns empty state when no students match', async () => {
+test('syncMatchingStudentsForSubject removes every enrollment when no students match', async () => {
   const transactions = []
   const deleteCalls = []
   const modulePath = path.resolve(__dirname, '../src/utils/enrollment.js')
@@ -106,7 +106,7 @@ test('syncMatchingStudentsForSubject returns empty state when no students match'
   })
 
   assert.equal(transactions.length, 0)
-  assert.equal(deleteCalls.length, 0)
+  assert.deepEqual(deleteCalls, [{ where: { subjectId: 'subject-77' } }])
   assert.deepEqual(result, {
     enrolledCount: 0,
     studentIds: []
