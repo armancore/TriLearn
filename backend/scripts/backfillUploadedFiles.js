@@ -10,12 +10,14 @@
  * reference into UploadedFile so that fallback can be removed.
  *
  * Safe to run repeatedly: it upserts by the unique fileName and only stamps
- * entityType/entityId on existing rows (never overwriting uploadedById/fileUrl).
+ * entityType/entityId on existing rows that have none (never overwriting
+ * uploadedById/fileUrl, or an existing entity association).
  *
  * Usage: node scripts/backfillUploadedFiles.js
  */
 const path = require('path')
 const prisma = require('../src/utils/prisma')
+const { uploadPublicPaths, uploadBaseUrl } = require('../src/utils/objectStorage')
 
 const PAGE_SIZE = 500
 
@@ -30,6 +32,40 @@ const deriveFileName = (fileUrl) => {
     return path.basename(decodeURIComponent(parsed.pathname))
   } catch {
     return path.basename(raw)
+  }
+}
+
+const getUploadBaseHost = () => {
+  try {
+    return uploadBaseUrl ? new URL(uploadBaseUrl).host : null
+  } catch {
+    return null
+  }
+}
+
+// Only references this app produced can be linked to a stored upload. External
+// links (a study material may point at any HTTPS page) are ignored, so a crafted
+// link cannot claim a private upload that happens to share its file name.
+const isCanonicalUploadReference = (fileUrl) => {
+  const raw = String(fileUrl || '').trim()
+  if (!raw) {
+    return false
+  }
+
+  if (!raw.includes('/')) {
+    return true
+  }
+
+  try {
+    const parsed = new URL(raw, 'http://local.upload')
+    const isRelative = parsed.host === 'local.upload'
+    if (!isRelative && parsed.host !== getUploadBaseHost()) {
+      return false
+    }
+
+    return uploadPublicPaths.some((publicPath) => parsed.pathname.startsWith(`${publicPath}/`))
+  } catch {
+    return false
   }
 }
 
@@ -126,7 +162,7 @@ const SOURCES = [
 ]
 
 const backfillSource = async (source) => {
-  const stats = { created: 0, stamped: 0, skipped: 0 }
+  const stats = { created: 0, stamped: 0, skipped: 0, conflicts: 0 }
   let cursor = null
 
   for (;;) {
@@ -141,7 +177,7 @@ const backfillSource = async (source) => {
       const entityId = source.getEntityId(row)
       const ownerId = source.getOwnerId(row)
 
-      if (!fileName || !entityId) {
+      if (!fileName || !entityId || !isCanonicalUploadReference(fileUrl)) {
         stats.skipped += 1
         continue
       }
@@ -152,12 +188,19 @@ const backfillSource = async (source) => {
       })
 
       if (existing) {
-        if (existing.entityType !== source.entityType || existing.entityId !== entityId) {
+        if (!existing.entityType && !existing.entityId) {
           await prisma.uploadedFile.update({
             where: { fileName },
             data: { entityType: source.entityType, entityId }
           })
           stats.stamped += 1
+        } else if (existing.entityType !== source.entityType || existing.entityId !== entityId) {
+          // Never move an upload that already belongs to another record: that
+          // would change who is authorized to read it.
+          console.warn(
+            `${source.label}: ${fileName} already belongs to ${existing.entityType}:${existing.entityId}; left unchanged`
+          )
+          stats.conflicts += 1
         } else {
           stats.skipped += 1
         }
@@ -193,30 +236,35 @@ const backfillSource = async (source) => {
 }
 
 const run = async () => {
-  const totals = { created: 0, stamped: 0, skipped: 0 }
+  const totals = { created: 0, stamped: 0, skipped: 0, conflicts: 0 }
 
   for (const source of SOURCES) {
     const stats = await backfillSource(source)
     totals.created += stats.created
     totals.stamped += stats.stamped
     totals.skipped += stats.skipped
+    totals.conflicts += stats.conflicts
     console.log(
-      `${source.label}: created=${stats.created} stamped=${stats.stamped} skipped=${stats.skipped}`
+      `${source.label}: created=${stats.created} stamped=${stats.stamped} skipped=${stats.skipped} conflicts=${stats.conflicts}`
     )
   }
 
   console.log(
-    `Backfill complete: created=${totals.created} stamped=${totals.stamped} skipped=${totals.skipped}`
+    `Backfill complete: created=${totals.created} stamped=${totals.stamped} skipped=${totals.skipped} conflicts=${totals.conflicts}`
   )
 }
 
-run()
-  .then(async () => {
-    await prisma.$disconnect()
-    process.exit(0)
-  })
-  .catch(async (error) => {
-    console.error('Backfill failed:', error)
-    await prisma.$disconnect()
-    process.exit(1)
-  })
+if (require.main === module) {
+    run()
+    .then(async () => {
+      await prisma.$disconnect()
+      process.exit(0)
+    })
+    .catch(async (error) => {
+      console.error('Backfill failed:', error)
+      await prisma.$disconnect()
+      process.exit(1)
+    })
+}
+
+module.exports = { backfillSource, isCanonicalUploadReference }
