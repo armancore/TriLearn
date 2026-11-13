@@ -330,10 +330,22 @@ const getImageSignatureFlags = (/** @type {Buffer} */ buffer) => {
   }
 }
 
+// Every upload route takes one file and a handful of short text fields. Bound
+// the rest of the multipart body too: multer otherwise allows any number of
+// text fields of up to 1 MB each, all buffered in memory.
+const MULTIPART_LIMITS = Object.freeze({
+  files: 1,
+  fields: 20,
+  parts: 21,
+  fieldNameSize: 100,
+  fieldSize: 64 * 1024
+})
+
 const createUploadMiddleware = (/** @type {string} */ role) => multer({
   storage: multer.memoryStorage(),
   fileFilter: pdfOnly,
   limits: {
+    ...MULTIPART_LIMITS,
     fileSize: getUploadLimitForRole(role)
   }
 })
@@ -342,6 +354,7 @@ const createImageUploadMiddleware = (maxBytes = 3 * 1024 * 1024) => multer({
   storage: multer.memoryStorage(),
   fileFilter: imageOnly,
   limits: {
+    ...MULTIPART_LIMITS,
     fileSize: maxBytes
   }
 })
@@ -350,6 +363,7 @@ const createSpreadsheetUploadMiddleware = (maxBytes = 5 * 1024 * 1024) => multer
   storage: multer.memoryStorage(),
   fileFilter: spreadsheetOnly,
   limits: {
+    ...MULTIPART_LIMITS,
     fileSize: maxBytes
   }
 })
