@@ -24,6 +24,7 @@ const {
   sanitizeOptionalPlainText,
   releaseArchivedStudentIdentifiers
 } = require('../utils/adminHelpers')
+const { assertZipWithinLimits } = require('../utils/zipLimits')
 const {
   getInstructorDepartments,
   normalizeDepartmentList
@@ -797,6 +798,9 @@ const loadStudentIdUpdateRows = async (/** @type {string} */ filePath, /** @type
   if (extension === '.csv') {
     await workbook.csv.readFile(filePath)
   } else if (extension === '.xlsx') {
+    // Reject compression bombs before ExcelJS inflates the workbook.
+    assertZipWithinLimits(await fs.promises.readFile(filePath))
+
     try {
       await workbook.xlsx.readFile(filePath)
     } catch {

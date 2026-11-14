@@ -28,6 +28,7 @@ const {
   releaseArchivedStudentIdentifiers
 } = require('../utils/adminHelpers')
 const { normalizeDepartmentList } = require('../utils/instructorDepartments')
+const { assertZipWithinLimits } = require('../utils/zipLimits')
 
 /** @typedef {{rowNumber: number, name: string, email: string, studentId: string, phone: string, address: string, department: string, semester: string, section: string}} ImportRow */
 /** @typedef {Omit<ImportRow, 'phone' | 'address' | 'semester'> & {phone: string | null, address: string | null, semester: number}} NormalizedRow */
@@ -157,6 +158,9 @@ const loadStudentImportRows = async (/** @type {string} */ filePath, /** @type {
     if (storedBuffer) await workbook.csv.read(Readable.from([storedBuffer]))
     else await workbook.csv.readFile(filePath)
   } else if (extension === '.xlsx') {
+    // Reject compression bombs before any parser inflates the workbook.
+    assertZipWithinLimits(storedBuffer || await fs.promises.readFile(filePath))
+
     try {
       if (storedBuffer) await workbook.xlsx.load(Uint8Array.from(storedBuffer).buffer)
       else await workbook.xlsx.readFile(filePath)
