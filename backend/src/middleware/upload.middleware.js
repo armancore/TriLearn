@@ -113,6 +113,41 @@ const getUploadedFileName = (/** @type {string | null | undefined} */ fileUrl) =
     return path.basename(rawValue)
   }
 }
+// Uploads are stored before the route handler runs its own checks (enrollment,
+// duplicates, deadlines). When the handler then rejects the request, remove the
+// stored object unless something already claimed it, so rejected submissions do
+// not leave private documents behind.
+const discardUploadIfRequestFails = (/** @type {import('express').Request} */ req, /** @type {import('express').Response} */ res) => {
+  const fileName = req.file?.filename
+  const fileUrl = req.file?.url
+  if (!fileName || !fileUrl || typeof res?.once !== 'function') {
+    return
+  }
+
+  res.once('finish', () => {
+    if (res.statusCode < 400) {
+      return
+    }
+
+    void (async () => {
+      const record = prisma.uploadedFile?.findUnique
+        ? await prisma.uploadedFile.findUnique({
+            where: { fileName },
+            select: { entityType: true, entityId: true }
+          })
+        : null
+
+      if (record?.entityType || record?.entityId) {
+        return
+      }
+
+      await removeUploadedFile(fileUrl)
+    })().catch((error) => {
+      logger.error(errorInfo(error).message, { stack: errorInfo(error).stack })
+    })
+  })
+}
+
 /** @param {import('pdf-lib').PDFObject | undefined} object @returns {object is import('pdf-lib').PDFDict} */
 const isPdfDictionary = (object) => Boolean(object && typeof object === 'object' && 'entries' in object && typeof object.entries === 'function')
 /** @param {import('pdf-lib').PDFObject | undefined} object @returns {object is import('pdf-lib').PDFArray} */
@@ -462,6 +497,7 @@ const validateUploadedPdf = async (/** @type {import('express').Request} */ req,
     req.file.path = storedFile.path
     req.file.url = storedFile.url
     await registerUploadedFile(req)
+    discardUploadIfRequestFails(req, res)
 
     next()
   } catch (error) {
@@ -507,6 +543,7 @@ const validateUploadedImage = async (/** @type {import('express').Request} */ re
     req.file.url = storedFile.url
     req.file.mimetype = 'image/png'
     await registerUploadedFile(req)
+    discardUploadIfRequestFails(req, res)
 
     next()
   } catch (error) {
@@ -632,6 +669,7 @@ module.exports = {
   validateUploadedPdf,
   validateUploadedImage,
   validateUploadedSpreadsheet,
-  removeUploadedFile
+  removeUploadedFile,
+  discardUploadIfRequestFails
 }
 
