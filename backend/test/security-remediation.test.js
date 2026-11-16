@@ -261,3 +261,20 @@ test('coordinator subjects default to their department and department-less subje
   const roster = await call(getSubjectEnrollments, { ...coordinatorContext, params: { id: 'global' } })
   assert.equal(roster.statusCode, 403)
 })
+
+test('instructors only see department-targeted notices for their own departments', async () => {
+  const queries = []
+  const { getAllNotices } = load('notice.service', {
+    notice: {
+      findMany: async ({ where }) => { queries.push(where); return [] },
+      count: async () => 0
+    }
+  })
+  await call(getAllNotices, {
+    user: { id: 'teacher-user', role: 'INSTRUCTOR' },
+    instructor: { id: 'teacher', department: 'CS', departments: ['CS'] },
+    query: {}
+  })
+
+  assert.deepEqual(queries[0].OR, [{ targetDepartment: null }, { targetDepartment: { in: ['CS'] } }])
+})

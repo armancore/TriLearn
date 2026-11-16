@@ -78,6 +78,13 @@ const getVisibleNoticeFilters = (/** @type {ReturnType<typeof import('../utils/c
     const visibleAudiences = ['ALL', 'INSTRUCTORS_ONLY']
     if (audience && !visibleAudiences.includes(audience)) return { id: '__no_visible_notice__' }
     filters.audience = audience || { in: visibleAudiences }
+
+    // Department-targeted notices are only for instructors in that department.
+    const instructorDepartments = getInstructorDepartments(context.instructor)
+    filters.OR = [
+      { targetDepartment: null },
+      ...(instructorDepartments.length > 0 ? [{ targetDepartment: { in: instructorDepartments } }] : [])
+    ]
     return filters
   }
 

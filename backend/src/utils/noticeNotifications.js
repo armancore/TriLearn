@@ -4,6 +4,24 @@ const { inferNoticeLink } = require('./notificationLinks')
 
 const uniqueUserIds = (/** @type {string[]} */ userIds = []) => [...new Set(userIds.filter(Boolean))]
 
+/** @returns {import("@prisma/client").Prisma.InstructorWhereInput} */
+const getInstructorDepartmentMatch = (/** @type {string} */ department) => ({
+  OR: [
+    { department },
+    {
+      departmentMemberships: {
+        some: {
+          department: {
+            is: {
+              name: department
+            }
+          }
+        }
+      }
+    }
+  ]
+})
+
 /** @param {import("@prisma/client").Notice} notice @returns {import("@prisma/client").Prisma.UserWhereInput} */
 const getNoticeRecipientWhere = (notice) => {
   if (notice.audience === 'INSTRUCTORS_ONLY') {
@@ -12,22 +30,7 @@ const getNoticeRecipientWhere = (notice) => {
       role: 'INSTRUCTOR',
       ...(notice.targetDepartment ? {
         instructor: {
-          is: {
-            OR: [
-              { department: notice.targetDepartment },
-              {
-                departmentMemberships: {
-                  some: {
-                    department: {
-                      is: {
-                        name: notice.targetDepartment
-                      }
-                    }
-                  }
-                }
-              }
-            ]
-          }
+          is: getInstructorDepartmentMatch(notice.targetDepartment)
         }
       } : {})
     }
@@ -46,8 +49,33 @@ const getNoticeRecipientWhere = (notice) => {
     }
   }
 
+  if (!notice.targetDepartment && !notice.targetSemester) {
+    return {
+      isActive: true
+    }
+  }
+
+  // A targeted ALL notice goes to the people who can see it in their feed:
+  // matching students, instructors in the target department, and staff who
+  // manage notices. Never to every active user.
   return {
-    isActive: true
+    isActive: true,
+    OR: [
+      {
+        role: 'STUDENT',
+        student: {
+          is: {
+            ...(notice.targetDepartment ? { department: notice.targetDepartment } : {}),
+            ...(notice.targetSemester ? { semester: notice.targetSemester } : {})
+          }
+        }
+      },
+      {
+        role: 'INSTRUCTOR',
+        ...(notice.targetDepartment ? { instructor: { is: getInstructorDepartmentMatch(notice.targetDepartment) } } : {})
+      },
+      { role: { in: ['ADMIN', 'COORDINATOR'] } }
+    ]
   }
 }
 
