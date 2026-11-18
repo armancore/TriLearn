@@ -12,6 +12,7 @@ const getUserSelectShape = () => /** @type {const} */ ({
   id: true,
   role: true,
   isActive: true,
+  mustChangePassword: true,
   passwordChangedAt: true,
   student: {
     select: {
@@ -65,6 +66,22 @@ const getAccessSecret = () => {
   }
 
   return accessSecret
+}
+
+// While a password change is pending, only the routes the change-password
+// screens need stay reachable. Everything else is refused on the server, so a
+// client that ignores the flag cannot use the account with its old password.
+const PASSWORD_CHANGE_ALLOWED_ROUTES = [
+  { method: 'GET', path: /\/auth\/me$/ },
+  { method: 'GET', path: /\/auth\/activity$/ },
+  { method: 'POST', path: /\/auth\/change-password$/ },
+  { method: 'POST', path: /\/auth\/logout-all$/ }
+]
+
+const isAllowedDuringPasswordChange = (/** @type {import('express').Request} */ req) => {
+  const method = String(req.method || '').toUpperCase()
+  const path = `${req.baseUrl || ''}${req.path || ''}`.replace(/\/+$/, '')
+  return PASSWORD_CHANGE_ALLOWED_ROUTES.some((route) => route.method === method && route.path.test(path))
 }
 
 const resolveAccessToken = (/** @type {import('express').Request} */ req) => {
@@ -121,6 +138,13 @@ const protect = async (/** @type {import('express').Request} */ req, /** @type {
       if (decoded.iat <= changedAt) {
         return res.status(401).json({ message: 'Password was changed. Please log in again.' })
       }
+    }
+
+    if (user.mustChangePassword && !isAllowedDuringPasswordChange(req)) {
+      return res.status(403).json({
+        message: 'You must change your password before continuing.',
+        code: 'PASSWORD_CHANGE_REQUIRED'
+      })
     }
 
     if (user.instructor) {

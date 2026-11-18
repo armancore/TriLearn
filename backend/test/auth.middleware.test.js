@@ -355,3 +355,74 @@ test('protect rejects access tokens with a revoked jti', async () => {
     message: 'Token has been revoked'
   })
 })
+
+const loadProtectForPendingPasswordChange = () => loadWithMocks(resolveFromTest('src', 'middleware', 'auth.middleware.js'), {
+  'jsonwebtoken': {
+    verify: () => ({ id: 'user-1', type: 'access', iat: 1_710_000_000 })
+  },
+  '../utils/prisma': {
+    user: {
+      findUnique: async () => ({
+        id: 'user-1',
+        role: 'STUDENT',
+        isActive: true,
+        mustChangePassword: true,
+        passwordChangedAt: null,
+        student: null,
+        instructor: null,
+        coordinator: null
+      })
+    }
+  },
+  '../utils/logger': { error: () => {} },
+  '../utils/redis': {
+    getReadyRedisClient: async () => null,
+    isRedisConfigured: () => false
+  }
+}).protect
+
+test('protect blocks other routes while a password change is pending', async () => {
+  const protect = loadProtectForPendingPasswordChange()
+  const req = {
+    method: 'GET',
+    baseUrl: '/api/v1/subjects',
+    path: '/',
+    headers: { authorization: 'Bearer access-token' }
+  }
+  const res = createResponse()
+  let nextCalled = false
+
+  await protect(req, res, () => { nextCalled = true })
+
+  assert.equal(nextCalled, false)
+  assert.equal(res.statusCode, 403)
+  assert.equal(res.body.code, 'PASSWORD_CHANGE_REQUIRED')
+})
+
+test('protect still allows the change-password routes while a change is pending', async () => {
+  const protect = loadProtectForPendingPasswordChange()
+
+  for (const [method, routePath] of [['POST', '/change-password'], ['GET', '/me'], ['POST', '/logout-all']]) {
+    const req = {
+      method,
+      baseUrl: '/api/v1/auth',
+      path: routePath,
+      headers: { authorization: 'Bearer access-token' }
+    }
+    const res = createResponse()
+    let nextCalled = false
+
+    await protect(req, res, () => { nextCalled = true })
+
+    assert.equal(nextCalled, true, `${method} ${routePath} should pass`)
+  }
+
+  const blocked = createResponse()
+  await protect({
+    method: 'PATCH',
+    baseUrl: '/api/v1/auth',
+    path: '/profile',
+    headers: { authorization: 'Bearer access-token' }
+  }, blocked, () => {})
+  assert.equal(blocked.statusCode, 403)
+})
