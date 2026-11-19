@@ -234,14 +234,22 @@ const resetPassword = async (context, result = createServiceResponder()) => {
 
   const hashedPassword = await hashPassword(password)
 
-  await prisma.$transaction(async (tx) => {
-    await tx.user.update({
-      where: { id: user.id },
+  // Claim the token with a conditional update: only the request that still
+  // finds the unexpired token hash on the row may change the password, so two
+  // concurrent submissions of the same link cannot both succeed.
+  const consumed = await prisma.$transaction(async (tx) => {
+    const claim = await tx.user.updateMany({
+      where: {
+        id: user.id,
+        passwordResetTokenHash: tokenHash,
+        passwordResetExpiresAt: {
+          gt: new Date()
+        }
+      },
       data: {
         password: hashedPassword,
         mustChangePassword: false,
         passwordChangedAt: new Date(),
-        // Clear the consumed reset token so the link cannot be reused.
         passwordResetTokenHash: null,
         passwordResetExpiresAt: null,
         failedLoginAttempts: 0,
@@ -249,11 +257,21 @@ const resetPassword = async (context, result = createServiceResponder()) => {
       }
     })
 
+    if (claim.count !== 1) {
+      return false
+    }
+
     await tx.refreshToken.updateMany({
       where: { userId: user.id },
       data: { revokedAt: new Date() }
     })
+
+    return true
   })
+
+  if (!consumed) {
+    return result.withStatus(400, { message: 'Password reset link is invalid or expired' })
+  }
 
   result.ok({ message: 'Password reset successfully!' })
 }

@@ -812,6 +812,54 @@ test('resendVerification regenerates the token and sends a verification email', 
   })
 })
 
+test('resetPassword rejects a reset token that another request already consumed', async () => {
+  const transactionCalls = []
+
+  const { resetPassword } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+    '../utils/security': {
+      hashPassword: async () => 'hashed-new-password',
+      getRequiredSecret: () => 'test-secret',
+      isKnownWeakPassword: () => false
+    },
+    '../utils/prisma': {
+      user: {
+        findFirst: async () => ({ id: 'user-1', email: 'student@example.com' })
+      },
+      $transaction: async (callback) => callback({
+        user: {
+          updateMany: async (payload) => {
+            transactionCalls.push({ type: 'user.updateMany', payload })
+            return { count: 0 }
+          }
+        },
+        refreshToken: {
+          updateMany: async (payload) => {
+            transactionCalls.push({ type: 'refreshToken.updateMany', payload })
+            return { count: 0 }
+          }
+        }
+      })
+    }
+  }))
+
+  const previousFlag = process.env.ENABLE_PASSWORD_RESET
+  process.env.ENABLE_PASSWORD_RESET = 'true'
+
+  try {
+    const res = createResponse()
+    await resetPassword({ body: { token: 'raced-reset-token', password: 'Password123' } }, res)
+
+    assert.equal(res.statusCode, 400)
+    assert.deepEqual(transactionCalls.map((call) => call.type), ['user.updateMany'])
+  } finally {
+    if (previousFlag === undefined) {
+      delete process.env.ENABLE_PASSWORD_RESET
+    } else {
+      process.env.ENABLE_PASSWORD_RESET = previousFlag
+    }
+  }
+})
+
 test('resetPassword revokes existing refresh tokens inside the password reset transaction', async () => {
   const transactionCalls = []
 
@@ -830,9 +878,9 @@ test('resetPassword revokes existing refresh tokens inside the password reset tr
       },
       $transaction: async (callback) => callback({
         user: {
-          update: async (payload) => {
-            transactionCalls.push({ type: 'user.update', payload })
-            return payload
+          updateMany: async (payload) => {
+            transactionCalls.push({ type: 'user.updateMany', payload })
+            return { count: 1 }
           }
         },
         refreshToken: {
@@ -861,7 +909,8 @@ test('resetPassword revokes existing refresh tokens inside the password reset tr
 
     assert.equal(res.statusCode, 200)
     assert.equal(transactionCalls.length, 2)
-    assert.equal(transactionCalls[0].type, 'user.update')
+    assert.equal(transactionCalls[0].type, 'user.updateMany')
+    assert.equal(transactionCalls[0].payload.where.passwordResetTokenHash !== undefined, true)
     assert.equal(transactionCalls[1].type, 'refreshToken.updateMany')
     assert.equal(transactionCalls[1].payload.where.userId, 'user-1')
     assert.ok(transactionCalls[1].payload.data.revokedAt instanceof Date)
