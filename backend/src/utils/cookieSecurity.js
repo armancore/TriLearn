@@ -17,8 +17,10 @@ const isLocalHost = (/** @type {string} */ host) => (
 // in index.js). The raw x-forwarded-proto header is trusted as an additional
 // fallback so a correctly proxied HTTPS request is still recognised when the
 // caller has not configured `trust proxy` (e.g. isolated test apps). On the
-// deployment targets the Node process is never reachable directly, so a client
-// cannot forge this header to bypass the check. Keep enforceHttps aligned.
+// deployment targets the Node process is never reachable directly. A forged
+// header here can only make cookies stricter (Secure), never weaker, so the
+// fallback is safe for cookies. enforceHttps deliberately does NOT use it and
+// relies on req.secure alone.
 const isSecureRequest = (/** @type {CookieRequest | undefined} */ req) => {
   const forwardedProto = String(req?.headers?.['x-forwarded-proto'] || '')
     .split(',')[0]

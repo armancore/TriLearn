@@ -222,7 +222,28 @@ test('enforceHttps blocks insecure production requests', async () => {
   }
 })
 
-test('enforceHttps allows forwarded HTTPS production requests', async () => {
+test('enforceHttps allows forwarded HTTPS production requests from a trusted proxy', async () => {
+  const originalNodeEnv = process.env.NODE_ENV
+  process.env.NODE_ENV = 'production'
+
+  try {
+    const testApp = express()
+    testApp.set('trust proxy', 'loopback')
+    testApp.use(enforceHttps)
+    testApp.get('/api/v1/auth/me', (_req, res) => res.json({ ok: true }))
+
+    const response = await request(testApp)
+      .get('/api/v1/auth/me')
+      .set('X-Forwarded-Proto', 'https')
+
+    assert.equal(response.status, 200)
+    assert.deepEqual(response.body, { ok: true })
+  } finally {
+    process.env.NODE_ENV = originalNodeEnv
+  }
+})
+
+test('enforceHttps ignores X-Forwarded-Proto when the sender is not a trusted proxy', async () => {
   const originalNodeEnv = process.env.NODE_ENV
   process.env.NODE_ENV = 'production'
 
@@ -235,8 +256,8 @@ test('enforceHttps allows forwarded HTTPS production requests', async () => {
       .get('/api/v1/auth/me')
       .set('X-Forwarded-Proto', 'https')
 
-    assert.equal(response.status, 200)
-    assert.deepEqual(response.body, { ok: true })
+    assert.equal(response.status, 400)
+    assert.deepEqual(response.body, { message: 'HTTPS is required' })
   } finally {
     process.env.NODE_ENV = originalNodeEnv
   }
