@@ -414,3 +414,14 @@ test('validateEnv rejects short secret values', async () => {
     restoreEnv(originalEnv)
   }
 })
+
+test('validateEnv refuses an access-token lifetime longer than revocations are kept', () => {
+  const originalEnv = { ...process.env }
+  Object.assign(process.env, baseEnv, { ACCESS_TOKEN_EXPIRES_IN: '48h' })
+
+  try {
+    assert.throws(() => validateEnv(), /FATAL: ACCESS_TOKEN_EXPIRES_IN must not exceed 24h/)
+  } finally {
+    restoreEnv(originalEnv)
+  }
+})

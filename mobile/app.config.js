@@ -46,7 +46,80 @@ const detectLanHost = () => {
   return candidates[0]?.address ?? 'localhost';
 };
 
+const PRODUCTION_URL_VARIABLES = ['EXPO_PUBLIC_API_URL', 'EXPO_PUBLIC_SOCKET_URL', 'EXPO_PUBLIC_WEB_URL'];
+
+const isProductionBuild = (env) => env.NODE_ENV === 'production' || env.EAS_BUILD_PROFILE === 'production';
+
+/**
+ * A production build must not fall back to the detected LAN address over plain
+ * HTTP: tokens and student data would travel unencrypted. Every endpoint has to
+ * be set explicitly and use HTTPS (WSS is accepted for the socket).
+ */
+const assertProductionEndpoints = (env = process.env) => {
+  if (!isProductionBuild(env)) {
+    return;
+  }
+
+  const problems = PRODUCTION_URL_VARIABLES.flatMap((name) => {
+    const value = String(env[name] || '').trim();
+    if (!value) {
+      return [`${name} is not set`];
+    }
+    let url;
+    try {
+      url = new URL(value);
+    } catch {
+      return [`${name} is not a valid URL`];
+    }
+    const secure = url.protocol === 'https:' || (name === 'EXPO_PUBLIC_SOCKET_URL' && url.protocol === 'wss:');
+    return secure ? [] : [`${name} must use HTTPS (got ${url.protocol})`];
+  });
+
+  if (problems.length > 0) {
+    throw new Error(`[trilearn] Production build refused: ${problems.join('; ')}.`);
+  }
+};
+
+/**
+ * Firebase Cloud Messaging config files, supplied per build (for example as EAS
+ * file secrets) rather than committed. Without them the Firebase plugins are
+ * left out, so local builds still work but cannot receive background pushes.
+ * Production builds require both.
+ */
+const firebaseConfig = (env = process.env) => {
+  const ios = String(env.GOOGLE_SERVICE_INFO_PLIST || '').trim();
+  const android = String(env.GOOGLE_SERVICES_JSON || '').trim();
+
+  if (isProductionBuild(env) && (!ios || !android)) {
+    throw new Error('[trilearn] Production build refused: GOOGLE_SERVICE_INFO_PLIST and GOOGLE_SERVICES_JSON must point to the Firebase config files for push notifications.');
+  }
+
+  return { ios, android };
+};
+
+const withFirebase = (config, files) => {
+  if (!files.ios && !files.android) {
+    return config;
+  }
+
+  return {
+    ...config,
+    ios: { ...config.ios, ...(files.ios ? { googleServicesFile: files.ios } : {}) },
+    android: { ...config.android, ...(files.android ? { googleServicesFile: files.android } : {}) },
+    plugins: [
+      ...config.plugins,
+      '@react-native-firebase/app',
+      '@react-native-firebase/messaging',
+      // React Native Firebase needs static frameworks on iOS.
+      ['expo-build-properties', { ios: { useFrameworks: 'static' } }],
+    ],
+  };
+};
+
 module.exports = () => {
+  assertProductionEndpoints();
+  const firebaseFiles = firebaseConfig();
+
   // An explicit EXPO_PUBLIC_* value in .env always wins; these are the
   // fallbacks that `src/constants/config.ts` reads from `extra`.
   const host = process.env.EXPO_PUBLIC_DEV_HOST || detectLanHost();
@@ -55,7 +128,7 @@ module.exports = () => {
     console.log(`[trilearn] API host resolved to ${host}`);
   }
 
-  return {
+  return withFirebase({
     ...base.expo,
     extra: {
       ...base.expo.extra,
@@ -63,5 +136,9 @@ module.exports = () => {
       socketUrl: `http://${host}:${BACKEND_PORT}`,
       webAppUrl: `http://${host}:${WEB_PORT}`,
     },
-  };
+  }, firebaseFiles);
 };
+
+module.exports.assertProductionEndpoints = assertProductionEndpoints;
+module.exports.firebaseConfig = firebaseConfig;
+module.exports.withFirebase = withFirebase;

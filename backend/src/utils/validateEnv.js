@@ -1,4 +1,5 @@
 const logger = require('./logger')
+const { getAccessTokenLifetimeSeconds } = require('./tokenLifetime')
 
 const required = [
   'DATABASE_URL',
@@ -122,6 +123,14 @@ const validateEnv = () => {
     if (tp.toLowerCase() === 'true') {
       throw new Error('FATAL: TRUST_PROXY=true allows X-Forwarded-For spoofing. Use a numeric hop count (e.g. 1) or a specific IP/CIDR instead.')
     }
+  }
+
+  // Revocation records are kept for the configured access-token lifetime, so
+  // refuse a lifetime that is unreadable or longer than revocation supports.
+  try {
+    getAccessTokenLifetimeSeconds()
+  } catch (error) {
+    throw new Error(`FATAL: ${error instanceof Error ? error.message : String(error)}`)
   }
 
   if (process.env.NODE_ENV === 'production' && !process.env.REDIS_URL) {

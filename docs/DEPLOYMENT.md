@@ -195,7 +195,7 @@ state and may not keep or send it after reopening the app.
 Use these production env values:
 
 ```env
-ACCESS_TOKEN_EXPIRES_IN=15m
+ACCESS_TOKEN_EXPIRES_IN=15m   # unit required (s, m, h, d); at most 24h, checked at startup
 REFRESH_TOKEN_EXPIRES_DAYS=7
 FRONTEND_URL=https://trilearn.example.com
 TRUST_PROXY=1

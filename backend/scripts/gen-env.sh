@@ -3,7 +3,7 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BACKEND_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-ENV_FILE="$BACKEND_DIR/.env"
+ENV_FILE="${ENV_FILE:-$BACKEND_DIR/.env}"
 
 if ! command -v openssl >/dev/null 2>&1; then
   echo "openssl is required to generate backend/.env" >&2
@@ -22,6 +22,7 @@ rand_hex() {
 JWT_ACCESS_SECRET=$(rand_hex)
 JWT_REFRESH_SECRET=$(rand_hex)
 LOGIN_CAPTCHA_SECRET=$(rand_hex)
+CSRF_SECRET=$(rand_hex)
 QR_SIGNING_SECRET=$(rand_hex)
 DB_PASSWORD=${DB_PASSWORD:-$(rand_hex)}
 REDIS_PASSWORD=${REDIS_PASSWORD:-$(rand_hex)}
@@ -40,6 +41,7 @@ REDIS_URL=redis://:${REDIS_PASSWORD}@localhost:6379
 JWT_ACCESS_SECRET=${JWT_ACCESS_SECRET}
 JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET}
 LOGIN_CAPTCHA_SECRET=${LOGIN_CAPTCHA_SECRET}
+CSRF_SECRET=${CSRF_SECRET}
 QR_SIGNING_SECRET=${QR_SIGNING_SECRET}
 
 FRONTEND_URL=http://localhost:5173
