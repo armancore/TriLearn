@@ -13,6 +13,10 @@ const parsePositiveInteger = (/** @type {string | undefined} */ value, /** @type
 }
 const LOGIN_LIMIT_WINDOW_MS = parsePositiveInteger(process.env.LOGIN_RATE_LIMIT_WINDOW_MS, 15 * 60 * 1000)
 const LOGIN_LIMIT_MAX = parsePositiveInteger(process.env.LOGIN_RATE_LIMIT_MAX, 10)
+// Login attempts from one network address across every email. Generous enough
+// for a campus behind one shared address; raise it if sign-ins at class start
+// are refused.
+const LOGIN_SOURCE_LIMIT_MAX = parsePositiveInteger(process.env.LOGIN_SOURCE_RATE_LIMIT_MAX, 60)
 
 const areRateLimitsDisabled = () => {
   if (process.env.DISABLE_RATE_LIMITS !== 'true') return false
@@ -189,6 +193,25 @@ const loginLimiter = createLimiter({
   keyGenerator: loginRateLimitKey
 })
 
+// Runs before the per-email limiter, so trying many different emails from one
+// source is capped before any password is checked.
+const loginSourceLimiter = createLimiter({
+  prefixSuffix: 'login-source',
+  windowMs: LOGIN_LIMIT_WINDOW_MS,
+  max: LOGIN_SOURCE_LIMIT_MAX,
+  message: 'Too many login attempts from this network, please try again later',
+  keyGenerator: (req) => ipKeyGenerator(req.ip || '')
+})
+
+// Each attempt runs several deliberately slow password hashes.
+const changePasswordLimiter = createLimiter({
+  prefixSuffix: 'change-password',
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: 'Too many password change attempts, please try again later',
+  keyGenerator: actorRateLimitKey
+})
+
 const refreshLimiter = createLimiter({
   prefixSuffix: 'refresh',
   windowMs: 5 * 60 * 1000,
@@ -263,6 +286,8 @@ module.exports = {
   authRouterLimiter,
   authLimiter,
   forgotPasswordLimiter,
+  loginSourceLimiter,
+  changePasswordLimiter,
   forgotPasswordRateLimitKey,
   resendVerificationLimiter,
   loginRateLimitKey,

@@ -27,6 +27,8 @@ const {
   authLimiter,
   forgotPasswordLimiter,
   loginLimiter,
+  loginSourceLimiter = (_req, _res, /** @type {import('express').NextFunction} */ next) => next(),
+  changePasswordLimiter = (_req, _res, /** @type {import('express').NextFunction} */ next) => next(),
   refreshLimiter,
   logoutLimiter,
   uploadLimiter,
@@ -62,7 +64,7 @@ router.post('/student-intake', authLimiter, validate(schemas.auth.studentIntake)
  *       200:
  *         description: Authenticated.
  */
-router.post('/login', loginLimiter, validate(schemas.auth.login), login)
+router.post('/login', loginSourceLimiter, loginLimiter, validate(schemas.auth.login), login)
 router.post('/forgot-password', forgotPasswordLimiter, validate(schemas.auth.forgotPassword), forgotPassword)
 router.get('/verify-email/:token', verifyEmail)
 router.post('/resend-verification', resendVerificationLimiter, validate(schemas.auth.resendVerification), resendVerification)
@@ -93,7 +95,7 @@ router.get('/activity', protect, getActivity)
 router.get('/student-id-qr', protect, allowRoles('STUDENT'), getStudentIdQr)
 router.post('/avatar', protect, uploadLimiter, uploadImage.single('avatar'), validateUploadedImage, uploadAvatar)
 router.patch('/profile', protect, validate(schemas.auth.updateProfile), updateProfile)
-router.post('/change-password', protect, validate(schemas.auth.changePassword), changePassword)
+router.post('/change-password', protect, changePasswordLimiter, validate(schemas.auth.changePassword), changePassword)
 router.patch('/complete-profile', protect, allowRoles('STUDENT'), validate(schemas.auth.completeProfile), completeProfile)
 
 module.exports = router

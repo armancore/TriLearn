@@ -55,11 +55,12 @@ const createContext = (overrides = {}) => ({
   ...overrides
 })
 
-test('logout fails closed when access token revocation cannot be stored', async () => {
+test('logout still revokes the refresh token and clears cookies when access revocation fails', async () => {
   let refreshRevoked = false
   const { logout } = loadWithMocks(resolveFromTest('src', 'services', 'auth.session.service.js'), {
     '../utils/prisma': {
       refreshToken: {
+        findFirst: async () => null,
         updateMany: async () => {
           refreshRevoked = true
         }
@@ -79,9 +80,14 @@ test('logout fails closed when access token revocation cannot be stored', async 
     '../utils/token': {
       verifyRefreshToken: () => ({ id: 'user-1', role: 'STUDENT' }),
       hashToken: (token) => `hash:${token}`,
-      getRefreshCookieOptions: () => ({ httpOnly: true })
+      getRefreshCookieOptions: () => ({ httpOnly: true }),
+      getAccessCookieOptions: () => ({ httpOnly: true }),
+      ACCESS_TOKEN_COOKIE_NAME: 'accessToken'
     },
-    '../utils/accessTokenRevocation': {
+    '../middleware/csrf.middleware': {
+      clearCsrfCookie: () => {}
+    },
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null,
       revokeAccessTokenFromRequest: async () => {
         throw new Error('redis unavailable')
       },
@@ -112,13 +118,13 @@ test('logout fails closed when access token revocation cannot be stored', async 
   }))
 
   assert.equal(result.statusCode, 503)
-  assert.deepEqual(result.body, {
-    message: 'Unable to complete this security-sensitive action right now. Please try again.'
-  })
-  assert.equal(refreshRevoked, false)
+  assert.equal(result.body.code, 'ACCESS_REVOCATION_UNAVAILABLE')
+  assert.equal(result.body.sessionCleared, true)
+  assert.equal(refreshRevoked, true)
+  assert.ok(result.clears.some(([name]) => name === 'refreshToken'))
 })
 
-test('changePassword does not return success when current access token revocation fails', async () => {
+test('changePassword still succeeds when access token revocation fails after the password is saved', async () => {
   let passwordUpdated = false
   const { changePassword } = loadWithMocks(resolveFromTest('src', 'services', 'auth.account.service.js'), {
     '../utils/prisma': {
@@ -129,14 +135,9 @@ test('changePassword does not return success when current access token revocatio
           id: 'user-1',
           password: 'old-hash'
         }),
-        update: async ({ data }) => {
+        updateMany: async () => {
           passwordUpdated = true
-          return {
-            id: 'user-1',
-            email: 'student@example.com',
-            role: 'STUDENT',
-            ...data
-          }
+          return { count: 1 }
         }
       }
     },
@@ -150,7 +151,7 @@ test('changePassword does not return success when current access token revocatio
     '../utils/token': {
       hashToken: (token) => `hash:${token}`
     },
-    '../utils/accessTokenRevocation': {
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null,
       revokeAccessTokenFromRequest: async () => {
         throw new Error('redis unavailable')
       }
@@ -177,9 +178,9 @@ test('changePassword does not return success when current access token revocatio
     }
   }))
 
+  // passwordChangedAt already refuses older tokens, so the saved change is
+  // reported as done instead of inviting a retry against the old password.
   assert.equal(passwordUpdated, true)
-  assert.equal(result.statusCode, 503)
-  assert.deepEqual(result.body, {
-    message: 'Unable to complete this security-sensitive action right now. Please try again.'
-  })
+  assert.equal(result.statusCode ?? 200, 200)
+  assert.equal(result.body.message, 'Password changed successfully!')
 })

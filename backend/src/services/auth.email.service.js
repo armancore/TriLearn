@@ -103,7 +103,16 @@ const forgotPassword = async (context, result = createServiceResponder()) => {
       resetUrl
     })
 
-    await queuePasswordResetEmail({ user, subject, html, text, requestId: context.requestId })
+    // Not awaited: when there is no queue the mail is sent directly, and
+    // waiting for the mail server would make this reply slower than the one
+    // for an unknown address. A failure is logged, never shown.
+    void queuePasswordResetEmail({ user, subject, html, text, requestId: context.requestId }).catch((error) => {
+      logger.error('Password reset email could not be sent', {
+        message: error instanceof Error ? error.message : String(error),
+        userId: user.id,
+        requestId: context.requestId
+      })
+    })
   }
 
   await waitForMinimumDuration(startedAt, FORGOT_PASSWORD_MIN_RESPONSE_MS)
@@ -162,6 +171,7 @@ const verifyEmail = async (context, result = createServiceResponder()) => {
  * @returns {Promise<any>} Service result.
  */
 const resendVerification = async (context, result = createServiceResponder()) => {
+  const startedAt = Date.now()
   const email = normalizeEmail(context.body?.email)
   const user = await prisma.user.findUnique({
     where: { email },
@@ -175,6 +185,7 @@ const resendVerification = async (context, result = createServiceResponder()) =>
   })
 
   if (!user || user.deletedAt || user.emailVerified) {
+    await waitForMinimumDuration(startedAt, FORGOT_PASSWORD_MIN_RESPONSE_MS)
     return result.withStatus(200, { message: 'If this email needs verification, a new link has been sent.' })
   }
 
@@ -187,13 +198,17 @@ const resendVerification = async (context, result = createServiceResponder()) =>
     }
   })
 
-  await sendEmailVerificationEmail({
+  // Sent in the background: waiting for the mail server would make this
+  // reply slower than the one for unknown or verified addresses, revealing
+  // which accounts are waiting for verification. Failures are logged inside.
+  void sendEmailVerificationEmail({
     email: user.email,
     name: user.name,
     token: emailVerification.token,
     userId: user.id
   })
 
+  await waitForMinimumDuration(startedAt, FORGOT_PASSWORD_MIN_RESPONSE_MS)
   result.withStatus(200, { message: 'If this email needs verification, a new link has been sent.' })
 }
 

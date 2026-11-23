@@ -426,3 +426,33 @@ test('protect still allows the change-password routes while a change is pending'
   }, blocked, () => {})
   assert.equal(blocked.statusCode, 403)
 })
+
+test('protect refuses an access token whose sign-in session was revoked', async () => {
+  const checkedKeys = []
+  const { protect } = loadWithMocks(resolveFromTest('src', 'middleware', 'auth.middleware.js'), {
+    'jsonwebtoken': {
+      verify: () => ({ id: 'user-1', type: 'access', iat: 1_710_000_000, jti: 'fresh-jti', sid: 'family-1' })
+    },
+    '../utils/prisma': {
+      user: { findUnique: async () => ({ id: 'user-1', role: 'STUDENT', isActive: true, passwordChangedAt: null }) }
+    },
+    '../utils/logger': { error: () => {} },
+    '../utils/redis': {
+      getReadyRedisClient: async () => ({
+        exists: async (keys) => {
+          checkedKeys.push(keys)
+          return [].concat(keys).some((key) => key.endsWith('sid:family-1')) ? 1 : 0
+        }
+      }),
+      isRedisConfigured: () => true
+    }
+  })
+
+  const res = createResponse()
+  let nextCalled = false
+  await protect({ headers: { authorization: 'Bearer raced-access-token' } }, res, () => { nextCalled = true })
+
+  assert.equal(nextCalled, false)
+  assert.equal(res.statusCode, 401)
+  assert.deepEqual(checkedKeys[0], ['trilearn:revoked:jti:fresh-jti', 'trilearn:revoked:sid:family-1'])
+})

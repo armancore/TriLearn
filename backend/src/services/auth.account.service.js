@@ -1,3 +1,4 @@
+const { runPasswordCheck } = require('../utils/passwordCheckBudget')
 const { createServiceResponder } = require('../utils/serviceResult')
 const bcrypt = require('bcryptjs')
 const prisma = require('../utils/prisma')
@@ -13,9 +14,6 @@ const { waitForMinimumDuration } = require('./auth.shared.service')
 
 const STUDENT_INTAKE_MIN_RESPONSE_MS = 75
 const GENERIC_ELIGIBILITY_MESSAGE = 'If this email is eligible, you will receive further instructions.'
-const REVOCATION_UNAVAILABLE_RESPONSE = {
-  message: 'Unable to complete this security-sensitive action right now. Please try again.'
-}
 
 const respondGenericEligibility = async (/** @type {import("../utils/serviceResult").ServiceResponder} */ result, /** @type {number} */ startedAt) => {
   await waitForMinimumDuration(startedAt, STUDENT_INTAKE_MIN_RESPONSE_MS)
@@ -148,39 +146,58 @@ const changePassword = async (context, result = createServiceResponder()) => {
       return result.withStatus(404, { message: 'User not found' })
     }
 
-    const isPasswordValid = await bcrypt.compare(currentPassword, user.password)
-    if (!isPasswordValid) {
-      return result.withStatus(400, { message: 'Current password is incorrect' })
+    // The same per-process cap on concurrent hashing as login.
+    const checked = await runPasswordCheck(async () => {
+      const isPasswordValid = await bcrypt.compare(currentPassword, user.password)
+      if (!isPasswordValid) return { error: 'Current password is incorrect' }
+      if (await bcrypt.compare(newPassword, user.password)) {
+        return { error: 'New password must be different from your current password' }
+      }
+      return { hashedPassword: await hashPassword(newPassword) }
+    })
+    if (checked.busy) {
+      result.header('Retry-After', '5')
+      return result.withStatus(503, { message: 'The server is busy. Please try again in a few seconds.', code: 'PASSWORD_CHECK_BUSY' })
     }
-
-    const isSamePassword = await bcrypt.compare(newPassword, user.password)
-    if (isSamePassword) {
-      return result.withStatus(400, {
-        message: 'New password must be different from your current password'
-      })
+    if (checked.value.error) {
+      return result.withStatus(400, { message: checked.value.error })
     }
+    const { hashedPassword } = checked.value
 
-    const hashedPassword = await hashPassword(newPassword)
     const updatedUser = await prisma.$transaction(async (tx) => {
-      const updated = await tx.user.update({
-        where: { id: user.id },
+      // Only replace the password that was checked: if a reset set a newer
+      // one meanwhile, this change must not overwrite it.
+      const claimed = await tx.user.updateMany({
+        where: { id: user.id, password: user.password },
         data: {
           password: hashedPassword,
           mustChangePassword: false,
-          passwordChangedAt: new Date()
+          passwordChangedAt: new Date(),
+          // A reset link issued before this change must not be able to
+          // override the new password.
+          passwordResetTokenHash: null,
+          passwordResetExpiresAt: null
         }
       })
+      if (claimed.count !== 1) {
+        return null
+      }
       await tx.refreshToken.updateMany({
         where: { userId: user.id, revokedAt: null },
         data: { revokedAt: new Date() }
       })
-      return updated
+      return tx.user.findUnique({ where: { id: user.id } })
     }, { isolationLevel: 'Serializable' })
-    try {
-      await revokeAccessTokenFromRequest(context, { throwOnFailure: true })
-    } catch {
-      return result.withStatus(503, REVOCATION_UNAVAILABLE_RESPONSE)
+
+    if (!updatedUser) {
+      return result.withStatus(409, {
+        message: 'Your password was changed somewhere else while this request was running. Sign in with the new password and try again.'
+      })
     }
+
+    // The new password is saved. passwordChangedAt already makes the server
+    // refuse earlier tokens, so a Redis failure here must not report an error.
+    await revokeAccessTokenFromRequest(context).catch(() => false)
 
     result.ok({
       message: 'Password changed successfully!',

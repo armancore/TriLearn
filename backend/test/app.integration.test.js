@@ -333,8 +333,10 @@ test('mobile logout still reaches the handler after MIN_MOBILE_VERSION is raised
   try {
     const authRoutesPath = require.resolve('../src/routes/auth.routes')
     const authControllerPath = require.resolve('../src/controllers/auth.controller')
+    const rateLimitPath = require.resolve('../src/middleware/rateLimit.middleware')
     const previousRoutes = require.cache[authRoutesPath]
     const previousController = require.cache[authControllerPath]
+    const previousRateLimit = require.cache[rateLimitPath]
     let logoutCalls = 0
     const stub = (_req, res) => res.json({ ok: true })
     const controller = new Proxy({}, {
@@ -343,6 +345,10 @@ test('mobile logout still reaches the handler after MIN_MOBILE_VERSION is raised
         : stub
     })
     require.cache[authControllerPath] = { id: authControllerPath, filename: authControllerPath, loaded: true, exports: controller }
+    // Earlier tests share the logout limiter's budget for this address, so
+    // limits are passed through here: this test is about the version check.
+    const passThrough = new Proxy({}, { get: () => (_req, _res, next) => next() })
+    require.cache[rateLimitPath] = { id: rateLimitPath, filename: rateLimitPath, loaded: true, exports: passThrough }
     delete require.cache[authRoutesPath]
 
     try {
@@ -370,6 +376,8 @@ test('mobile logout still reaches the handler after MIN_MOBILE_VERSION is raised
       else delete require.cache[authRoutesPath]
       if (previousController) require.cache[authControllerPath] = previousController
       else delete require.cache[authControllerPath]
+      if (previousRateLimit) require.cache[rateLimitPath] = previousRateLimit
+      else delete require.cache[rateLimitPath]
     }
   } finally {
     if (originalMinMobileVersion === undefined) {
@@ -825,6 +833,10 @@ test('POST /api/v1/auth/login runs the auth router limiter before the login limi
       authLimiter: (_req, _res, next) => next(),
       forgotPasswordLimiter: (_req, _res, next) => next(),
       resendVerificationLimiter: (_req, _res, next) => next(),
+      loginSourceLimiter: (_req, _res, next) => {
+        calls.push('loginSourceLimiter')
+        next()
+      },
       loginLimiter: (_req, _res, next) => {
         calls.push('loginLimiter')
         next()
@@ -853,7 +865,7 @@ test('POST /api/v1/auth/login runs the auth router limiter before the login limi
     })
 
   assert.equal(response.status, 200)
-  assert.deepEqual(calls, ['authRouterLimiter', 'loginLimiter', 'controller'])
+  assert.deepEqual(calls, ['authRouterLimiter', 'loginSourceLimiter', 'loginLimiter', 'controller'])
 })
 
 test('POST /api/v1/auth/login returns 401 for a wrong password through the real route', async () => {

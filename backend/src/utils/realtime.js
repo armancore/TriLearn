@@ -1,3 +1,4 @@
+const { getTokenCutoffReason } = require('./tokenCutoff')
 const { errorInfo } = require('./errorInfo')
 const { Server } = require('socket.io')
 const { createAdapter } = require('@socket.io/redis-adapter')
@@ -6,7 +7,7 @@ const prisma = require('./prisma')
 const logger = require('./logger')
 const { isRedisConfigured, getReadyRedisClient } = require('./redis')
 const { cacheRevokedJti, isRevokedJtiCached } = require('./accessTokenRevocation')
-const { REVOKED_JTI_PREFIX } = require('../constants/auth')
+const { REVOKED_JTI_PREFIX, REVOKED_SESSION_PREFIX } = require('../constants/auth')
 const { ACCESS_TOKEN_COOKIE_NAME } = require('./token')
 
 /** @type {import('socket.io').Server | null} */
@@ -89,15 +90,20 @@ const verifySocketTokenUser = async (/** @type {string} */ token) => {
   }
   if (!Number.isFinite(decoded.exp) || !Number.isFinite(decoded.iat)) throw new Error('Invalid token lifetime')
 
-  if (decoded.jti) {
-    if (isRevokedJtiCached(decoded.jti)) {
+  if (decoded.jti || decoded.sid) {
+    if ((decoded.jti && isRevokedJtiCached(decoded.jti)) || (decoded.sid && isRevokedJtiCached(`sid:${decoded.sid}`))) {
       throw new Error('Token has been revoked')
     }
 
     const redis = await getReadyRedisClient({ context: 'Socket.io access token revocation check' })
     if (!redis && isRedisConfigured()) throw new Error('Access token revocation store is unavailable')
-    if (redis && await redis.exists(`${REVOKED_JTI_PREFIX}${decoded.jti}`)) {
-      cacheRevokedJti(decoded.jti)
+    // Same policy as HTTP: the token's own jti or its whole sign-in session.
+    const revocationKeys = [
+      ...(decoded.jti ? [`${REVOKED_JTI_PREFIX}${decoded.jti}`] : []),
+      ...(decoded.sid ? [`${REVOKED_SESSION_PREFIX}${decoded.sid}`] : [])
+    ]
+    if (redis && Number(await redis.exists(revocationKeys.length === 1 ? revocationKeys[0] : revocationKeys)) > 0) {
+      if (decoded.jti) cacheRevokedJti(decoded.jti)
       throw new Error('Token has been revoked')
     }
   }
@@ -108,7 +114,9 @@ const verifySocketTokenUser = async (/** @type {string} */ token) => {
       id: true,
       role: true,
       isActive: true,
+      mustChangePassword: true,
       passwordChangedAt: true,
+      sessionsRevokedAt: true,
       deletedAt: true
     }
   })
@@ -117,8 +125,19 @@ const verifySocketTokenUser = async (/** @type {string} */ token) => {
     throw new Error('User is not authorized')
   }
 
-  if (user.passwordChangedAt && decoded.iat <= Math.floor(user.passwordChangedAt.getTime() / 1000)) {
+  // Same policy as HTTP: an account still on a temporary password gets no
+  // realtime events until the password is changed. This runs at connect,
+  // re-authentication and before every delivery.
+  if (user.mustChangePassword) {
+    throw new Error('Password change required')
+  }
+
+  const cutoffReason = getTokenCutoffReason(decoded.iat, user)
+  if (cutoffReason === 'PASSWORD_CHANGED') {
     throw new Error('Password was changed. Please log in again.')
+  }
+  if (cutoffReason === 'SESSIONS_REVOKED') {
+    throw new Error('This session has ended. Please log in again.')
   }
   return user
 }

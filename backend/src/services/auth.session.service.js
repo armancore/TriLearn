@@ -13,16 +13,18 @@ const {
   getAccessCookieOptions,
   ACCESS_TOKEN_COOKIE_NAME
 } = require('../utils/token')
-const { revokeAccessTokenFromRequest, revokeAllAccessTokensForUser } = require('../utils/accessTokenRevocation')
+const { runPasswordCheck } = require('../utils/passwordCheckBudget')
+const { getTokenCutoffReason } = require('../utils/tokenCutoff')
+const { revokeAccessTokenFromRequest, revokeAllAccessTokensForUser, revokeSessions, getRequestSessionId } = require('../utils/accessTokenRevocation')
 const { clearCsrfCookie } = require('../middleware/csrf.middleware')
 const {
   validateLoginCaptcha,
   getLoginCaptchaSecret,
-  shouldRequireLoginCaptcha,
   buildLoginCaptchaResponse,
   LOGIN_CAPTCHA_THRESHOLD
 } = require('./captcha.service')
 const { issueAuthSession, buildAuthUser } = require('./session.service')
+const { getLoginFailures, recordLoginFailure, clearLoginFailures } = require('../utils/loginFailures')
 const {
   getProfileSelect,
   getRequestIpAddress,
@@ -43,7 +45,7 @@ const DUMMY_PASSWORD_TEST_DOUBLE_HASH = '$2b$12$EDWDkml0BGBHZEdSNK9vgOvUBfKrlwom
 const DUMMY_PASSWORD_HASH = typeof bcrypt.hashSync === 'function'
   ? bcrypt.hashSync(DUMMY_PASSWORD_INPUT, DUMMY_PASSWORD_BCRYPT_ROUNDS)
   : DUMMY_PASSWORD_TEST_DOUBLE_HASH
-const refreshUserSelect = { ...getUserSelect(), passwordChangedAt: true }
+const refreshUserSelect = { ...getUserSelect(), passwordChangedAt: true, sessionsRevokedAt: true }
 const REVOCATION_UNAVAILABLE_RESPONSE = {
   message: 'Unable to complete this security-sensitive action right now. Please try again.'
 }
@@ -86,61 +88,83 @@ const login = async (context, result = createServiceResponder()) => {
   const { email: rawEmail, password, captchaToken, captchaAnswer } = context.body
   const email = normalizeEmail(rawEmail)
 
-  const user = await prisma.user.findUnique({
+  const foundUser = await prisma.user.findUnique({
     where: { email },
     select: loginUserSelect
   })
+  const user = foundUser && !foundUser.deletedAt ? foundUser : null
 
   const passwordHash = user?.password || DUMMY_PASSWORD_HASH
-  const isPasswordValid = await bcrypt.compare(password, passwordHash)
-
-  if (!user) {
-    await waitForMinimumDuration(startedAt, LOGIN_MIN_RESPONSE_MS)
-    return result.withStatus(401, { message: 'Invalid credentials' })
+  const passwordCheck = await runPasswordCheck(() => bcrypt.compare(password, passwordHash))
+  if (passwordCheck.busy) {
+    result.header('Retry-After', '5')
+    return result.withStatus(503, {
+      message: 'Sign-in is busy right now. Please try again in a few seconds.',
+      code: 'LOGIN_BUSY',
+      retryAfter: 5
+    })
   }
+  const isPasswordValid = passwordCheck.value
 
-  if (user.deletedAt) {
-    await waitForMinimumDuration(startedAt, LOGIN_MIN_RESPONSE_MS)
-    return result.withStatus(401, { message: 'Invalid credentials' })
-  }
-
-  if (user.lockedUntil && user.lockedUntil > new Date()) {
-    const retryAfterSeconds = Math.max(1, Math.ceil((user.lockedUntil.getTime() - Date.now()) / 1000))
+  // Everything the caller can observe (lockout, retry-after, challenge) comes
+  // from the per-email counter, which behaves the same whether or not the
+  // email belongs to an account. The account's own counter and lockout below
+  // remain the authoritative protection.
+  const failures = await getLoginFailures(email)
+  if (failures.count >= MAX_FAILED_LOGIN_ATTEMPTS) {
     await waitForMinimumDuration(startedAt, LOGIN_MIN_RESPONSE_MS)
     return result.withStatus(401, {
       message: 'Invalid credentials',
-      retryAfter: retryAfterSeconds
+      ...(failures.retryAfterSeconds ? { retryAfter: failures.retryAfterSeconds } : {})
     })
   }
 
-  const requiresLoginCaptcha = shouldRequireLoginCaptcha(user)
+  // Always enforce captcha once threshold is reached to avoid password-oracle responses.
+  const requiresLoginCaptcha = failures.count >= LOGIN_CAPTCHA_THRESHOLD
   const hasValidLoginCaptcha = !requiresLoginCaptcha || (
     getLoginCaptchaSecret() !== null &&
     await validateLoginCaptcha({ email, captchaToken, captchaAnswer })
   )
-
-  // Always enforce captcha once threshold is reached to avoid password-oracle responses.
   if (requiresLoginCaptcha && !hasValidLoginCaptcha) {
     await waitForMinimumDuration(startedAt, LOGIN_MIN_RESPONSE_MS)
     const captchaResponse = buildLoginCaptchaResponse(email)
     return result.withStatus(captchaResponse.statusCode, captchaResponse.body)
   }
 
-  if (!isPasswordValid) {
-    const failedLoginAttempts = (user.failedLoginAttempts || 0) + 1
-    const shouldLockAccount = failedLoginAttempts >= MAX_FAILED_LOGIN_ATTEMPTS
-
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        failedLoginAttempts,
-        lockedUntil: shouldLockAccount ? getLoginLockoutExpiry() : null
+  const accountLocked = Boolean(user?.lockedUntil && user.lockedUntil > new Date())
+  if (!user || accountLocked || !isPasswordValid) {
+    if (user) {
+      // Atomic increment: overlapping failures cannot overwrite each other.
+      const counted = await prisma.user.update({
+        where: { id: user.id },
+        data: { failedLoginAttempts: { increment: 1 } },
+        select: { failedLoginAttempts: true }
+      })
+      if (!accountLocked && counted.failedLoginAttempts >= MAX_FAILED_LOGIN_ATTEMPTS) {
+        await prisma.user.updateMany({
+          where: {
+            id: user.id,
+            OR: [{ lockedUntil: null }, { lockedUntil: { lte: new Date() } }]
+          },
+          data: { lockedUntil: getLoginLockoutExpiry() }
+        })
       }
-    })
+    }
 
+    const nextFailures = await recordLoginFailure(email, {
+      windowMs: LOGIN_LOCKOUT_MINUTES * 60 * 1000,
+      lockAt: MAX_FAILED_LOGIN_ATTEMPTS
+    })
     await waitForMinimumDuration(startedAt, LOGIN_MIN_RESPONSE_MS)
 
-    if (failedLoginAttempts >= LOGIN_CAPTCHA_THRESHOLD && !shouldLockAccount) {
+    if (nextFailures.count >= MAX_FAILED_LOGIN_ATTEMPTS) {
+      return result.withStatus(401, {
+        message: 'Invalid credentials',
+        ...(nextFailures.retryAfterSeconds ? { retryAfter: nextFailures.retryAfterSeconds } : {})
+      })
+    }
+
+    if (nextFailures.count >= LOGIN_CAPTCHA_THRESHOLD) {
       const captchaResponse = buildLoginCaptchaResponse(email)
       return result.withStatus(captchaResponse.statusCode, captchaResponse.body)
     }
@@ -169,6 +193,7 @@ const login = async (context, result = createServiceResponder()) => {
       }
     })
   }
+  await clearLoginFailures(email)
 
   const session = await issueAuthSession(user, result, context, null, {
     setRefreshCookie: !isMobileClient(context)
@@ -225,6 +250,30 @@ const refreshSession = async (/** @type {ReturnType<typeof import('../utils/cont
     })
 
     if (storedRefreshToken && storedRefreshToken.userId === decoded.id && storedRefreshToken.revokedAt) {
+      // Contain the replay like "sign out everywhere": refuse the access tokens
+      // already issued and every sign-in session, not only the refresh tokens.
+      // The database cutoff holds even if the Redis records below are lost.
+      await prisma.user.update({
+        where: { id: decoded.id },
+        data: { sessionsRevokedAt: now }
+      })
+      const activeSessions = await prisma.refreshToken.findMany({
+        where: { userId: decoded.id, revokedAt: null },
+        select: { id: true, familyId: true }
+      })
+      try {
+        await revokeAllAccessTokensForUser(decoded.id, { throwOnFailure: true })
+        await revokeSessions([
+          storedRefreshToken.familyId || storedRefreshToken.id,
+          ...activeSessions.map((session) => session.familyId || session.id)
+        ], { throwOnFailure: true })
+      } catch (error) {
+        logger.error('Refresh token reuse: access token revocation failed', {
+          userId: decoded.id,
+          message: errorInfo(error).message
+        })
+      }
+
       await prisma.refreshToken.updateMany({
         where: {
           userId: decoded.id,
@@ -268,8 +317,7 @@ const refreshSession = async (/** @type {ReturnType<typeof import('../utils/cont
       storedRefreshToken.revokedAt ||
       storedRefreshToken.expiresAt <= now ||
       storedRefreshToken.user.deletedAt ||
-      (storedRefreshToken.user.passwordChangedAt &&
-        (!Number.isFinite(decoded.iat) || decoded.iat <= Math.floor(storedRefreshToken.user.passwordChangedAt.getTime() / 1000))) ||
+      getTokenCutoffReason(decoded.iat, storedRefreshToken.user) !== null ||
       !storedRefreshToken.user.isActive
     ) {
       return result.withStatus(401, { message: 'Refresh token is invalid or expired' })
@@ -334,49 +382,79 @@ const logout = async (context, result = createServiceResponder()) => {
   if (refreshToken != null && (typeof refreshToken !== 'string' || refreshToken.length > 4096)) {
     return result.withStatus(400, { message: 'Invalid refresh token' })
   }
+  const pushToken = isMobileClient(context) ? context.body?.pushToken : null
+  const devicePushToken = typeof pushToken === 'string' && pushToken.length > 0 && pushToken.length <= 4096 ? pushToken : null
+
+  // Access-token revocation can fail (Redis down). The rest of the logout must
+  // still happen: the refresh token is revoked and the cookies are cleared, so
+  // the session cannot be renewed. The caller is then told the access token
+  // could not be revoked and stays valid until it expires.
+  let accessRevocationFailed = false
   try {
     await revokeAccessTokenFromRequest(context, { throwOnFailure: true })
   } catch (error) {
-    logger.warn('Logout blocked because access token revocation failed', {
+    accessRevocationFailed = true
+    logger.warn('Access token revocation failed during logout; revoking the session anyway', {
       message: errorInfo(error).message,
       userId: context.user?.id
     })
-    await waitForMinimumDuration(startedAt, LOGOUT_MIN_RESPONSE_MS)
-    return result.withStatus(503, REVOCATION_UNAVAILABLE_RESPONSE)
   }
 
-  if (!refreshToken) {
-    result.expireCookie('refreshToken', {
-      ...getRefreshCookieOptions(context),
-      expires: new Date(0)
-    })
-    clearAccessCookie(result, context)
-    clearCsrfCookie(result, context)
+  /** @type {Array<string | null | undefined>} */
+  const sessionsToRevoke = [getRequestSessionId(context)]
 
-    if (context.user?.id) {
-      await recordAuditLog({
-        actorId: context.user.id,
-        actorRole: context.user.role,
-        action: 'AUTH_LOGOUT',
-        entityType: 'AuthSession',
-        metadata: {
-          ipAddress: getRequestIpAddress(context),
-          userAgent: getRequestUserAgent(context)
-        }
-      })
+  if (refreshToken) {
+    const tokenHash = hashToken(refreshToken)
+    const storedToken = await prisma.refreshToken.findFirst({
+      where: { tokenHash },
+      select: { id: true, userId: true, familyId: true }
+    })
+
+    await prisma.refreshToken.updateMany({
+      where: {
+        tokenHash,
+        revokedAt: null
+      },
+      data: { revokedAt: new Date() }
+    })
+
+    // A refresh running at the same time may already have replaced this token
+    // with a successor. Revoke the whole sign-in family. The second pass runs
+    // after the first has waited for any in-flight rotation to commit, so it
+    // also sees a successor inserted in the meantime.
+    const familyId = storedToken?.familyId || storedToken?.id
+    sessionsToRevoke.push(familyId)
+    if (familyId) {
+      const familyWhere = {
+        userId: storedToken.userId,
+        revokedAt: null,
+        OR: [{ familyId }, { id: familyId }]
+      }
+      await prisma.refreshToken.updateMany({ where: familyWhere, data: { revokedAt: new Date() } })
+      await prisma.refreshToken.updateMany({ where: familyWhere, data: { revokedAt: new Date() } })
     }
 
-    await waitForMinimumDuration(startedAt, LOGOUT_MIN_RESPONSE_MS)
-    return result.ok({ message: 'Logged out successfully' })
+    // Stop push notifications to this device once it signs out. The token is
+    // only removed for the refresh token's owner, so a caller cannot unregister
+    // another user's device.
+    if (devicePushToken && storedToken?.userId) {
+      await prisma.deviceToken.deleteMany({
+        where: { token: devicePushToken, userId: storedToken.userId }
+      })
+    }
   }
 
-  await prisma.refreshToken.updateMany({
-    where: {
-      tokenHash: hashToken(refreshToken),
-      revokedAt: null
-    },
-    data: { revokedAt: new Date() }
-  })
+  // Refuse every access token of this sign-in, including one a concurrent
+  // refresh minted with its own jti before or after this logout.
+  try {
+    await revokeSessions(sessionsToRevoke, { throwOnFailure: true })
+  } catch (error) {
+    accessRevocationFailed = true
+    logger.warn('Session revocation failed during logout', {
+      message: errorInfo(error).message,
+      userId: context.user?.id
+    })
+  }
 
   result.expireCookie('refreshToken', {
     ...getRefreshCookieOptions(context),
@@ -399,6 +477,15 @@ const logout = async (context, result = createServiceResponder()) => {
   }
 
   await waitForMinimumDuration(startedAt, LOGOUT_MIN_RESPONSE_MS)
+
+  if (accessRevocationFailed) {
+    return result.withStatus(503, {
+      message: 'You were signed out, but this session could not be revoked everywhere right now. It expires on its own within a few minutes.',
+      code: 'ACCESS_REVOCATION_UNAVAILABLE',
+      sessionCleared: true
+    })
+  }
+
   result.ok({ message: 'Logged out successfully' })
 }
 
@@ -412,6 +499,16 @@ const logoutAll = async (context, result = createServiceResponder()) => {
   try {
     await revokeAccessTokenFromRequest(context, { throwOnFailure: true })
     await revokeAllAccessTokensForUser(context.user.id, { throwOnFailure: true })
+    // Also revoke every sign-in session, so access tokens a concurrent refresh
+    // is minting right now are refused too.
+    const activeSessions = await prisma.refreshToken.findMany({
+      where: { userId: context.user.id, revokedAt: null },
+      select: { id: true, familyId: true }
+    })
+    await revokeSessions([
+      getRequestSessionId(context),
+      ...activeSessions.map((session) => session.familyId || session.id)
+    ], { throwOnFailure: true })
   } catch (error) {
     logger.warn('Logout-all blocked because access token revocation failed', {
       message: errorInfo(error).message,
@@ -427,6 +524,9 @@ const logoutAll = async (context, result = createServiceResponder()) => {
     },
     data: { revokedAt: new Date() }
   })
+  // Signed-out devices must stop receiving this account's pushes. Each
+  // device registers its token again after its next sign-in.
+  await prisma.deviceToken.deleteMany({ where: { userId: context.user.id } })
 
   result.expireCookie('refreshToken', {
     ...getRefreshCookieOptions(context),

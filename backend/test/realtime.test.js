@@ -244,8 +244,9 @@ const createLifecycleHarness = async () => {
     serverSideEmit(event, ...args) { for (const server of servers) if (server !== this) server.handlers[event](...args) }
     async close() { for (const socket of this.sockets.sockets.values()) socket.disconnect(true) }
   }
+  const revokedKeys = new Set()
   const redis = {
-    exists: async () => revoked ? 1 : 0,
+    exists: async (keys) => (revoked || [].concat(keys).some((key) => revokedKeys.has(key))) ? 1 : 0,
     duplicate: () => ({ on() {}, connect: async () => {}, quit: async () => {} })
   }
   const mocks = {
@@ -272,11 +273,11 @@ const createLifecycleHarness = async () => {
     server.handlers.connection(socket)
     return socket
   }
-  return { modules, user, token, connect, revoke: () => { revoked = true }, outage: () => { redisReady = false }, close: () => Promise.all(modules.map(m => m.closeRealtime())) }
+  return { modules, user, token, connect, revoke: () => { revoked = true }, revokeSession: (sid) => { revokedKeys.add(`trilearn:revoked:sid:${sid}`) }, outage: () => { redisReady = false }, close: () => Promise.all(modules.map(m => m.closeRealtime())) }
 }
 
 test('local and remote passive listeners are reauthorized before notification delivery', async () => {
-  for (const invalidate of ['revoke', 'password', 'disabled', 'outage']) {
+  for (const invalidate of ['revoke', 'password', 'disabled', 'outage', 'mustChangePassword']) {
     const h = await createLifecycleHarness()
     try {
       const local = await h.connect(0)
@@ -287,6 +288,7 @@ test('local and remote passive listeners are reauthorized before notification de
       assert.equal(remote.events.length, 1)
       if (invalidate === 'password') h.user.passwordChangedAt = new Date()
       else if (invalidate === 'disabled') h.user.isActive = false
+      else if (invalidate === 'mustChangePassword') h.user.mustChangePassword = true
       else h[invalidate]()
       await h.modules[0].emitNotificationCreated(h.user.id, { id: 'secret' })
       await new Promise(resolve => setImmediate(resolve))
@@ -310,6 +312,32 @@ test('socket handshake and auth refresh reject password cutoffs; fresh sessions 
     assert.deepEqual(ack, { ok: false })
     const fresh = await h.connect(1, h.token({ iat: Math.floor(Date.now() / 1000) }))
     assert.equal(fresh.connected, true)
+  } finally { await h.close() }
+})
+
+test('sockets refuse access tokens from a revoked sign-in session', async () => {
+  const h = await createLifecycleHarness()
+  try {
+    const sessionToken = h.token({ sid: 'family-1', jti: 'raced-jti' })
+    const socket = await h.connect(0, sessionToken)
+    await h.modules[0].emitNotificationCreated(h.user.id, { id: 'before' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(socket.events.length, 1)
+
+    h.revokeSession('family-1')
+    await h.modules[0].emitNotificationCreated(h.user.id, { id: 'after' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(socket.events.length, 1)
+    assert.equal(socket.connected, false)
+    await assert.rejects(() => h.connect(1, sessionToken), /revoked/)
+  } finally { await h.close() }
+})
+
+test('socket handshake rejects accounts that must change their password', async () => {
+  const h = await createLifecycleHarness()
+  try {
+    h.user.mustChangePassword = true
+    await assert.rejects(() => h.connect(0), /Password change required/)
   } finally { await h.close() }
 })
 

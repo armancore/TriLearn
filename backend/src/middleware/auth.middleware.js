@@ -1,3 +1,4 @@
+const { getTokenCutoffReason } = require('../utils/tokenCutoff')
 const { errorInfo } = require('../utils/errorInfo')
 const jwt = require('jsonwebtoken')
 const prisma = require('../utils/prisma')
@@ -5,7 +6,7 @@ const logger = require('../utils/logger')
 const { getInstructorDepartments } = require('../utils/instructorDepartments')
 const { getReadyRedisClient, isRedisConfigured } = require('../utils/redis')
 const { cacheRevokedJti, isRevokedJtiCached } = require('../utils/accessTokenRevocation')
-const { REVOKED_JTI_PREFIX } = require('../constants/auth')
+const { REVOKED_JTI_PREFIX, REVOKED_SESSION_PREFIX } = require('../constants/auth')
 const { ACCESS_TOKEN_COOKIE_NAME } = require('../utils/token')
 
 const getUserSelectShape = () => /** @type {const} */ ({
@@ -14,6 +15,7 @@ const getUserSelectShape = () => /** @type {const} */ ({
   isActive: true,
   mustChangePassword: true,
   passwordChangedAt: true,
+  sessionsRevokedAt: true,
   student: {
     select: {
       id: true,
@@ -107,9 +109,9 @@ const protect = async (/** @type {import('express').Request} */ req, /** @type {
       return res.status(401).json({ message: 'Invalid token type' })
     }
 
-    if (decoded.jti) {
+    if (decoded.jti || decoded.sid) {
       // REDIS-SAVE: in-memory negative cache avoids Redis EXISTS on every protected request
-      if (isRevokedJtiCached(decoded.jti)) {
+      if ((decoded.jti && isRevokedJtiCached(decoded.jti)) || (decoded.sid && isRevokedJtiCached(`sid:${decoded.sid}`))) {
         return res.status(401).json({ message: 'Token has been revoked' })
       }
 
@@ -121,8 +123,14 @@ const protect = async (/** @type {import('express').Request} */ req, /** @type {
       if (!redis && isRedisConfigured()) {
         return res.status(503).json({ message: 'Service temporarily unavailable. Please try again shortly.' })
       }
-      if (redis && await redis.exists(`${REVOKED_JTI_PREFIX}${decoded.jti}`)) {
-        cacheRevokedJti(decoded.jti)
+      // One EXISTS covers both this token and its sign-in session, so a token
+      // minted by a refresh that raced a logout is refused as well.
+      const revocationKeys = [
+        ...(decoded.jti ? [`${REVOKED_JTI_PREFIX}${decoded.jti}`] : []),
+        ...(decoded.sid ? [`${REVOKED_SESSION_PREFIX}${decoded.sid}`] : [])
+      ]
+      if (redis && Number(await redis.exists(revocationKeys.length === 1 ? revocationKeys[0] : revocationKeys)) > 0) {
+        if (decoded.jti) cacheRevokedJti(decoded.jti)
         return res.status(401).json({ message: 'Token has been revoked' })
       }
     }
@@ -133,11 +141,12 @@ const protect = async (/** @type {import('express').Request} */ req, /** @type {
       return res.status(401).json({ message: 'User is not authorized' })
     }
 
-    if (decoded?.iat && user.passwordChangedAt) {
-      const changedAt = Math.floor(user.passwordChangedAt.getTime() / 1000)
-      if (decoded.iat <= changedAt) {
-        return res.status(401).json({ message: 'Password was changed. Please log in again.' })
-      }
+    const cutoffReason = getTokenCutoffReason(decoded?.iat, user)
+    if (cutoffReason === 'PASSWORD_CHANGED') {
+      return res.status(401).json({ message: 'Password was changed. Please log in again.' })
+    }
+    if (cutoffReason === 'SESSIONS_REVOKED') {
+      return res.status(401).json({ message: 'This session has ended. Please log in again.' })
     }
 
     if (user.mustChangePassword && !isAllowedDuringPasswordChange(req)) {

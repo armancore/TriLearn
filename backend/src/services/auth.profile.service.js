@@ -50,6 +50,8 @@ const getStudentIdQr = async (context, result = createServiceResponder()) => {
 
   const qrPayload = signQrPayload({
     type: 'Student',
+    // The permanent record ID: roll numbers can be reassigned to another student.
+    studentId: user.student.id,
     rollNumber: user.student.rollNumber,
     name: user.name,
     department: user.student.department || '',

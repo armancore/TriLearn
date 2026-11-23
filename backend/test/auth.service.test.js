@@ -19,9 +19,20 @@ if (typeof jest === 'undefined') {
     },
     refreshToken: {
       findUnique: jest.fn(),
+      findFirst: jest.fn(),
+      findMany: jest.fn(),
       updateMany: jest.fn(),
       create: jest.fn()
+    },
+    deviceToken: {
+      deleteMany: jest.fn()
     }
+  }))
+
+  jest.mock('../src/utils/loginFailures', () => ({
+    getLoginFailures: jest.fn(),
+    recordLoginFailure: jest.fn(),
+    clearLoginFailures: jest.fn()
   }))
 
   jest.mock('../src/utils/redis', () => ({
@@ -48,6 +59,8 @@ if (typeof jest === 'undefined') {
   jest.mock('../src/utils/accessTokenRevocation', () => ({
     revokeAccessTokenFromRequest: jest.fn(),
     revokeAllAccessTokensForUser: jest.fn(),
+    revokeSessions: jest.fn(),
+    getRequestSessionId: jest.fn(() => null),
     trackAccessToken: jest.fn()
   }))
 
@@ -71,7 +84,8 @@ if (typeof jest === 'undefined') {
 
   const bcrypt = require('bcryptjs')
   const prisma = require('../src/utils/prisma')
-  const { revokeAccessTokenFromRequest } = require('../src/utils/accessTokenRevocation')
+  const { revokeAccessTokenFromRequest, revokeAllAccessTokensForUser, revokeSessions } = require('../src/utils/accessTokenRevocation')
+  const loginFailures = require('../src/utils/loginFailures')
   const authAccountService = require('../src/services/auth.account.service')
   const authSessionService = require('../src/services/auth.session.service')
 
@@ -113,7 +127,12 @@ if (typeof jest === 'undefined') {
     prisma.$transaction.mockImplementation(async (callback) => callback(prisma))
     prisma.refreshToken.create.mockResolvedValue({})
     prisma.refreshToken.updateMany.mockResolvedValue({ count: 1 })
-    prisma.user.update.mockImplementation(async ({ data }) => baseUser(data))
+    prisma.user.update.mockImplementation(async () => baseUser({ failedLoginAttempts: 1 }))
+    prisma.refreshToken.findMany.mockResolvedValue([])
+    prisma.refreshToken.findFirst.mockResolvedValue(null)
+    // Visible lockout and the captcha come from the per-email counter.
+    loginFailures.getLoginFailures.mockResolvedValue({ count: 0, retryAfterSeconds: null })
+    loginFailures.recordLoginFailure.mockResolvedValue({ count: 1, retryAfterSeconds: 900 })
   })
 
   describe('auth session service login', () => {
@@ -143,7 +162,7 @@ if (typeof jest === 'undefined') {
       ]))
     })
 
-    test('invalid password returns 401 and increments failedLoginAttempts', async () => {
+    test('invalid password returns 401 and counts the failure atomically', async () => {
       const user = baseUser()
       prisma.user.findUnique.mockResolvedValueOnce(user)
       bcrypt.compare.mockResolvedValueOnce(false)
@@ -153,19 +172,18 @@ if (typeof jest === 'undefined') {
       }))
 
       expect(statusCodeOf(result)).toBe(401)
-      expect(result.body).toEqual({ message: 'Invalid credentials' })
+      expect(result.body).toEqual(expect.objectContaining({ message: 'Invalid credentials' }))
       expect(prisma.user.update).toHaveBeenCalledWith({
         where: { id: user.id },
-        data: {
-          failedLoginAttempts: 1,
-          lockedUntil: null
-        }
+        data: { failedLoginAttempts: { increment: 1 } },
+        select: { failedLoginAttempts: true }
       })
+      expect(loginFailures.recordLoginFailure).toHaveBeenCalled()
     })
 
-    test('account locked returns 401 with retryAfter', async () => {
-      const lockedUntil = new Date(Date.now() + 60_000)
-      prisma.user.findUnique.mockResolvedValueOnce(baseUser({ lockedUntil }))
+    test('an email past the failure limit returns 401 with retryAfter', async () => {
+      loginFailures.getLoginFailures.mockResolvedValueOnce({ count: 5, retryAfterSeconds: 60 })
+      prisma.user.findUnique.mockResolvedValueOnce(baseUser())
       bcrypt.compare.mockResolvedValueOnce(true)
 
       const result = await callService(authSessionService.login, createContext({
@@ -173,13 +191,24 @@ if (typeof jest === 'undefined') {
       }))
 
       expect(statusCodeOf(result)).toBe(401)
-      expect(result.body).toEqual({
-        message: 'Invalid credentials',
-        retryAfter: expect.any(Number)
-      })
+      expect(result.body).toEqual({ message: 'Invalid credentials', retryAfter: 60 })
+    })
+
+    test('a locked account is refused even with the correct password', async () => {
+      prisma.user.findUnique.mockResolvedValueOnce(baseUser({ lockedUntil: new Date(Date.now() + 60_000) }))
+      bcrypt.compare.mockResolvedValueOnce(true)
+
+      const result = await callService(authSessionService.login, createContext({
+        body: { email: 'student@example.com', password: 'correct-password' }
+      }))
+
+      expect(statusCodeOf(result)).toBe(401)
+      expect(result.body).toEqual(expect.objectContaining({ message: 'Invalid credentials' }))
+      expect(prisma.refreshToken.create).not.toHaveBeenCalled()
     })
 
     test('third failed attempt returns requiresCaptcha', async () => {
+      loginFailures.getLoginFailures.mockResolvedValueOnce({ count: 3, retryAfterSeconds: 600 })
       const user = baseUser({ failedLoginAttempts: 2 })
       prisma.user.findUnique.mockResolvedValueOnce(user)
       bcrypt.compare.mockResolvedValueOnce(false)
@@ -254,9 +283,12 @@ if (typeof jest === 'undefined') {
       },
       data: { revokedAt: expect.any(Date) }
     })
+    expect(revokeAllAccessTokensForUser).toHaveBeenCalledWith('user-1', { throwOnFailure: true })
+    expect(revokeSessions).toHaveBeenCalled()
   })
 
   test('logout valid session revokes access token and refresh token', async () => {
+    prisma.refreshToken.findFirst.mockResolvedValueOnce({ id: 'token-1', userId: 'user-1', familyId: 'family-1' })
     const result = await callService(authSessionService.logout, createContext({
       cookies: { refreshToken: 'valid-refresh-token' }
     }))
@@ -271,5 +303,6 @@ if (typeof jest === 'undefined') {
       },
       data: { revokedAt: expect.any(Date) }
     })
+    expect(revokeSessions).toHaveBeenCalledWith([null, 'family-1'], { throwOnFailure: true })
   })
 }

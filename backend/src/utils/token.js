@@ -2,7 +2,7 @@ const crypto = require('crypto')
 const jwt = require('jsonwebtoken')
 const { getCookieSecurity } = require('./cookieSecurity')
 
-const ACCESS_TOKEN_EXPIRES_IN = process.env.ACCESS_TOKEN_EXPIRES_IN || '15m'
+const { getAccessTokenLifetimeSeconds } = require('./tokenLifetime')
 const ACCESS_TOKEN_COOKIE_NAME = 'accessToken'
 const REFRESH_TOKEN_EXPIRES_DAYS = parseInt(process.env.REFRESH_TOKEN_EXPIRES_DAYS || '7', 10)
 
@@ -23,15 +23,18 @@ const getRefreshSecret = () => {
   return process.env.JWT_REFRESH_SECRET
 }
 
-const signAccessToken = (/** @type {{id: string, role: string}} */ user) => jwt.sign(
+const signAccessToken = (/** @type {{id: string, role: string}} */ user, /** @type {{ sessionId?: string | null }} */ { sessionId = null } = {}) => jwt.sign(
   {
     id: user.id,
     role: user.role,
     type: 'access',
-    jti: crypto.randomUUID()
+    jti: crypto.randomUUID(),
+    // The sign-in session (refresh-token family) this token belongs to.
+    ...(sessionId ? { sid: sessionId } : {})
   },
   getAccessSecret(),
-  { expiresIn: ACCESS_TOKEN_EXPIRES_IN }
+  // A number is read as seconds; the parser rejects lifetimes over 24h.
+  { expiresIn: getAccessTokenLifetimeSeconds() }
 )
 
 const signRefreshToken = (/** @type {{id: string, role: string}} */ user) => jwt.sign(

@@ -4,7 +4,8 @@ const logger = require('./logger')
 const { getReadyRedisClient } = require('./redis')
 const {
   REVOKED_JTI_PREFIX,
-  USER_ACCESS_JTI_PREFIX
+  USER_ACCESS_JTI_PREFIX,
+  REVOKED_SESSION_PREFIX
 } = require('../constants/auth')
 const { ACCESS_TOKEN_COOKIE_NAME } = require('./token')
 
@@ -67,15 +68,22 @@ const getRequestAccessToken = (/** @type {Pick<import("express").Request, "heade
   return typeof cookieToken === 'string' && cookieToken.trim() ? cookieToken.trim() : null
 }
 
-// Access tokens live for minutes; no revocation record needs to outlive a day.
-const MAX_REVOCATION_TTL_SECONDS = 24 * 60 * 60
+const { MAX_REVOCATION_RETENTION_SECONDS, REVOCATION_MARGIN_SECONDS } = require('./tokenLifetime')
 
 const getRemainingTtlSeconds = (/** @type {unknown} */ exp) => {
   if (typeof exp !== "number" || !Number.isFinite(exp)) {
     return 0
   }
 
-  return Math.min(MAX_REVOCATION_TTL_SECONDS, Math.max(0, exp - Math.floor(Date.now() / 1000)))
+  // A per-token record lives through that token's own expiry (taken from a
+  // verified or server-issued token), not the currently configured lifetime,
+  // so tokens issued before the lifetime was shortened stay refused. The cap
+  // bounds the record whatever the claim says.
+  const remaining = exp - Math.floor(Date.now() / 1000)
+  if (remaining <= 0) {
+    return 0
+  }
+  return Math.min(MAX_REVOCATION_RETENTION_SECONDS, remaining + REVOCATION_MARGIN_SECONDS)
 }
 
 const createRevocationUnavailableError = () => Object.assign(
@@ -227,8 +235,73 @@ const revokeAllAccessTokensForUser = async (/** @type {string} */ userId, { thro
   }
 }
 
+
+/**
+ * Revokes every access token of the given sign-in sessions (refresh-token
+ * families), including ones a concurrent refresh is still minting. The record
+ * is kept for the full configured access-token lifetime plus a margin, so no
+ * token of the session can outlive it.
+ * @param {Array<string | null | undefined>} sessionIds
+ */
+const revokeSessions = async (sessionIds, { throwOnFailure = false } = {}) => {
+  const ids = [...new Set(sessionIds.filter((id) => typeof id === 'string' && id.length > 0))]
+  if (ids.length === 0) {
+    return 0
+  }
+
+  try {
+    const redis = await getReadyRedisClient({ context: 'session revocation' })
+    if (!redis) {
+      if (throwOnFailure) {
+        throw createRevocationUnavailableError()
+      }
+      return 0
+    }
+
+    for (const id of ids) {
+      await redis.set(`${REVOKED_SESSION_PREFIX}${id}`, '1', { EX: MAX_REVOCATION_RETENTION_SECONDS })
+      cacheRevokedJti(`sid:${id}`)
+    }
+    return ids.length
+  } catch (error) {
+    logger.warn('Failed to revoke sessions in Redis', { message: errorInfo(error).message })
+    if (throwOnFailure) {
+      throw error
+    }
+    return 0
+  }
+}
+
+/**
+ * True when the token's jti or its sign-in session has been revoked.
+ * @param {any} redis
+ * @param {{ jti?: string, sid?: string }} payload
+ */
+const isAccessTokenRevoked = async (redis, payload) => {
+  const keys = []
+  if (payload?.jti) keys.push(`${REVOKED_JTI_PREFIX}${payload.jti}`)
+  if (payload?.sid) keys.push(`${REVOKED_SESSION_PREFIX}${payload.sid}`)
+  if (!redis || keys.length === 0) return false
+  return Number(await redis.exists(keys)) > 0
+}
+
+/** The sign-in session of the request's access token, if it is a valid one. */
+const getRequestSessionId = (/** @type {Pick<import("express").Request, "headers" | "cookies" | "accessTokenPayload">} */ req) => {
+  const payload = req?.accessTokenPayload || (() => {
+    const token = getRequestAccessToken(req)
+    return token ? verifyAccessTokenForRevocation(token) : null
+  })()
+  return typeof payload?.sid === 'string' ? payload.sid : null
+}
+
+const isSessionRevokedCached = (/** @type {string | undefined} */ sid) => Boolean(sid) && isRevokedJtiCached(`sid:${sid}`)
+
 module.exports = {
   getBearerToken,
+  isAccessTokenRevoked,
+  isSessionRevokedCached,
+  getRequestSessionId,
+  revokeSessions,
   cacheRevokedJti,
   isRevokedJtiCached,
   revokeAccessToken,
