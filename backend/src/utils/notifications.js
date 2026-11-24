@@ -1,6 +1,7 @@
 const prisma = require('./prisma')
 const { emitNotificationCreated } = require('./realtime')
-const { hasFcmServiceAccount } = require('./fcm')
+const logger = require('./logger')
+const { errorInfo } = require('./errorInfo')
 const {
   CREATE_NOTIFICATIONS_JOB,
   notificationQueue
@@ -9,35 +10,21 @@ const {
 /** @param {string[]} userIds */
 const uniqueUserIds = (userIds = []) => [...new Set(userIds.filter(Boolean))]
 
-/** @param {string[]} userIds */
-const loadPushTargets = async (userIds = []) => {
-  const recipients = uniqueUserIds(userIds)
-
-  if (!recipients.length || !prisma.deviceToken?.findMany) {
-    return []
+/**
+ * Sends the device push for notifications created outside the queue worker,
+ * through the same delivery path the worker uses. A push failure never fails
+ * the notification itself.
+ * @param {import('@prisma/client').Notification[]} notifications
+ */
+const dispatchPushNotifications = async (notifications) => {
+  if (!notifications.length) return
+  try {
+    // Required lazily: the worker module requires this one.
+    const { deliverPushNotifications } = require('../jobs/notificationWorker')
+    await deliverPushNotifications(notifications)
+  } catch (error) {
+    logger.warn('Push delivery failed for a directly created notification', { message: errorInfo(error).message })
   }
-
-  return prisma.deviceToken.findMany({
-    where: {
-      userId: { in: recipients }
-    },
-    select: {
-      userId: true,
-      token: true,
-      platform: true
-    }
-  })
-}
-
-/** @param {{ userIds: string[] }} options */
-const dispatchPushNotifications = async ({ userIds }) => {
-  if (!hasFcmServiceAccount()) return { count: 0 }
-
-  // Push delivery is intentionally scaffolded but not yet connected to FCM.
-  // For now we count eligible device tokens so the rest of the notification
-  // pipeline can be exercised without attempting external delivery.
-  const pushTargets = await loadPushTargets(userIds)
-  return { count: pushTargets.length }
 }
 
 /**
@@ -107,8 +94,8 @@ const createNotification = async ({
     dedupeKey
   }).then(async (notification) => {
     if (notification) {
-      await dispatchPushNotifications({ userIds: [userId] })
       emitNotificationCreated(userId, notification)
+      await dispatchPushNotifications([notification])
     }
 
     return notification
@@ -157,7 +144,7 @@ const createNotifications = async ({
     createdNotifications.forEach((notification) => {
       emitNotificationCreated(notification.userId, notification)
     })
-    await dispatchPushNotifications({ userIds: createdNotifications.map((notification) => notification.userId) })
+    await dispatchPushNotifications(createdNotifications)
 
     return {
       count: createdNotifications.length,

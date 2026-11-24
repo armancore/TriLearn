@@ -125,17 +125,22 @@ const markAllNotificationsRead = async (context, result = createServiceResponder
  */
 const registerDeviceToken = async (context, result = createServiceResponder()) => {
     const { token, platform } = context.body
+  // App versions before iOS used Firebase registered APNs tokens without
+  // saying so; Android tokens have always come from FCM.
+  const provider = context.body.provider || (platform === 'IOS' ? 'APNS' : 'FCM')
 
   await prisma.deviceToken.upsert({
     where: { token },
     update: {
       userId: context.user.id,
-      platform
+      platform,
+      provider
     },
     create: {
       userId: context.user.id,
       token,
-      platform
+      platform,
+      provider
     }
   })
 

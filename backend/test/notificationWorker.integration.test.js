@@ -59,21 +59,27 @@ test('notification worker sends FCM pushes and removes stale device tokens', asy
       title: 'Exam Routine',
       message: 'The exam routine has been posted.',
       link: '/student/notices',
-      metadata: { noticeId: 'notice-1' },
+      metadata: { noticeId: 'notice-1', noticeRevision: 'rev-1' },
       dedupeKey: 'notice:notice-1:user-1'
     }
   ]
 
   const { createNotificationRecords } = loadWithMocks(resolveFromTest('src', 'jobs', 'notificationWorker.js'), {
+    '../utils/noticeNotifications': {
+      createNoticeNotifications: async () => ({ count: 0 }),
+      keepCurrentNoticeRecords: async (records) => records
+    },
     '../utils/prisma': {
       notification: {
-        createMany: async (payload) => ({ count: payload.data.length }),
-        findMany: async () => notifications
+        createManyAndReturn: async () => notifications
       },
       deviceToken: {
         findMany: async () => ([
-          { userId: 'user-1', token: 'token-ok', platform: 'ANDROID' },
-          { userId: 'user-1', token: 'token-stale', platform: 'IOS' }
+          { userId: 'user-1', token: 'token-ok', platform: 'ANDROID', provider: 'FCM' },
+          // An iOS device on the current app registers an FCM token.
+          { userId: 'user-1', token: 'token-stale', platform: 'IOS', provider: 'FCM' },
+          // An APNs token from an older iOS app: FCM cannot deliver to it.
+          { userId: 'user-1', token: 'apns-token', platform: 'IOS', provider: 'APNS' }
         ]),
         deleteMany: async (payload) => {
           deleteCalls.push(payload)
@@ -122,13 +128,15 @@ test('notification worker sends FCM pushes and removes stale device tokens', asy
   assert.equal(emitted[0].userId, 'user-1')
   assert.equal(pushCalls.length, 1)
   assert.deepEqual(pushCalls[0].tokens, ['token-ok', 'token-stale'])
-  assert.equal(pushCalls[0].title, 'Exam Routine')
-  assert.equal(pushCalls[0].body, 'The exam routine has been posted.')
+  // The phone may show the push to whoever is signed in, so it carries no content.
+  assert.equal(pushCalls[0].title, 'TriLearn')
+  assert.equal(pushCalls[0].body, 'You have a new update. Open TriLearn to see it.')
+  assert.doesNotMatch(JSON.stringify(pushCalls[0]), /Exam Routine|exam routine has been posted|notice-1/)
   assert.deepEqual(pushCalls[0].data, {
     notificationId: 'notification-1',
+    recipientId: 'user-1',
     type: 'NOTICE_POSTED',
-    link: '/student/notices',
-    metadata: { noticeId: 'notice-1' }
+    link: '/student/notices'
   })
   assert.equal(deleteCalls.length, 1)
   assert.deepEqual(deleteCalls[0].where.token.in, ['token-stale'])
@@ -153,8 +161,7 @@ test('notification worker keeps in-app delivery when FCM push fails', async () =
   const { createNotificationRecords } = loadWithMocks(resolveFromTest('src', 'jobs', 'notificationWorker.js'), {
     '../utils/prisma': {
       notification: {
-        createMany: async (payload) => ({ count: payload.data.length }),
-        findMany: async () => notifications
+        createManyAndReturn: async () => notifications
       },
       deviceToken: {
         findMany: async () => ([
@@ -205,6 +212,62 @@ test('notification worker keeps in-app delivery when FCM push fails', async () =
   assert.equal(loggedErrors.length, 1)
   assert.equal(loggedErrors[0].message, 'FCM push delivery failed without failing notification job')
   assert.equal(loggedErrors[0].meta.requestId, 'request-123')
+})
+
+test('notification worker announces only rows this call inserted', async () => {
+  const emitted = []
+  const pushCalls = []
+  const inserted = []
+  const { createNotificationRecords } = loadWithMocks(resolveFromTest('src', 'jobs', 'notificationWorker.js'), {
+    '../utils/prisma': {
+      notification: {
+        createManyAndReturn: async ({ data, skipDuplicates }) => {
+          assert.equal(skipDuplicates, true)
+          // The keyed row already exists from an earlier attempt of this job.
+          return data.filter((record) => !record.dedupeKey).map((record, index) => {
+            const row = { id: `new-${index}`, ...record }
+            inserted.push(row)
+            return row
+          })
+        }
+      },
+      deviceToken: {
+        findMany: async () => ([{ userId: 'user-3', token: 'token-3', platform: 'ANDROID', provider: 'FCM' }]),
+        deleteMany: async () => ({ count: 0 })
+      }
+    },
+    '../utils/logger': { info: () => {}, error: () => {} },
+    '../utils/mailer': { sendMail: async () => {} },
+    '../utils/fcm': {
+      sendPushNotification: async (tokens, title, body, data) => {
+        pushCalls.push(data)
+        return [{ token: 'token-3', success: true, stale: false }]
+      }
+    },
+    '../utils/realtime': {
+      emitNotificationCreated: (userId, notification) => { emitted.push(notification.id) }
+    },
+    './notificationQueue': {
+      NOTIFICATION_QUEUE_NAME: 'notifications',
+      CREATE_NOTIFICATIONS_JOB: 'create-notifications',
+      NOTICE_POSTED_JOB: 'notice-posted',
+      PASSWORD_RESET_EMAIL_JOB: 'password-reset-email',
+      BULK_STUDENT_IMPORT_JOB: 'bulk-student-import',
+      getNotificationQueueConnection: () => null
+    },
+    bullmq: { Worker: class MockWorker {} }
+  })
+
+  const result = await createNotificationRecords([
+    { userId: 'user-3', type: 'ANNOUNCEMENT', title: 'Already sent', message: 'x', dedupeKey: 'announcement:user-3' },
+    { userId: 'user-3', type: 'ANNOUNCEMENT', title: 'No key', message: 'y' }
+  ], 'request-456')
+
+  assert.equal(result.count, 1)
+  assert.equal(inserted.length, 1)
+  assert.deepEqual(emitted, ['new-0'])
+  assert.equal(pushCalls.length, 1)
+  assert.equal(pushCalls[0].notificationId, 'new-0')
 })
 
 test('notification worker cleans up failed bulk import uploads', async () => {
@@ -293,4 +356,67 @@ test('worker preserves retry input and cleans up on exhausted or unrecoverable f
   worker.emit('failed', job, new UnrecoverableError('invalid input'))
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(deleted.length, 2)
+})
+
+test('a queued notice notification uses the current notice, or nothing once it is deleted', async () => {
+  const notified = []
+  let stored = { id: 'notice-1', title: 'Corrected', content: 'Corrected text', audience: 'STUDENTS', targetDepartment: 'CS' }
+  const { processNotificationJob } = loadWithMocks(resolveFromTest('src', 'jobs', 'notificationWorker.js'), {
+    '../utils/prisma': { notice: { findUnique: async () => stored } },
+    '../utils/noticeNotifications': {
+      createNoticeNotifications: async ({ notice }) => { notified.push(notice); return { count: 1 } }
+    },
+    '../utils/logger': { info: () => {}, error: () => {} },
+    '../utils/mailer': { sendMail: async () => {} },
+    './notificationQueue': {
+      NOTIFICATION_QUEUE_NAME: 'notifications',
+      CREATE_NOTIFICATIONS_JOB: 'create-notifications',
+      NOTICE_POSTED_JOB: 'notice-posted',
+      PASSWORD_RESET_EMAIL_JOB: 'password-reset-email',
+      BULK_STUDENT_IMPORT_JOB: 'bulk-student-import',
+      getNotificationQueueConnection: () => null
+    },
+    bullmq: { Worker: class MockWorker {} }
+  })
+
+  const queued = { id: 'notice-1', title: 'Original', content: 'Original text', audience: 'ALL', targetDepartment: null }
+  await processNotificationJob({ name: 'notice-posted', data: { notice: queued } })
+  assert.equal(notified.length, 1)
+  assert.equal(notified[0].content, 'Corrected text')
+  assert.equal(notified[0].audience, 'STUDENTS')
+
+  stored = null
+  const result = await processNotificationJob({ name: 'notice-posted', data: { notice: queued } })
+  assert.equal(notified.length, 1)
+  assert.equal(result.count, 0)
+})
+
+test('a queued notice notification is dropped if the notice changed or the recipient left its audience', async () => {
+  const { getNoticeRevision, keepCurrentNoticeRecords } = loadWithMocks(resolveFromTest('src', 'utils', 'noticeNotifications.js'), {
+    './prisma': {
+      notice: { findUnique: async ({ where }) => notices[where.id] || null },
+      user: { findMany: async ({ where }) => where.AND[1].id.in.filter((id) => id !== 'moved-away').map((id) => ({ id })) }
+    },
+    './notifications': { createNotifications: async () => ({ count: 0 }) }
+  })
+  const original = { id: 'n1', title: 'Exam', content: 'Original text', audience: 'ALL', targetDepartment: null, targetSemester: null }
+  const notices = { n1: original }
+  const revision = getNoticeRevision(original)
+  const record = (userId, noticeId = 'n1', rev = revision) => ({ userId, metadata: { noticeId, noticeRevision: rev } })
+  const other = { userId: 'u9', metadata: { assignmentId: 'a1' } }
+
+  // Unchanged notice: eligible recipients are kept, a recipient no longer in
+  // the audience is dropped, and unrelated notifications pass through.
+  let kept = await keepCurrentNoticeRecords([record('u1'), record('moved-away'), other])
+  assert.deepEqual(kept.map((r) => r.userId), ['u1', 'u9'])
+
+  // Edited between the two jobs: the old text is not stored.
+  notices.n1 = { ...original, content: 'Corrected text', audience: 'STUDENTS' }
+  kept = await keepCurrentNoticeRecords([record('u1'), other])
+  assert.deepEqual(kept.map((r) => r.userId), ['u9'])
+
+  // Deleted between the two jobs.
+  delete notices.n1
+  kept = await keepCurrentNoticeRecords([record('u1')])
+  assert.equal(kept.length, 0)
 })

@@ -2,8 +2,8 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { getNoticeRecipientWhere } = require('../src/utils/noticeNotifications')
 
-test('untargeted ALL notices still go to every active user', () => {
-  assert.deepEqual(getNoticeRecipientWhere({ audience: 'ALL', targetDepartment: null, targetSemester: null }), { isActive: true })
+test('untargeted ALL notices go to every active user except gatekeepers', () => {
+  assert.deepEqual(getNoticeRecipientWhere({ audience: 'ALL', targetDepartment: null, targetSemester: null }), { isActive: true, role: { not: 'GATEKEEPER' } })
 })
 
 test('department-targeted ALL notices only reach that department and notice staff', () => {

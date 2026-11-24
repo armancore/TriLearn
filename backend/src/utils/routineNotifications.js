@@ -1,5 +1,6 @@
+const crypto = require('crypto')
 /** @typedef {import('@prisma/client').Routine & {subject?: {name: string, code: string}}} RoutineSnapshot */
-/** @typedef {{event: string, routineId?: string, routine?: RoutineSnapshot}} RoutineJob */
+/** @typedef {{event: string, routineId?: string, routine?: RoutineSnapshot, revision?: string}} RoutineJob */
 const prisma = require('./prisma')
 const { createNotifications } = require('./notifications')
 const { inferRoutineLink } = require('./notificationLinks')
@@ -122,7 +123,7 @@ const notifyRoutineRecipients = async ({ recipients, routine, event, title, mess
   }
 }
 
-const notifyRoutineCreated = async (/** @type {RoutineSnapshot} */ routine) => {
+const notifyRoutineCreated = async (/** @type {RoutineSnapshot} */ routine, /** @type {string} */ revision) => {
   const recipients = await getRoutineNotificationRecipients({
     department: routine.department,
     semester: routine.semester,
@@ -136,11 +137,11 @@ const notifyRoutineCreated = async (/** @type {RoutineSnapshot} */ routine) => {
     event: 'ROUTINE_CREATED',
     title: 'Subject added to routine',
     message: `${routine.subject?.name || 'A subject'} (${routine.subject?.code || 'N/A'}) ${routine.classType === 'WORKSHOP' ? 'workshop' : 'class'} was added on ${routine.dayOfWeek} ${routine.startTime}-${routine.endTime} for ${getRoutineAudienceLabel(routine)}.${routine.note ? ` ${routine.note}` : ''}`,
-    dedupeKeyFactory: (/** @type {string} */ userId) => `routine-created:${routine.combinedGroupId || routine.id}:${userId}`
+    dedupeKeyFactory: (/** @type {string} */ userId) => `routine-created:${routine.combinedGroupId || routine.id}:${revision}:${userId}`
   })
 }
 
-const notifyRoutineDeleted = async (/** @type {RoutineSnapshot} */ routine) => {
+const notifyRoutineDeleted = async (/** @type {RoutineSnapshot} */ routine, /** @type {string} */ revision) => {
   const recipients = await getRoutineNotificationRecipients({
     department: routine.department,
     semester: routine.semester,
@@ -154,11 +155,11 @@ const notifyRoutineDeleted = async (/** @type {RoutineSnapshot} */ routine) => {
     event: 'ROUTINE_DELETED',
     title: 'Subject removed from routine',
     message: `${routine.subject?.name || 'A subject'} (${routine.subject?.code || 'N/A'}) was removed from ${routine.dayOfWeek} ${routine.startTime}-${routine.endTime} for ${getRoutineAudienceLabel(routine)}.`,
-    dedupeKeyFactory: (/** @type {string} */ userId) => `routine-deleted:${routine.id}:${userId}`
+    dedupeKeyFactory: (/** @type {string} */ userId) => `routine-deleted:${routine.id}:${revision}:${userId}`
   })
 }
 
-const notifyRoutineUpdated = async (/** @type {RoutineSnapshot} */ routine) => {
+const notifyRoutineUpdated = async (/** @type {RoutineSnapshot} */ routine, /** @type {string} */ revision) => {
   const recipients = await getRoutineNotificationRecipients({
     department: routine.department,
     semester: routine.semester,
@@ -172,7 +173,7 @@ const notifyRoutineUpdated = async (/** @type {RoutineSnapshot} */ routine) => {
     event: 'ROUTINE_UPDATED',
     title: 'Routine updated',
     message: `${routine.subject?.name || 'A subject'} (${routine.subject?.code || 'N/A'}) is now scheduled as ${String(routine.classType || 'LECTURE').toLowerCase()} on ${routine.dayOfWeek} ${routine.startTime}-${routine.endTime} for ${getRoutineAudienceLabel(routine)}.${routine.note ? ` ${routine.note}` : ''}`,
-    dedupeKeyFactory: (/** @type {string} */ userId) => `routine-updated:${routine.id}:${Date.now()}:${userId}`
+    dedupeKeyFactory: (/** @type {string} */ userId) => `routine-updated:${routine.id}:${revision}:${userId}`
   })
 }
 
@@ -192,35 +193,42 @@ const loadRoutine = async (/** @type {string | undefined} */ routineId, /** @typ
 }
 
 /** @param {RoutineJob} options */
-const processRoutineNotificationJob = async ({ event, routineId, routine }) => {
+const processRoutineNotificationJob = async ({ event, routineId, routine, revision }) => {
+  // Jobs queued before revisions existed carry none; give them a fixed one.
+  const changeRevision = revision || 'initial'
   const loadedRoutine = await loadRoutine(routineId, routine)
   if (!loadedRoutine) {
     return { count: 0 }
   }
 
   if (event === 'created') {
-    return notifyRoutineCreated(loadedRoutine)
+    return notifyRoutineCreated(loadedRoutine, changeRevision)
   }
 
   if (event === 'updated') {
-    return notifyRoutineUpdated(loadedRoutine)
+    return notifyRoutineUpdated(loadedRoutine, changeRevision)
   }
 
   if (event === 'deleted') {
-    return notifyRoutineDeleted(loadedRoutine)
+    return notifyRoutineDeleted(loadedRoutine, changeRevision)
   }
 
   throw new Error(`Unknown routine notification event: ${event}`)
 }
 
 /** @param {RoutineJob} options */
-const enqueueRoutineNotification = async ({ event, routineId, routine }) => {
+const enqueueRoutineNotification = async ({ event, routineId, routine, revision = crypto.randomUUID() }) => {
+  // Each change gets its own revision, carried in the job so a retry keeps
+  // it. The job ID and every recipient's dedupe key include it, so moving a
+  // routine again (or back) is announced again instead of being taken for
+  // an earlier change, while a retried job still cannot notify twice.
   const job = await notificationQueue.add(ROUTINE_NOTIFICATION_JOB, {
     event,
     routineId,
-    routine
+    routine,
+    revision
   }, {
-    jobId: routineId && event !== 'updated' ? `routine-${event}-${routineId}` : undefined
+    jobId: routineId ? `routine-${event}-${routineId}-${revision}` : undefined
   })
 
   if (job) {
@@ -230,7 +238,7 @@ const enqueueRoutineNotification = async ({ event, routineId, routine }) => {
     }
   }
 
-  const result = await processRoutineNotificationJob({ event, routineId, routine })
+  const result = await processRoutineNotificationJob({ event, routineId, routine, revision })
   return {
     queued: false,
     jobId: null,

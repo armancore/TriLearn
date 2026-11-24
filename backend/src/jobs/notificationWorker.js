@@ -7,7 +7,7 @@ const { sendMail } = require('../utils/mailer')
 const { sendPushNotification } = require('../utils/fcm')
 const { deleteFile } = require('../utils/fileStorage')
 const { emitNotificationCreated } = require('../utils/realtime')
-const { createNoticeNotifications } = require('../utils/noticeNotifications')
+const { createNoticeNotifications, keepCurrentNoticeRecords } = require('../utils/noticeNotifications')
 const {
   NOTIFICATION_QUEUE_NAME,
   CREATE_NOTIFICATIONS_JOB,
@@ -44,32 +44,20 @@ const normalizeNotificationRecords = (/** @type {import("@prisma/client").Prisma
     }
   })
 
-const emitCreatedNotifications = async (/** @type {ReturnType<typeof normalizeNotificationRecords>} */ records) => {
-  const dedupeKeys = records.map((record) => record.dedupeKey).filter((key) => typeof key === "string")
-  if (!dedupeKeys.length) {
-    return []
-  }
-
-  const notifications = await prisma.notification.findMany({
-    where: {
-      dedupeKey: {
-        in: dedupeKeys
-      }
-    }
-  })
-
-  notifications.forEach((notification) => {
-    emitNotificationCreated(notification.userId, notification)
-  })
-
-  return notifications
-}
+// recipientId lets the app ignore a push that reaches the device after it has
+// switched to another account.
+// The phone can show a push before the app runs, so it may appear after
+// another account has signed in on the device. The push therefore carries only
+// generic wording and routing data; the app loads the details from the server
+// for the signed-in account.
+const GENERIC_PUSH_TITLE = 'TriLearn'
+const GENERIC_PUSH_BODY = 'You have a new update. Open TriLearn to see it.'
 
 const buildPushData = (/** @type {import("@prisma/client").Notification} */ notification) => ({
   notificationId: notification.id,
+  recipientId: notification.userId,
   type: notification.type,
-  link: notification.link || '',
-  metadata: notification.metadata || {}
+  link: notification.link || ''
 })
 
 const removeStaleDeviceTokens = async (/** @type {Awaited<ReturnType<typeof sendPushNotification>>} */ results = []) => {
@@ -111,7 +99,8 @@ const deliverPushNotifications = async (/** @type {import("@prisma/client").Noti
     select: {
       userId: true,
       token: true,
-      platform: true
+      platform: true,
+      provider: true
     }
   })
 
@@ -119,7 +108,15 @@ const deliverPushNotifications = async (/** @type {import("@prisma/client").Noti
     return { attempted: 0, staleRemoved: 0 }
   }
 
-  const tokensByUserId = deviceTokens.reduce((acc, deviceToken) => {
+  // Delivery goes through FCM, which only accepts FCM registration tokens.
+  // APNs tokens registered by older iOS app versions are skipped; those
+  // devices get an FCM token once the app is updated.
+  const fcmTokens = deviceTokens.filter((deviceToken) => (deviceToken.provider || 'FCM') === 'FCM')
+  if (fcmTokens.length < deviceTokens.length) {
+    logger.debug?.('Skipping APNs device tokens for FCM delivery', { count: deviceTokens.length - fcmTokens.length })
+  }
+
+  const tokensByUserId = fcmTokens.reduce((acc, deviceToken) => {
     if (!acc.has(deviceToken.userId)) {
       acc.set(deviceToken.userId, [])
     }
@@ -137,8 +134,8 @@ const deliverPushNotifications = async (/** @type {import("@prisma/client").Noti
 
     const results = await sendPushNotification(
       tokens,
-      notification.title,
-      notification.message,
+      GENERIC_PUSH_TITLE,
+      GENERIC_PUSH_BODY,
       buildPushData(notification)
     )
     pushResults.push(...results)
@@ -171,24 +168,43 @@ const deliverPushNotificationsSafely = async (/** @type {import("@prisma/client"
 }
 
 const createNotificationRecords = async (/** @type {import("@prisma/client").Prisma.NotificationCreateManyInput[]} */ notifications = [], /** @type {string | null} */ requestId = null) => {
-  const records = normalizeNotificationRecords(notifications)
+  // A notice may have been edited, narrowed or deleted after this job was
+  // queued: store only what still matches the notice as it is now.
+  const records = await keepCurrentNoticeRecords(normalizeNotificationRecords(notifications))
   if (!records.length) {
     return { count: 0 }
   }
 
-  const result = await prisma.notification.createMany({
+  // Only rows inserted by this call are announced. A retried job skips the
+  // rows it already created, so they are not pushed twice, and rows without a
+  // dedupe key are announced like any other.
+  const createdNotifications = await prisma.notification.createManyAndReturn({
     data: records,
     skipDuplicates: true
   })
 
-  const createdNotifications = await emitCreatedNotifications(records)
+  createdNotifications.forEach((notification) => {
+    emitNotificationCreated(notification.userId, notification)
+  })
   await deliverPushNotificationsSafely(createdNotifications, requestId)
-  return { count: result.count }
+  return { count: createdNotifications.length }
+}
+
+// The job may run after the author edited or deleted the notice. Load it
+// again so recipients only ever get its current text and audience.
+const createPostedNoticeNotifications = async (/** @type {{id?: string} | null | undefined} */ queuedNotice) => {
+  const notice = queuedNotice?.id
+    ? await prisma.notice.findUnique({ where: { id: queuedNotice.id } })
+    : null
+  if (!notice) {
+    return { count: 0, skipped: 'NOTICE_DELETED' }
+  }
+  return createNoticeNotifications({ notice })
 }
 
 const processNotificationJob = async (/** @type {import("bullmq").Job} */ job) => {
   if (job.name === NOTICE_POSTED_JOB) {
-    return createNoticeNotifications({ notice: job.data.notice })
+    return createPostedNoticeNotifications(job.data.notice)
   }
 
   if (job.name === CREATE_NOTIFICATIONS_JOB) {
@@ -314,6 +330,7 @@ const closeNotificationWorker = async () => {
 
 module.exports = {
   createNotificationRecords,
+  processNotificationJob,
   deliverPushNotifications,
   cleanupFailedBulkStudentImportUpload,
   startNotificationWorker,
