@@ -36,10 +36,26 @@ const assertZipWithinLimits = (buffer, { maxEntries = 500, maxTotalUncompressedB
     throw createLimitError('The uploaded workbook is not a valid ZIP archive')
   }
 
+  const diskNumber = buffer.readUInt16LE(eocdOffset + 4)
+  const centralDirectoryDisk = buffer.readUInt16LE(eocdOffset + 6)
+  const entriesOnThisDisk = buffer.readUInt16LE(eocdOffset + 8)
   const entryCount = buffer.readUInt16LE(eocdOffset + 10)
+  const centralDirectorySize = buffer.readUInt32LE(eocdOffset + 12)
   const centralDirectoryOffset = buffer.readUInt32LE(eocdOffset + 16)
-  if (entryCount === 0xffff || centralDirectoryOffset === 0xffffffff) {
+  if (entryCount === 0xffff || centralDirectoryOffset === 0xffffffff || centralDirectorySize === 0xffffffff) {
     throw createLimitError('ZIP64 workbooks are not supported')
+  }
+  // The workbook reader (JSZip) walks central-directory records until the
+  // signature stops matching, not until the declared count, and it tolerates a
+  // directory placed away from the end record. Require one exact, contiguous
+  // layout so the entries checked here are the entries the parser will read.
+  if (
+    diskNumber !== 0 ||
+    centralDirectoryDisk !== 0 ||
+    entriesOnThisDisk !== entryCount ||
+    centralDirectoryOffset + centralDirectorySize !== eocdOffset
+  ) {
+    throw createLimitError('The uploaded workbook is not a valid ZIP archive')
   }
   if (entryCount > maxEntries) {
     throw createLimitError('The uploaded workbook contains too many parts')
@@ -91,6 +107,10 @@ const assertZipWithinLimits = (buffer, { maxEntries = 500, maxTotalUncompressedB
     }
 
     cursor += 46 + nameLength + extraLength + commentLength
+  }
+
+  if (cursor !== eocdOffset) {
+    throw createLimitError('The uploaded workbook is not a valid ZIP archive')
   }
 }
 

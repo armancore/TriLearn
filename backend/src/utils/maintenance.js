@@ -4,6 +4,7 @@ const { captureException } = require('./monitoring')
 const { startTokenCleanupJob } = require('../jobs/cleanupTokens')
 const { createNotifications } = require('./notifications')
 const { syncClosedRoutineAbsences } = require('../controllers/attendance/shared')
+const { sweepStaleTemporaryUploads } = require('./temporaryUploads')
 
 const DEFAULT_AUDIT_LOG_RETENTION_DAYS = 180
 const DEFAULT_AUDIT_LOG_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000
@@ -134,7 +135,9 @@ const scheduleMaintenance = (/** @type {import('@prisma/client').Prisma.Transact
   const auditLogTask = createScheduledTask('audit-log-cleanup', runAuditLogCleanup)
   const assignmentDueNotificationTask = createScheduledTask('assignment-due-notifications', runAssignmentDueNotifications)
   const closedRoutineAbsenceSyncTask = createScheduledTask('closed-routine-absence-sync', runClosedRoutineAbsenceSync)
+  const temporaryUploadSweepTask = createScheduledTask('temporary-upload-sweep', () => sweepStaleTemporaryUploads())
   runScheduledTask('audit-log-cleanup', auditLogTask)
+  runScheduledTask('temporary-upload-sweep', temporaryUploadSweepTask)
   runScheduledTask('assignment-due-notifications', assignmentDueNotificationTask)
   runScheduledTask('closed-routine-absence-sync', closedRoutineAbsenceSyncTask)
 
@@ -143,6 +146,7 @@ const scheduleMaintenance = (/** @type {import('@prisma/client').Prisma.Transact
   const auditLogTimer = setInterval(() => {
     runScheduledTask('audit-log-cleanup', auditLogTask)
     runScheduledTask('assignment-due-notifications', assignmentDueNotificationTask)
+    runScheduledTask('temporary-upload-sweep', temporaryUploadSweepTask)
   }, auditLogCleanupInterval)
   auditLogTimer.unref?.()
 

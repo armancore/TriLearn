@@ -61,3 +61,23 @@ test('archives with too many entries are rejected', () => {
 test('non-zip input is rejected', () => {
   assert.throws(() => assertZipWithinLimits(Buffer.from('name,email\n')), { code: 'ZIP_LIMIT_EXCEEDED' })
 })
+
+test('entries beyond the declared count are rejected instead of skipped', () => {
+  const smallEntry = ['docProps/app.xml', 'x']
+  const bombEntry = ['xl/worksheets/sheet1.xml', Buffer.alloc(80 * 1024 * 1024, 0x41)]
+  const buffer = createZip([smallEntry, bombEntry])
+  // Declare only the first entry; JSZip would still read the second record.
+  const eocd = buffer.length - 22
+  buffer.writeUInt16LE(1, eocd + 8)
+  buffer.writeUInt16LE(1, eocd + 10)
+
+  assert.throws(() => assertZipWithinLimits(buffer), { code: 'ZIP_LIMIT_EXCEEDED' })
+})
+
+test('a central directory detached from the end record is rejected', () => {
+  const buffer = createZip([['a.xml', 'x']])
+  const eocd = buffer.length - 22
+  buffer.writeUInt32LE(buffer.readUInt32LE(eocd + 12) - 1, eocd + 12)
+
+  assert.throws(() => assertZipWithinLimits(buffer), { code: 'ZIP_LIMIT_EXCEEDED' })
+})

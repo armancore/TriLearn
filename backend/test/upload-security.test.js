@@ -656,6 +656,67 @@ test('validateUploadedPdf stores embedded JavaScript PDFs with the JavaScript st
   assert.doesNotMatch(storedRaw, /\/JavaScript/)
 })
 
+test('validateUploadedPdf handles long chains of linked PDF objects', async () => {
+  const writeCalls = []
+  const sourcePdf = await PDFDocument.create()
+  sourcePdf.addPage()
+  // A long chain of linked objects. Walking it again from every object cost
+  // the square of its length and recursed once per link.
+  const context = sourcePdf.context
+  let next = context.register(context.obj({ JS: 'app.alert("deep")' }))
+  for (let index = 0; index < 4000; index += 1) {
+    next = context.register(context.obj({ Next: next }))
+  }
+  sourcePdf.catalog.set(PDFName.of('Chain'), next)
+  const sourceBuffer = Buffer.from(await sourcePdf.save({ useObjectStreams: false }))
+
+  const { validateUploadedPdf } = loadWithMocks(resolveFromTest('src', 'middleware', 'upload.middleware.js'), {
+    fs: { promises: { writeFile: async (filePath, buffer) => { writeCalls.push(Buffer.from(buffer)) }, unlink: async () => {} } },
+    sharp: () => ({ rotate: () => ({ toFile: async () => {} }) }),
+    '../utils/logger': { error: () => {} },
+    '../utils/fileStorage': { uploadPath: 'C:\\uploads' }
+  })
+
+  const req = { file: { originalname: 'chain.pdf', mimetype: 'application/pdf', buffer: sourceBuffer } }
+  let nextCalled = false
+  await validateUploadedPdf(req, createResponse(), () => { nextCalled = true })
+
+  assert.equal(nextCalled, true)
+  assert.doesNotMatch(writeCalls[0].toString('latin1'), /\/JS\s/)
+})
+
+test('validateUploadedPdf refuses a PDF with more objects than the sanitizer will check', async () => {
+  const previous = process.env.MAX_PDF_OBJECTS_TO_SANITIZE
+  process.env.MAX_PDF_OBJECTS_TO_SANITIZE = '100'
+  try {
+    const sourcePdf = await PDFDocument.create()
+    sourcePdf.addPage()
+    const context = sourcePdf.context
+    let next = context.register(context.obj({}))
+    for (let index = 0; index < 300; index += 1) {
+      next = context.register(context.obj({ Next: next }))
+    }
+    sourcePdf.catalog.set(PDFName.of('Chain'), next)
+    const sourceBuffer = Buffer.from(await sourcePdf.save({ useObjectStreams: false }))
+    const writeCalls = []
+    const { validateUploadedPdf } = loadWithMocks(resolveFromTest('src', 'middleware', 'upload.middleware.js'), {
+      fs: { promises: { writeFile: async () => { writeCalls.push(1) }, unlink: async () => {} } },
+      sharp: () => ({ rotate: () => ({ toFile: async () => {} }) }),
+      '../utils/logger': { error: () => {} },
+      '../utils/fileStorage': { uploadPath: 'C:\\uploads' }
+    })
+    const res = createResponse()
+    let nextCalled = false
+    await validateUploadedPdf({ file: { originalname: 'big.pdf', mimetype: 'application/pdf', buffer: sourceBuffer } }, res, () => { nextCalled = true })
+    assert.equal(nextCalled, false)
+    assert.equal(res.statusCode, 400)
+    assert.equal(writeCalls.length, 0)
+  } finally {
+    if (previous === undefined) delete process.env.MAX_PDF_OBJECTS_TO_SANITIZE
+    else process.env.MAX_PDF_OBJECTS_TO_SANITIZE = previous
+  }
+})
+
 test('validateUploadedPdf records uploaded file ownership after storage', async () => {
   const upsertCalls = []
   const { validateUploadedPdf } = loadWithMocks(resolveFromTest('src', 'middleware', 'upload.middleware.js'), {

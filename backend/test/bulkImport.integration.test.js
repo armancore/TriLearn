@@ -93,7 +93,12 @@ const writeTempCsv = async (name, content) => {
   return filePath
 }
 
-const createPrismaMock = ({ existingUsers = [], existingStudents = [] } = {}) => {
+const DEFAULT_IMPORT_ACCOUNTS = {
+  'admin-1': { id: 'admin-1', role: 'ADMIN', isActive: true, coordinator: null },
+  'coordinator-1': { id: 'coordinator-1', role: 'COORDINATOR', isActive: true, coordinator: { id: 'coordinator-profile-1', department: 'Computer Science' } }
+}
+
+const createPrismaMock = ({ existingUsers = [], existingStudents = [], accounts = DEFAULT_IMPORT_ACCOUNTS } = {}) => {
   const createdUsers = []
   const createdStudents = []
   const enrollments = []
@@ -148,6 +153,10 @@ const createPrismaMock = ({ existingUsers = [], existingStudents = [] } = {}) =>
       },
       uploadedFile: {
         upsert: async () => ({})
+      },
+      user: {
+        // The queued import job loads the account that queued it again.
+        findUnique: async ({ where }) => accounts[where.id] || null
       },
       $transaction: async (callback) => callback(tx)
     }
@@ -623,7 +632,7 @@ test('a failed import attempt keeps its input available for the next attempt', a
 })
 
 
-test('XLSX fallback imports a single worksheet when ExcelJS rejects the workbook', async () => {
+test('an XLSX workbook ExcelJS cannot read is rejected with guidance instead of a dense fallback parse', async () => {
   const ExcelJS = require('exceljs')
   const { prisma, createdUsers } = createPrismaMock()
   const { queueModule } = createNotificationQueueMock()
@@ -638,10 +647,69 @@ test('XLSX fallback imports a single worksheet when ExcelJS rejects the workbook
     exceljs: { ...ExcelJS, Workbook: RejectingWorkbook },
     '../utils/fileStorage': { getFileBuffer: async () => bytes, isS3Configured: () => true, deleteFile: async () => {} }
   })
-  const result = await processStudentImportJob({
+  await assert.rejects(processStudentImportJob({
     file: { path: 'https://storage.invalid/fallback.xlsx', filename: 'fallback.xlsx', originalname: 'fallback.xlsx' },
     user: { id: 'admin-1', role: 'ADMIN' }
+  }), /Unable to read the XLSX file/)
+  assert.equal(createdUsers.length, 0)
+})
+
+for (const [label, placeStrayCell, expected] of [
+  ['far to the right', (sheet) => { sheet.getCell(1, 400).value = 'x' }, /too many columns/],
+  ['far below', (sheet) => { sheet.getCell(200000, 1).value = 'x' }, /too many rows/]
+]) {
+  test(`a sparse workbook with one stray cell ${label} is rejected before rows are visited`, async () => {
+    const ExcelJS = require('exceljs')
+    const { prisma, createdUsers } = createPrismaMock()
+    const { queueModule } = createNotificationQueueMock()
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('Students')
+    makeCsv([{ name: 'Sparse Student', email: 'sparse@example.edu', rollNumber: 'CS-096', department: 'CS', semester: '1', section: 'A' }])
+      .split('\n').forEach(line => sheet.addRow(line.split(',')))
+    placeStrayCell(sheet)
+    const bytes = Buffer.from(await workbook.xlsx.writeBuffer())
+    const { processStudentImportJob } = loadWithMocks(resolveFromTest('src', 'services', 'bulkImport.service.js'), {
+      ...createServiceMocks(prisma, queueModule),
+      '../utils/fileStorage': { getFileBuffer: async () => bytes, isS3Configured: () => true, deleteFile: async () => {} }
+    })
+    await assert.rejects(processStudentImportJob({
+      file: { path: 'https://storage.invalid/sparse.xlsx', filename: 'sparse.xlsx', originalname: 'sparse.xlsx' },
+      user: { id: 'admin-1', role: 'ADMIN' }
+    }), expected)
+    assert.equal(createdUsers.length, 0)
   })
-  assert.equal(result.summary.created, 1)
-  assert.equal(createdUsers[0].name, 'Fallback Student')
+}
+
+test('a queued import is cancelled when the account that queued it was disabled', async () => {
+  const { prisma, createdUsers } = createPrismaMock({
+    accounts: { 'admin-1': { ...DEFAULT_IMPORT_ACCOUNTS['admin-1'], isActive: false } }
+  })
+  const { queueModule } = createNotificationQueueMock()
+  const { processStudentImportJob } = loadWithMocks(resolveFromTest('src', 'services', 'bulkImport.service.js'), createServiceMocks(prisma, queueModule))
+  const file = { path: await writeTempCsv('disabled.csv', makeCsv([{ name: 'New Student', email: 'new@example.edu', rollNumber: 'CS-201', department: 'CS', semester: '1', section: 'A' }])), originalname: 'disabled.csv', filename: 'disabled.csv' }
+  try {
+    await assert.rejects(processStudentImportJob({ file, user: { id: 'admin-1', role: 'ADMIN' } }), /no longer allowed to import students/)
+    assert.equal(createdUsers.length, 0)
+  } finally {
+    await fs.promises.rm(file.path, { force: true })
+  }
+})
+
+test('a queued coordinator import is cancelled after the coordinator changes department', async () => {
+  const { prisma, createdUsers } = createPrismaMock({
+    accounts: { 'coordinator-1': { ...DEFAULT_IMPORT_ACCOUNTS['coordinator-1'], coordinator: { id: 'coordinator-profile-1', department: 'Business Administration' } } }
+  })
+  const { queueModule } = createNotificationQueueMock()
+  const { processStudentImportJob } = loadWithMocks(resolveFromTest('src', 'services', 'bulkImport.service.js'), createServiceMocks(prisma, queueModule))
+  const file = { path: await writeTempCsv('moved.csv', makeCsv([{ name: 'New Student', email: 'new@example.edu', rollNumber: 'CS-202', department: 'CS', semester: '1', section: 'A' }])), originalname: 'moved.csv', filename: 'moved.csv' }
+  try {
+    await assert.rejects(processStudentImportJob({
+      file,
+      user: { id: 'coordinator-1', role: 'COORDINATOR' },
+      coordinator: { id: 'coordinator-profile-1', department: 'Computer Science', departments: ['Computer Science'] }
+    }), /changed department/)
+    assert.equal(createdUsers.length, 0)
+  } finally {
+    await fs.promises.rm(file.path, { force: true })
+  }
 })

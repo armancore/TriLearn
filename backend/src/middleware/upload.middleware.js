@@ -172,26 +172,69 @@ const deletePdfDictionaryKeys = (/** @type {import("pdf-lib").PDFDict | undefine
   })
 }
 
-const sanitizePdfObject = (/** @type {import('pdf-lib').PDFDocument} */ pdfDoc, /** @type {import("pdf-lib").PDFObject | undefined} */ object, /** @type {PDFName[]} */ activeContentKeys, visited = new Set()) => {
-  const resolvedObject = lookupPdfObject(pdfDoc, object)
-  if (!resolvedObject || visited.has(resolvedObject)) {
-    return
-  }
+// Upper bound on objects the sanitizer visits in one upload. It runs on the
+// request thread, so an upload that would take longer is refused.
+const MAX_PDF_OBJECTS_TO_SANITIZE = Number.parseInt(process.env.MAX_PDF_OBJECTS_TO_SANITIZE || '', 10) || 50000
 
-  visited.add(resolvedObject)
+/**
+ * Walks the objects reachable from `object`, removing active-content keys.
+ * Every call for one document shares `state`, so each object is visited at
+ * most once per upload no matter how many entry points reach it. The walk
+ * uses an explicit stack, so deeply nested objects cannot overflow the call
+ * stack.
+ * @param {import('pdf-lib').PDFDocument} pdfDoc
+ * @param {import("pdf-lib").PDFObject | undefined} object
+ * @param {PDFName[]} activeContentKeys
+ * @param {{ visited: Set<unknown>, budget: number }} [state]
+ */
+const sanitizePdfObject = (pdfDoc, object, activeContentKeys, state = getPdfSanitizeState(pdfDoc)) => {
+  /** @type {any[]} */
+  const stack = [object]
+  /** @type {any[]} */
+  const dictionaries = []
 
-  if (isPdfDictionary(resolvedObject)) {
-    for (const [, value] of Array.from(resolvedObject.entries())) {
-      sanitizePdfObject(pdfDoc, value, activeContentKeys, visited)
+  while (stack.length > 0) {
+    const resolvedObject = lookupPdfObject(pdfDoc, stack.pop())
+    if (!resolvedObject || state.visited.has(resolvedObject)) {
+      continue
     }
-    deletePdfDictionaryKeys(resolvedObject, activeContentKeys)
-  }
 
-  if (isPdfArray(resolvedObject)) {
-    for (const value of resolvedObject.asArray()) {
-      sanitizePdfObject(pdfDoc, value, activeContentKeys, visited)
+    state.visited.add(resolvedObject)
+    state.budget -= 1
+    if (state.budget < 0) {
+      throw new Error('PDF has too many objects to check')
+    }
+
+    if (isPdfDictionary(resolvedObject)) {
+      for (const [, value] of Array.from(resolvedObject.entries())) {
+        stack.push(value)
+      }
+      dictionaries.push(resolvedObject)
+    }
+
+    if (isPdfArray(resolvedObject)) {
+      for (const value of resolvedObject.asArray()) {
+        stack.push(value)
+      }
     }
   }
+
+  for (const dictionary of dictionaries) {
+    deletePdfDictionaryKeys(dictionary, activeContentKeys)
+  }
+}
+
+/** @type {WeakMap<object, { visited: Set<unknown>, budget: number }>} */
+const pdfSanitizeStates = new WeakMap()
+
+/** @param {import('pdf-lib').PDFDocument} pdfDoc */
+const getPdfSanitizeState = (pdfDoc) => {
+  let state = pdfSanitizeStates.get(pdfDoc)
+  if (!state) {
+    state = { visited: new Set(), budget: MAX_PDF_OBJECTS_TO_SANITIZE }
+    pdfSanitizeStates.set(pdfDoc, state)
+  }
+  return state
 }
 
 const sanitizePdfAnnotations = (/** @type {import('pdf-lib').PDFDocument} */ pdfDoc, /** @type {Record<string, PDFName>} */ pdfNames, /** @type {PDFName[]} */ activeContentKeys) => {

@@ -4,10 +4,9 @@ const prisma = require('../utils/prisma')
 const crypto = require('crypto')
 const fs = require('fs')
 const { Readable } = require('stream')
-const { getFileBuffer, deleteFile, isS3Configured } = require('../utils/fileStorage')
+const { getFileBuffer } = require('../utils/fileStorage')
 const path = require('path')
 const ExcelJS = require('exceljs')
-const readXlsxFile = require('read-excel-file/node').readSheet
 const logger = require('../utils/logger')
 const { recordAuditLog } = require('../utils/audit')
 const { sendMail } = require('../utils/mailer')
@@ -29,6 +28,7 @@ const {
 } = require('../utils/adminHelpers')
 const { normalizeDepartmentList } = require('../utils/instructorDepartments')
 const { assertZipWithinLimits } = require('../utils/zipLimits')
+const { disposeTemporaryUpload } = require('../utils/temporaryUploads')
 
 /** @typedef {{rowNumber: number, name: string, email: string, studentId: string, phone: string, address: string, department: string, semester: string, section: string}} ImportRow */
 /** @typedef {Omit<ImportRow, 'phone' | 'address' | 'semester'> & {phone: string | null, address: string | null, semester: number}} NormalizedRow */
@@ -38,6 +38,9 @@ const MAX_STUDENT_SEMESTER = 8
 // so a small file can decompress into millions of rows (decompression bomb);
 // reject oversized sheets before materialising them into memory.
 const MAX_IMPORT_ROWS = 5000
+// Real import templates have under a dozen columns. A wider header means a
+// stray cell far to the right, which would make every row read that many cells.
+const MAX_IMPORT_COLUMNS = 50
 const WELCOME_EMAIL_SEND_DELAY_MS = 1200
 const WELCOME_EMAIL_RATE_LIMIT_RETRY_DELAY_MS = 2500
 const WELCOME_EMAIL_MAX_ATTEMPTS = 3
@@ -120,11 +123,19 @@ const assertImportRowCountWithinLimit = (/** @type {number} */ rowCount) => {
   }
 }
 
+const assertImportColumnCountWithinLimit = (/** @type {number} */ columnCount) => {
+  if (Number(columnCount) > MAX_IMPORT_COLUMNS) {
+    throw new Error(`The uploaded file has too many columns. Keep the import to at most ${MAX_IMPORT_COLUMNS} columns and remove stray cells to the right of the data.`)
+  }
+}
+
 const buildStudentImportRowsFromExcelWorksheet = (/** @type {ExcelJS.Worksheet} */ worksheet) => {
-  // rowCount includes the header row, hence the +1 allowance in the guard.
-  assertImportRowCountWithinLimit(worksheet.actualRowCount ?? worksheet.rowCount)
+  // rowCount is the last row number, populated or not, and includes the
+  // header row, hence the +1 allowance in the guard.
+  assertImportRowCountWithinLimit(Math.max(worksheet.rowCount || 0, worksheet.actualRowCount || 0))
 
   const headerRow = worksheet.getRow(1)
+  assertImportColumnCountWithinLimit(headerRow.cellCount)
   const headerValues = Array.from({ length: headerRow.cellCount }, (_, index) => headerRow.getCell(index + 1).text)
   const dataRows = []
   const lastRowNumber = Math.min(worksheet.rowCount, MAX_IMPORT_ROWS + 1)
@@ -135,18 +146,6 @@ const buildStudentImportRowsFromExcelWorksheet = (/** @type {ExcelJS.Worksheet} 
   }
 
   return buildStudentImportRowsFromTable(headerValues, dataRows)
-}
-
-const loadStudentImportRowsWithFallbackXlsxReader = async (/** @type {string | Buffer} */ filePath) => {
-  const table = await readXlsxFile(filePath)
-
-  if (table.length === 0) {
-    throw new Error('The uploaded file does not contain any worksheet data')
-  }
-
-  assertImportRowCountWithinLimit(table.length)
-
-  return buildStudentImportRowsFromTable(table[0] || [], table.slice(1))
 }
 
 const loadStudentImportRows = async (/** @type {string} */ filePath, /** @type {string} */ originalName, /** @type {string} */ fileName) => {
@@ -173,15 +172,7 @@ const loadStudentImportRows = async (/** @type {string} */ filePath, /** @type {
           message: errorInfo(readFileError).message,
           fileName: originalName
         })
-        try {
-          return await loadStudentImportRowsWithFallbackXlsxReader(storedBuffer || filePath)
-        } catch (fallbackError) {
-          logger.warn('Student import XLSX fallback parse failed', {
-            message: errorInfo(fallbackError).message,
-            fileName: originalName
-          })
-          throw new Error('Unable to read the XLSX file. Please save/export it as a real .xlsx workbook or use the CSV template from this import dialog.')
-        }
+        throw new Error('Unable to read the XLSX file. Please save/export it as a real .xlsx workbook or use the CSV template from this import dialog.')
       }
     }
   } else {
@@ -647,21 +638,7 @@ const processStudentImportFile = async (context, result = createServiceResponder
   }
 }
 
-const cleanupStudentImportUpload = async (/** @type {{path?: string, filename?: string} | null | undefined} */ file) => {
-  if (!file) return
-  try {
-    if (typeof isS3Configured === 'function' && isS3Configured()) {
-      await deleteFile(file.filename || file.path)
-    } else if (file.path) {
-      await fs.promises.unlink(file.path).catch(error => { if (error.code !== 'ENOENT') throw error })
-    }
-    if (file.filename && prisma.uploadedFile?.deleteMany) {
-      await prisma.uploadedFile.deleteMany({ where: { fileName: file.filename } })
-    }
-  } catch (error) {
-    logger.warn('Failed to clean up student import upload', { message: errorInfo(error).message })
-  }
-}
+const cleanupStudentImportUpload = async (/** @type {{path?: string, filename?: string} | null | undefined} */ file) => disposeTemporaryUpload(file)
 
 const buildStudentImportJobPayload = (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context) => {
   if (!context.file) throw new Error('Import file is required')
@@ -713,20 +690,63 @@ const importStudents = async (/** @type {ReturnType<typeof import("../utils/cont
       stack: errorInfo(error).stack
     })
 
-    await fs.promises.unlink(context.file.path).catch(() => {})
+    await disposeTemporaryUpload(context.file)
     return result.withStatus(503, { message: 'Student import queue is temporarily unavailable. Please try again shortly.' })
   }
 
   return processStudentImportFile(context, result)
 }
 
+/**
+ * The job may run some time after it was queued. Load the account again so an
+ * import from someone who has since been disabled, changed role, or moved to
+ * another department is refused instead of running with the old rights.
+ * @param {ReturnType<typeof buildStudentImportJobPayload>} payload
+ */
+const loadCurrentImportActor = async (payload) => {
+  const queuedBy = payload.user
+  const account = queuedBy?.id
+    ? await prisma.user.findUnique({
+        where: { id: queuedBy.id },
+        select: { id: true, role: true, isActive: true, coordinator: { select: { id: true, department: true } } }
+      })
+    : null
+
+  if (!account || !account.isActive || account.role !== queuedBy?.role) {
+    throw new Error('Student import cancelled: the account that queued it is no longer allowed to import students')
+  }
+
+  if (account.role === 'ADMIN') {
+    return { user: { id: account.id, role: account.role }, coordinator: null }
+  }
+
+  if (account.role !== 'COORDINATOR') {
+    throw new Error('Student import cancelled: the account that queued it is no longer allowed to import students')
+  }
+
+  const currentDepartment = normalizeDepartmentValue(account.coordinator?.department || '')
+  const queuedDepartments = normalizeDepartmentList([
+    ...(Array.isArray(payload.coordinator?.departments) ? payload.coordinator.departments : []),
+    payload.coordinator?.department
+  ])
+  if (!currentDepartment || !queuedDepartments.includes(currentDepartment)) {
+    throw new Error('Student import cancelled: the coordinator has changed department since the import was queued')
+  }
+
+  return {
+    user: { id: account.id, role: account.role },
+    coordinator: { id: account.coordinator?.id, department: currentDepartment, departments: [currentDepartment] }
+  }
+}
+
 const processStudentImportJob = async (/** @type {ReturnType<typeof buildStudentImportJobPayload>} */ payload) => {
+  const actor = await loadCurrentImportActor(payload)
   const result = createServiceResponder()
   await processStudentImportFile({
     file: payload.file,
     keepUploadForRetry: true,
-    user: payload.user,
-    coordinator: payload.coordinator
+    user: actor.user,
+    coordinator: actor.coordinator
   }, result)
 
   const serviceResult = result.toServiceResult()
