@@ -841,6 +841,11 @@ const updateMarks = async (context, result = createServiceResponder()) => {
     return result.withStatus(access.error.status, { message: access.error.message })
   }
 
+  // The edit body has no total, so check against the stored one.
+  if (obtainedMarks > mark.totalMarks) {
+    return result.withStatus(400, { message: `Obtained marks cannot exceed total marks (${mark.totalMarks})` })
+  }
+
   const updated = await prisma.mark.update({
     where: { id },
     data: {
@@ -909,7 +914,9 @@ const getMarksBySubject = async (context, result = createServiceResponder()) => 
   const filters = { subjectId }
   if (examType) filters.examType = examType
 
-  const [marks, total] = await Promise.all([
+  // The page holds only some records; the summary describes all of them, so
+  // it does not change as the user pages through.
+  const [marks, total, totals, publication, examTypes] = await Promise.all([
     prisma.mark.findMany({
       where: filters,
       include: {
@@ -923,16 +930,20 @@ const getMarksBySubject = async (context, result = createServiceResponder()) => 
       skip,
       take: limit
     }),
-    prisma.mark.count({ where: filters })
+    prisma.mark.count({ where: filters }),
+    prisma.mark.aggregate({ where: filters, _sum: { obtainedMarks: true, totalMarks: true } }),
+    prisma.mark.groupBy({ by: ['isPublished'], where: filters, _count: { _all: true } }),
+    // Exam types for the filter come from the whole subject, not this page.
+    prisma.mark.groupBy({ by: ['examType'], where: { subjectId }, orderBy: { examType: 'asc' } })
   ])
 
   const decoratedMarks = marks.map(decorateMark)
-  const overallPercentage = decoratedMarks.length > 0
-    ? getPercentage(
-        decoratedMarks.reduce((sum, mark) => sum + mark.obtainedMarks, 0),
-        decoratedMarks.reduce((sum, mark) => sum + mark.totalMarks, 0)
-      )
-    : 0
+  const obtainedSum = totals._sum?.obtainedMarks || 0
+  const totalSum = totals._sum?.totalMarks || 0
+  const overallPercentage = totalSum > 0 ? getPercentage(obtainedSum, totalSum) : 0
+  const countPublished = (/** @type {boolean} */ value) => publication
+    .filter((row) => row.isPublished === value)
+    .reduce((sum, row) => sum + (row._count?._all || 0), 0)
 
   result.ok({
     total,
@@ -940,11 +951,11 @@ const getMarksBySubject = async (context, result = createServiceResponder()) => 
     limit,
     marks: decoratedMarks,
     subject: access.subject,
-    availableExamTypes: [...new Set(decoratedMarks.map((mark) => mark.examType))],
+    availableExamTypes: examTypes.map((row) => row.examType),
     stats: {
       records: total,
-      published: decoratedMarks.filter((mark) => mark.isPublished).length,
-      unpublished: decoratedMarks.filter((mark) => !mark.isPublished).length,
+      published: countPublished(true),
+      unpublished: countPublished(false),
       overallPercentage: Number(overallPercentage.toFixed(2)),
       overallGrade: getGradeFromPercentage(overallPercentage)
     }
@@ -968,7 +979,7 @@ const getMarksReview = async (context, result = createServiceResponder()) => {
 
   const { where } = filters
 
-  const [marks, total] = await Promise.all([
+  const [marks, total, countsByExam] = await Promise.all([
     prisma.mark.findMany({
       where,
       include: {
@@ -983,14 +994,23 @@ const getMarksReview = async (context, result = createServiceResponder()) => {
       skip,
       take: limit
     }),
-    prisma.mark.count({ where })
+    prisma.mark.count({ where }),
+    // Counts cover every page of the filtered set, not just this page.
+    prisma.mark.groupBy({
+      by: ['examType', 'isPublished'],
+      where,
+      _count: { _all: true }
+    })
   ])
 
   const decoratedMarks = marks.map(decorateMark)
+  const countFor = (/** @type {string | null} */ examType, /** @type {boolean | null} */ isPublished) => countsByExam
+    .filter((row) => (examType === null || row.examType === examType) && (isPublished === null || row.isPublished === isPublished))
+    .reduce((sum, row) => sum + (row._count?._all || 0), 0)
   const byExamType = EXAM_TYPES.map((type) => ({
     examType: type,
-    count: decoratedMarks.filter((mark) => mark.examType === type).length,
-    published: decoratedMarks.filter((mark) => mark.examType === type && mark.isPublished).length
+    count: countFor(type, null),
+    published: countFor(type, true)
   })).filter((item) => item.count > 0)
 
   result.ok({
@@ -998,11 +1018,11 @@ const getMarksReview = async (context, result = createServiceResponder()) => {
     page,
     limit,
     marks: decoratedMarks,
-    availableExamTypes: [...new Set(decoratedMarks.map((mark) => mark.examType))],
+    availableExamTypes: byExamType.map((item) => item.examType),
     stats: {
       total,
-      published: decoratedMarks.filter((mark) => mark.isPublished).length,
-      unpublished: decoratedMarks.filter((mark) => !mark.isPublished).length,
+      published: countFor(null, true),
+      unpublished: countFor(null, false),
       byExamType
     }
   })

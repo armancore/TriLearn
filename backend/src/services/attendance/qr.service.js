@@ -2,6 +2,7 @@ const { createServiceResponder } = require('../../utils/serviceResult')
 const crypto = require('crypto')
 const QRCode = require('qrcode')
 const { getReadyRedisClient } = require('../../utils/redis')
+const { isTodayOrYesterdayOnCampus } = require('./time.helpers')
 const {
   QR_VALIDITY_MINUTES,
   prisma,
@@ -71,12 +72,11 @@ const generateQR = async (context, result = createServiceResponder()) => {
     : QR_VALIDITY_MINUTES
 
   if (date !== undefined && date !== null && date !== '') {
+    // The date is a campus calendar day: today or yesterday in the campus
+    // timezone, so a QR made just after campus midnight is accepted.
     const isIsoDateString = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(date)
-    const parsedDate = new Date(date)
-    const now = new Date()
-    const oneDayAgo = new Date(now.getTime() - (24 * 60 * 60 * 1000))
 
-    if (!isIsoDateString || Number.isNaN(parsedDate.getTime()) || parsedDate < oneDayAgo || parsedDate > now) {
+    if (!isIsoDateString || !isTodayOrYesterdayOnCampus(date)) {
       return result.withStatus(400, { message: 'Please provide a valid attendance date.' })
     }
   }
@@ -87,11 +87,12 @@ const generateQR = async (context, result = createServiceResponder()) => {
   const instructorId = access.instructor?.id || access.subject.instructorId
   if (!instructorId) return result.withStatus(400, { message: 'Assign an instructor to this subject before managing attendance' })
 
+  const expiresAt = new Date(Date.now() + (qrValidityMinutes * 60 * 1000)).toISOString()
   const qrData = createSignedQrPayload({
     subjectId,
     instructorId,
     date: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + (qrValidityMinutes * 60 * 1000)).toISOString()
+    expiresAt
   })
 
   const qrCode = await QRCode.toDataURL(qrData)
@@ -99,6 +100,8 @@ const generateQR = async (context, result = createServiceResponder()) => {
     message: 'QR Code generated successfully!',
     qrCode,
     expiresIn: `${qrValidityMinutes} minutes`,
+    validMinutes: qrValidityMinutes,
+    expiresAt,
     subjectId,
     instructorId
   })

@@ -626,7 +626,15 @@ const schemas = {
   },
   attendance: {
     subjectId: { params: z.object({ subjectId: z.string().uuid() }) },
-    generateQr: { body: z.object({ subjectId: z.string().uuid() }) },
+    // validMinutes is the countdown the instructor chose; dropping it made the
+    // code outlive the countdown shown to the class.
+    generateQr: {
+      body: z.object({
+        subjectId: z.string().uuid(),
+        validMinutes: z.coerce.number().int().min(1).max(15).optional(),
+        date: z.string().max(40).optional()
+      })
+    },
     manual: { body: attendanceManualBody },
     scanQr: { body: qrBody },
     scanStudentId: { body: staffStudentQrBody },
@@ -828,7 +836,9 @@ const schemas = {
     registerDeviceToken: {
       body: z.object({
         token: z.string().trim().min(10).max(4096),
-        platform: devicePlatformEnum
+        platform: devicePlatformEnum,
+        // Older iOS app versions send an APNs token and no provider.
+        provider: z.enum(['FCM', 'APNS']).optional()
       })
     },
     unregisterDeviceToken: {

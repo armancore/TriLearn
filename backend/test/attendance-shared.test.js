@@ -183,3 +183,72 @@ test('closed gate window absence sync creates absences for all scheduled routine
     { studentId: 'student-1', subjectId: 'subject-2', status: 'ABSENT' }
   ])
 })
+
+const absenceSyncPrisma = ({ windows, students, routines, createManyCalls }) => ({
+  attendanceHoliday: { findFirst: async () => null },
+  gateScanWindow: { findMany: async () => windows },
+  student: { findMany: async () => students },
+  routine: { findMany: async () => routines },
+  attendance: {
+    findMany: async () => [],
+    createMany: async (payload) => { createManyCalls.push(payload) }
+  }
+})
+
+const mondayRoutine = (overrides) => ({
+  instructorId: 'instructor-1',
+  semester: 4,
+  department: 'BCA',
+  section: 'A',
+  startTime: '09:30',
+  endTime: '11:00',
+  ...overrides
+})
+
+test('absence sync waits until the last gate window for the semester has closed', async () => {
+  const createManyCalls = []
+  const prisma = absenceSyncPrisma({
+    createManyCalls,
+    windows: [
+      { id: 'morning', dayOfWeek: 'MONDAY', startTime: '09:15', endTime: '09:45', allowedSemesters: [4], isActive: true },
+      { id: 'afternoon', dayOfWeek: 'MONDAY', startTime: '13:00', endTime: '13:30', allowedSemesters: [4], isActive: true }
+    ],
+    students: [{ id: 'student-1', semester: 4, department: 'BCA', section: 'A' }],
+    routines: [mondayRoutine({ id: 'routine-1', subjectId: 'subject-1', subject: { id: 'subject-1', enrollments: [{ studentId: 'student-1' }] } })]
+  })
+
+  const { syncClosedRoutineAbsences } = loadSharedWithPrisma(prisma)
+  // Between the two windows: the student can still scan in the afternoon.
+  await syncClosedRoutineAbsences(new Date('2026-04-06T10:00:00.000Z'))
+  assert.equal(createManyCalls.length, 0)
+
+  // After the afternoon window has closed as well.
+  await syncClosedRoutineAbsences(new Date('2026-04-06T14:00:00.000Z'))
+  assert.equal(createManyCalls.length, 1)
+  assert.deepEqual(createManyCalls[0].data.map((record) => record.studentId), ['student-1'])
+})
+
+test('absence sync covers students in every section of a subject', async () => {
+  const createManyCalls = []
+  const enrollments = [{ studentId: 'student-a' }, { studentId: 'student-b' }]
+  const prisma = absenceSyncPrisma({
+    createManyCalls,
+    windows: [{ id: 'morning', dayOfWeek: 'MONDAY', startTime: '09:15', endTime: '09:45', allowedSemesters: [4], isActive: true }],
+    students: [
+      { id: 'student-a', semester: 4, department: 'BCA', section: 'A' },
+      { id: 'student-b', semester: 4, department: 'BCA', section: 'B' }
+    ],
+    routines: [
+      mondayRoutine({ id: 'routine-a', subjectId: 'subject-1', section: 'A', instructorId: 'instructor-a', subject: { id: 'subject-1', enrollments } }),
+      mondayRoutine({ id: 'routine-b', subjectId: 'subject-1', section: 'B', instructorId: 'instructor-b', subject: { id: 'subject-1', enrollments } })
+    ]
+  })
+
+  const { syncClosedRoutineAbsences } = loadSharedWithPrisma(prisma)
+  await syncClosedRoutineAbsences(new Date('2026-04-06T10:00:00.000Z'))
+
+  assert.deepEqual(createManyCalls[0].data.map((record) => [record.studentId, record.instructorId]), [
+    ['student-a', 'instructor-a'],
+    ['student-b', 'instructor-b']
+  ])
+})

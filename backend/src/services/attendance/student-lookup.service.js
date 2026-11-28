@@ -28,6 +28,14 @@ const getStudentByIdCardQr = async (/** @type {string} */ qrData) => {
     return { error: { status: 404, message: 'Student was not found or is inactive' } }
   }
 
+  // The card names a student record, not just a roll number: if the number has
+  // since been given to someone else, the old card must not identify them.
+  // Cards issued before this check carry no studentId; the app issues a new
+  // one whenever the student opens their ID card.
+  if (typeof parsedQr.studentId !== 'string' || parsedQr.studentId !== student.id) {
+    return { error: { status: 400, message: 'This student ID QR code is out of date. Ask the student to reopen their ID card in the app.' } }
+  }
+
   if (parsedQr.semester !== student.semester) {
     return { error: { status: 400, message: 'Student ID QR code is no longer valid for the current semester' } }
   }

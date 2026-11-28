@@ -54,11 +54,13 @@ router.post('/generate-daily-qr', allowRoles('GATEKEEPER'), generateDailyAttenda
 router.get('/gatekeeper/live-qr', allowRoles('GATEKEEPER'), getLiveGateAttendanceQr)
 router.post('/scan-student-id', staffStudentIdScanLimiter, allowRoles('GATEKEEPER', 'INSTRUCTOR', 'COORDINATOR'), validate(schemas.attendance.scanStudentId), scanStudentIdAttendance)
 router.get('/gate-settings', allowRoles('ADMIN', 'COORDINATOR', 'GATEKEEPER'), validate(schemas.attendance.gateSettings), getGateAttendanceSettings)
-router.post('/gate-settings/windows', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.attendance.createGateWindow), createGateScanWindow)
-router.put('/gate-settings/windows/:id', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.attendance.updateGateWindow), updateGateScanWindow)
-router.delete('/gate-settings/windows/:id', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.attendance.deleteGateWindow), deleteGateScanWindow)
-router.post('/gate-settings/holidays', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.attendance.createHoliday), createAttendanceHoliday)
-router.delete('/gate-settings/holidays/:id', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.attendance.deleteHoliday), deleteAttendanceHoliday)
+// Gate windows and holidays apply to the whole institution, so only admins
+// change them. Coordinators can still view them.
+router.post('/gate-settings/windows', allowRoles('ADMIN'), validate(schemas.attendance.createGateWindow), createGateScanWindow)
+router.put('/gate-settings/windows/:id', allowRoles('ADMIN'), validate(schemas.attendance.updateGateWindow), updateGateScanWindow)
+router.delete('/gate-settings/windows/:id', allowRoles('ADMIN'), validate(schemas.attendance.deleteGateWindow), deleteGateScanWindow)
+router.post('/gate-settings/holidays', allowRoles('ADMIN'), validate(schemas.attendance.createHoliday), createAttendanceHoliday)
+router.delete('/gate-settings/holidays/:id', allowRoles('ADMIN'), validate(schemas.attendance.deleteHoliday), deleteAttendanceHoliday)
 
 // Instructor and coordinator attendance-management routes
 router.post('/generate-qr', allowRoles('INSTRUCTOR', 'COORDINATOR'), validate(schemas.attendance.generateQr), generateQR)

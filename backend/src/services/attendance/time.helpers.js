@@ -186,7 +186,31 @@ const formatMonthLabel = (/** @type {unknown} */ monthValue) => {
   return range.start.toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: getAttendanceTimezone() })
 }
 
+// The campus calendar day (YYYY-MM-DD) that an instant falls on.
+const getCampusDateKey = (date = new Date(), timeZone = getAttendanceTimezone()) => {
+  const { year, month, day } = getZonedDateParts(date, timeZone)
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+// True when value names today or yesterday on the campus calendar. Dates are
+// compared as calendar days, never as UTC instants, so a date sent just after
+// campus midnight is not mistaken for a future one.
+const isTodayOrYesterdayOnCampus = (/** @type {unknown} */ value, now = new Date()) => {
+  if (typeof value !== 'string') return false
+  const parts = parseDateOnly(value.slice(0, 10))
+  if (!parts) return false
+  const check = new Date(Date.UTC(parts.year, parts.month - 1, parts.day))
+  if (check.getUTCFullYear() !== parts.year || check.getUTCMonth() !== parts.month - 1 || check.getUTCDate() !== parts.day) return false
+  const dateKey = value.slice(0, 10)
+  const today = getCampusDateKey(now)
+  const [year, month, day] = today.split('-').map(Number)
+  const yesterday = new Date(Date.UTC(year, month - 1, day - 1)).toISOString().slice(0, 10)
+  return dateKey === today || dateKey === yesterday
+}
+
 module.exports = {
+  getCampusDateKey,
+  isTodayOrYesterdayOnCampus,
   getAttendanceTimezone,
   getDayRange,
   getMonthRange,

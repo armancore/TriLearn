@@ -170,10 +170,19 @@ const reviewAbsenceTicket = async (context, result = createServiceResponder()) =
   }
   if (existing.status === 'APPROVED') return result.withStatus(409, { message: 'Approved requests are locked and cannot be edited.' })
 
-  const ticket = await prisma.absenceTicket.update({
-    where: { id },
+  // Apply the review only if the ticket is still in the state this reviewer
+  // saw. A concurrent review that committed first wins; this one gets 409 and
+  // sends no notification, so an approval can never be silently reversed.
+  const claim = await prisma.absenceTicket.updateMany({
+    where: { id, status: existing.status },
     data: { status, response: reviewResponse, reviewedBy: context.user.id, reviewedAt: new Date() }
   })
+  if (claim.count !== 1) {
+    return result.withStatus(409, { message: 'This request was reviewed by someone else. Please refresh and try again.' })
+  }
+
+  const ticket = await prisma.absenceTicket.findUnique({ where: { id } })
+  if (!ticket) return result.withStatus(404, { message: 'Absence ticket not found' })
 
   result.ok({ message: 'Absence ticket reviewed successfully.', ticket })
 

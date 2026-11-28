@@ -250,7 +250,9 @@ const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
     return
   }
 
-  const routines = dedupeRoutinesBySubject(await prisma.routine.findMany({
+  // Not deduplicated by subject here: two sections can each have their own
+  // routine for one subject. Duplicates per student are dropped further down.
+  const routines = await prisma.routine.findMany({
     where: {
       dayOfWeek: gateDay.dayOfWeek
     },
@@ -267,13 +269,13 @@ const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
       }
     },
     orderBy: { startTime: 'asc' }
-  }))
+  })
 
   if (!routines.length) {
     return
   }
 
-  const subjectIds = routines.map((routine) => routine.subjectId)
+  const subjectIds = [...new Set(routines.map((routine) => routine.subjectId))]
   const existingAttendance = await prisma.attendance.findMany({
     where: {
       subjectId: { in: subjectIds },
@@ -290,12 +292,10 @@ const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
   const absencesToCreate = []
 
   students.forEach((student) => {
-    const closedWindowsForSemester = gateDay.windows.filter((window) => (
-      window.allowedSemesters.includes(student.semester) &&
-      referenceDate > window.endsAt
-    ))
-
-    if (!closedWindowsForSemester.length) {
+    // A scan in any of the day's windows marks the student present, so absence
+    // is only certain once the last window for their semester has closed.
+    const finalCutoff = gateDay.semesterCutoffMap.get(student.semester)
+    if (!finalCutoff || referenceDate <= finalCutoff) {
       return
     }
 
