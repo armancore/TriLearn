@@ -280,11 +280,18 @@ const getSubjectById = async (context, result = createServiceResponder()) => {
           user: { select: { name: true, email: true, phone: true } }
         }
       },
+      // Only teaching fields: student records also hold guardian contacts,
+      // addresses and health details that the class list never shows.
       enrollments: context.user.role === 'STUDENT' ? false : {
         where: activeStudentEnrollmentWhere,
         include: {
           student: {
-            include: {
+            select: {
+              id: true,
+              rollNumber: true,
+              semester: true,
+              section: true,
+              department: true,
               user: {
                 select: {
                   name: true,
@@ -557,7 +564,11 @@ const getSubjectEnrollments = async (context, result = createServiceResponder())
     return
   }
 
-  const students = await getEnrollmentTargetStudents(subject)
+  // Instructors only see who is already in their class; the candidate list
+  // of every student in the semester is for those who manage enrollments.
+  const students = context.user.role === 'INSTRUCTOR'
+    ? subject.enrollments.map((entry) => entry.student)
+    : await getEnrollmentTargetStudents(subject)
   const enrollmentSet = new Set(subject.enrollments.map((entry) => entry.studentId))
 
   const studentOptions = students.map((student) => {
@@ -577,8 +588,22 @@ const getSubjectEnrollments = async (context, result = createServiceResponder())
     }
   })
 
+  // Only the fields the roster screen needs: the raw student records also hold
+  // guardian contacts, addresses and health details.
+  const { instructor } = subject
   result.ok({
-    subject,
+    subject: {
+      id: subject.id,
+      name: subject.name,
+      code: subject.code,
+      description: subject.description,
+      semester: subject.semester,
+      department: subject.department,
+      instructorId: subject.instructorId,
+      instructor: instructor
+        ? { id: instructor.id, department: instructor.department, user: { name: instructor.user.name, email: instructor.user.email } }
+        : null
+    },
     enrollments: subject.enrollments.map((entry) => ({
       id: entry.id,
       studentId: entry.studentId,
@@ -622,16 +647,20 @@ const updateSubjectEnrollments = async (context, result = createServiceResponder
     return
   }
 
+  const uniqueStudentIds = [...new Set(studentIds)]
   const students = await prisma.student.findMany({
     where: {
-      id: { in: studentIds },
-      user: { isActive: true, deletedAt: null }
+      id: { in: uniqueStudentIds },
+      user: { isActive: true, deletedAt: null },
+      // A coordinator may only enroll students from the subject's department,
+      // which their scope check above has already tied to their own.
+      ...(context.user.role === 'COORDINATOR' ? { department: subject.department } : {})
     },
     select: { id: true }
   })
 
-  if (students.length !== studentIds.length) {
-    return result.withStatus(400, { message: 'One or more selected students were not found' })
+  if (students.length !== uniqueStudentIds.length) {
+    return result.withStatus(400, { message: 'One or more selected students were not found in the department of this subject' })
   }
 
   await prisma.$transaction([
@@ -639,7 +668,7 @@ const updateSubjectEnrollments = async (context, result = createServiceResponder
       where: { subjectId: id }
     }),
     prisma.subjectEnrollment.createMany({
-      data: studentIds.map((studentId) => ({
+      data: uniqueStudentIds.map((studentId) => ({
         subjectId: id,
         studentId
       })),

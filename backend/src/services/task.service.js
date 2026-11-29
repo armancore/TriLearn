@@ -97,7 +97,7 @@ const getAllTasks = async (/** @type {ReturnType<typeof import('../utils/control
   if (subjectId) filters.subjectId = subjectId
 
   if (context.user.role === 'INSTRUCTOR') {
-    filters.instructorId = context.instructor?.id || '__no_tasks__'
+    filters.subject = { instructorId: context.instructor?.id || '__no_tasks__' }
   }
 
   if (context.user.role === 'STUDENT') {
@@ -139,12 +139,17 @@ const getTaskById = async (/** @type {ReturnType<typeof import('../utils/control
   const task = await prisma.task.findUnique({
     where: { id },
     include: {
-      subject: { select: { name: true, code: true } },
+      subject: { select: { name: true, code: true, instructorId: true } },
       instructor: { include: { user: { select: { name: true } } } },
       submissions: {
         include: {
           student: {
-            include: {
+            select: {
+              id: true,
+              rollNumber: true,
+              semester: true,
+              section: true,
+              department: true,
               user: { select: { name: true, email: true } }
             }
           }
@@ -158,7 +163,7 @@ const getTaskById = async (/** @type {ReturnType<typeof import('../utils/control
     return result.withStatus(404, { message: 'Task not found' })
   }
 
-  if (context.user.role === 'INSTRUCTOR' && task.instructorId !== context.instructor?.id) {
+  if (context.user.role === 'INSTRUCTOR' && (!context.instructor?.id || task.subject?.instructorId !== context.instructor.id)) {
     return result.withStatus(403, { message: 'You can only view tasks for your assigned subjects' })
   }
 
@@ -298,7 +303,7 @@ const submitTask = async (/** @type {ReturnType<typeof import('../utils/controll
     },
     include: {
       task: { select: { title: true, dueDate: true } },
-      student: { include: { user: { select: { name: true } } } }
+      student: { select: { id: true, rollNumber: true, semester: true, section: true, department: true, user: { select: { name: true } } } }
     }
   })
 
@@ -341,14 +346,15 @@ const reviewTaskSubmission = async (/** @type {ReturnType<typeof import('../util
 
   const submission = await prisma.taskSubmission.findUnique({
     where: { id: submissionId },
-    include: { task: true }
+    include: { task: { include: { subject: { select: { instructorId: true } } } } }
   })
 
   if (!submission) {
     return result.withStatus(404, { message: 'Task submission not found' })
   }
 
-  if (submission.task.instructorId !== context.instructor?.id) {
+  // The subject's current instructor reviews, not whoever created the task.
+  if (!context.instructor?.id || submission.task.subject?.instructorId !== context.instructor.id) {
     return result.withStatus(403, { message: 'You can only review submissions for your own tasks' })
   }
 

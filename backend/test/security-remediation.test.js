@@ -136,7 +136,7 @@ test('instructors cannot view profiles of students outside their subjects', asyn
 
   const notEnrolled = await call(loadWith([{ id: 'own-subject' }], null).getStudentProfile, context)
   assert.equal(notEnrolled.statusCode, 403)
-  assert.deepEqual(enrollmentQueries.at(-1), { studentId: 'student', subjectId: { in: ['own-subject'] } })
+  assert.deepEqual(enrollmentQueries[enrollmentQueries.length - 1], { studentId: 'student', subjectId: { in: ['own-subject'] } })
 })
 
 test('profile completion rejects changed section, accepts unchanged or omitted section without writing it', async () => {
@@ -173,18 +173,57 @@ test('import polling denies foreign and unrelated jobs before reading their stat
 
 test('password change commits password cutoff and refresh revocation in one transaction', async () => {
   const calls = []
-  const tx = { user: { update: async (args) => { calls.push(args); return { id: 'user' } } }, refreshToken: { updateMany: async args => { calls.push(args); return { count: 2 } } } }
+  const tx = { user: { updateMany: async (args) => { calls.push(args); return { count: 1 } }, findUnique: async () => ({ id: 'user' }) }, refreshToken: { updateMany: async args => { calls.push(args); return { count: 2 } } } }
   const svc = load('auth.account.service', {
     user: { findUnique: async () => ({ id: 'user', password: 'hash' }) },
     $transaction: async (fn, options) => { assert.equal(options.isolationLevel, 'Serializable'); return fn(tx) }
   }, {
     bcryptjs: { compare: async p => p === 'CurrentPass123!' },
     '../utils/security': { hashPassword: async () => 'new-hash', isKnownWeakPassword: () => false },
-    '../utils/accessTokenRevocation': { revokeAccessTokenFromRequest: async () => true }
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null, revokeAccessTokenFromRequest: async () => true }
   })
   assert.equal((await call(svc.changePassword, { user: { id: 'user' }, body: { currentPassword: 'CurrentPass123!', newPassword: 'NewPassword123!' } })).statusCode, 200)
   assert.ok(calls[0].data.passwordChangedAt instanceof Date)
+  assert.deepEqual(calls[0].where, { id: 'user', password: 'hash' })
   assert.deepEqual(calls[1].where, { userId: 'user', revokedAt: null })
+})
+
+test('password change refuses to overwrite a password reset that landed meanwhile', async () => {
+  let refreshRevoked = false
+  const tx = { user: { updateMany: async () => ({ count: 0 }), findUnique: async () => ({ id: 'user' }) }, refreshToken: { updateMany: async () => { refreshRevoked = true; return { count: 1 } } } }
+  const svc = load('auth.account.service', {
+    user: { findUnique: async () => ({ id: 'user', password: 'hash' }) },
+    $transaction: async fn => fn(tx)
+  }, {
+    bcryptjs: { compare: async p => p === 'CurrentPass123!' },
+    '../utils/security': { hashPassword: async () => 'new-hash', isKnownWeakPassword: () => false },
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null, revokeAccessTokenFromRequest: async () => true }
+  })
+  const result = await call(svc.changePassword, { user: { id: 'user' }, body: { currentPassword: 'CurrentPass123!', newPassword: 'NewPassword123!' } })
+  assert.equal(result.statusCode, 409)
+  assert.equal(refreshRevoked, false)
+})
+
+test('password change is refused while the server is at its password check limit', async () => {
+  let compared = false
+  const svc = load('auth.account.service', {
+    user: { findUnique: async () => ({ id: 'user', password: 'hash' }) }
+  }, {
+    bcryptjs: { compare: async () => { compared = true; return true } },
+    '../utils/passwordCheckBudget': { runPasswordCheck: async () => ({ busy: true }) }
+  })
+  const result = await call(svc.changePassword, { user: { id: 'user' }, body: { currentPassword: 'CurrentPass123!', newPassword: 'NewPassword123!' } })
+  assert.equal(result.statusCode, 503)
+  assert.equal(result.body.code, 'PASSWORD_CHECK_BUSY')
+  assert.equal(compared, false)
+})
+
+test('change-password route is rate limited per account', () => {
+  const fs = require('node:fs')
+  const routes = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'auth.routes.js'), 'utf8')
+  assert.match(routes, /'\/change-password', protect, changePasswordLimiter,/)
+  const limits = fs.readFileSync(path.join(__dirname, '..', 'src', 'middleware', 'rateLimit.middleware.js'), 'utf8')
+  assert.match(limits, /prefixSuffix: 'change-password'[\s\S]*?keyGenerator: actorRateLimitKey/)
 })
 
 test('refresh rotation rejects concurrent consumption and password cutoffs, but accepts a live session', async () => {
@@ -193,11 +232,11 @@ test('refresh rotation rejects concurrent consumption and password cutoffs, but 
   let created = 0
   const tx = {
     user: { findUnique: async () => ({ isActive: true, passwordChangedAt }) },
-    refreshToken: { updateMany: async () => ({ count }), create: async () => { created++ } }
+    refreshToken: { updateMany: async () => ({ count }), findUnique: async () => ({ id: 'old-id', familyId: null }), create: async () => { created++ } }
   }
   const { issueAuthSession } = load('session.service', { $transaction: async (fn, options) => { assert.equal(options.isolationLevel, 'Serializable'); return fn(tx) } }, {
     '../utils/token': { signAccessToken: () => 'access', signRefreshToken: () => 'refresh', verifyRefreshToken: () => ({ iat: 100 }), hashToken: v => v, getRefreshTokenExpiry: () => new Date(Date.now() + 1000) },
-    '../utils/accessTokenRevocation': { trackAccessToken: async () => {} }
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null, trackAccessToken: async () => {} }
   })
   const issue = () => issueAuthSession({ id: 'user' }, {}, { get: () => '' }, 'old', { setRefreshCookie: false })
   await assert.rejects(issue, /no longer valid/)
@@ -210,16 +249,53 @@ test('refresh rotation rejects concurrent consumption and password cutoffs, but 
   assert.equal(created, 1)
 })
 
+test('a refresh rotation that overlaps a reuse cutoff is refused even without Redis', async () => {
+  // The outer refresh check ran before the cutoff; the reuse cutoff commits
+  // while the rotation waits, and Redis could not revoke the family.
+  let sessionsRevokedAt = null
+  let created = 0
+  const tx = {
+    user: { findUnique: async () => ({ isActive: true, passwordChangedAt: null, sessionsRevokedAt }) },
+    refreshToken: { updateMany: async () => ({ count: 1 }), findUnique: async () => ({ id: 'old-id', familyId: 'family' }), create: async () => { created++ } }
+  }
+  const { issueAuthSession } = load('session.service', { $transaction: async fn => { sessionsRevokedAt = new Date(100_000); return fn(tx) } }, {
+    '../utils/token': { signAccessToken: () => 'access', signRefreshToken: () => 'refresh', verifyRefreshToken: () => ({ iat: 100 }), hashToken: v => v, getRefreshTokenExpiry: () => new Date(Date.now() + 1000) },
+    '../utils/accessTokenRevocation': { revokeSessions: async () => { throw new Error('redis down') }, getRequestSessionId: () => null, trackAccessToken: async () => {} }
+  })
+  await assert.rejects(issueAuthSession({ id: 'user' }, {}, { get: () => '' }, 'old', { setRefreshCookie: false }), /no longer valid/)
+  assert.equal(created, 0)
+})
+
 test('native logout revokes supplied refresh token, and web logout still uses its cookie', async () => {
   const tokens = []
-  const svc = load('auth.session.service', { refreshToken: { updateMany: async ({ where }) => tokens.push(where.tokenHash) } }, {
+  const svc = load('auth.session.service', { refreshToken: { findFirst: async () => null, updateMany: async ({ where }) => tokens.push(where.tokenHash) } }, {
     '../utils/token': { hashToken: v => v, getRefreshCookieOptions: () => ({}), getAccessCookieOptions: () => ({}), ACCESS_TOKEN_COOKIE_NAME: 'accessToken' },
-    '../utils/accessTokenRevocation': { revokeAccessTokenFromRequest: async () => true },
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null, revokeAccessTokenFromRequest: async () => true },
     '../middleware/csrf.middleware': { clearCsrfCookie: () => {} }
   })
   await call(svc.logout, { get: () => 'mobile', body: { refreshToken: 'native-refresh' }, cookies: {} })
   await call(svc.logout, { get: () => '', body: { refreshToken: 'ignored-body' }, cookies: { refreshToken: 'web-refresh' } })
   assert.deepEqual(tokens, ['native-refresh', 'web-refresh'])
+})
+
+test('native logout removes the push token of the refresh token owner only', async () => {
+  const deletions = []
+  const svc = load('auth.session.service', {
+    refreshToken: {
+      findFirst: async ({ where }) => (where.tokenHash === 'native-refresh' ? { userId: 'owner' } : null),
+      updateMany: async () => ({ count: 1 })
+    },
+    deviceToken: { deleteMany: async ({ where }) => { deletions.push(where); return { count: 1 } } }
+  }, {
+    '../utils/token': { hashToken: v => v, getRefreshCookieOptions: () => ({}), getAccessCookieOptions: () => ({}), ACCESS_TOKEN_COOKIE_NAME: 'accessToken' },
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null, revokeAccessTokenFromRequest: async () => true },
+    '../middleware/csrf.middleware': { clearCsrfCookie: () => {} }
+  })
+
+  await call(svc.logout, { get: () => 'mobile', body: { refreshToken: 'native-refresh', pushToken: 'push-1' }, cookies: {} })
+  await call(svc.logout, { get: () => 'mobile', body: { refreshToken: 'unknown-refresh', pushToken: 'someone-elses-push' }, cookies: {} })
+
+  assert.deepEqual(deletions, [{ token: 'push-1', userId: 'owner' }])
 })
 
 test('login authenticated against an old password cannot issue after a concurrent password change', async () => {
@@ -231,7 +307,7 @@ test('login authenticated against an old password cannot issue after a concurren
   }
   const { issueAuthSession } = load('session.service', { $transaction: async fn => fn(tx) }, {
     '../utils/token': { signAccessToken: () => 'access', signRefreshToken: () => 'refresh', hashToken: v => v, getRefreshTokenExpiry: () => new Date(Date.now() + 1000) },
-    '../utils/accessTokenRevocation': { trackAccessToken: async () => {} }
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null, trackAccessToken: async () => {} }
   })
   const login = () => issueAuthSession({ id: 'user', password: 'old-hash' }, {}, { get: () => '' }, null, { setRefreshCookie: false })
   await assert.rejects(login, /no longer valid/)
@@ -262,6 +338,42 @@ test('coordinator subjects default to their department and department-less subje
   assert.equal(roster.statusCode, 403)
 })
 
+test('coordinators cannot enroll students from another department and the roster omits private student fields', async () => {
+  const studentQueries = []
+  const coordinatorContext = { user: { id: 'coord-user', role: 'COORDINATOR' }, coordinator: { department: 'CS' } }
+  const privateStudent = {
+    id: 'stu-1', rollNumber: 'CS-1', semester: 1, section: 'A', department: 'CS', bloodGroup: 'O+',
+    permanentAddress: 'Home', fatherPhone: '000', localGuardianPhone: '111', user: { name: 'Student', email: 's@example.com' }
+  }
+  const { updateSubjectEnrollments, getSubjectEnrollments } = load('subject.service', {
+    subject: {
+      findUnique: async () => ({
+        id: 'sub', department: 'CS', semester: 1,
+        instructor: null,
+        enrollments: [{ id: 'enr-1', studentId: 'stu-1', student: privateStudent }]
+      })
+    },
+    student: {
+      findMany: async ({ where }) => {
+        studentQueries.push(where)
+        return where.id ? (where.department === 'CS' ? [{ id: 'stu-1' }] : [{ id: 'stu-1' }, { id: 'eee-1' }]) : []
+      }
+    },
+    subjectEnrollment: { createMany: async () => ({ count: 1 }), deleteMany: async () => ({ count: 0 }), count: async () => 1 },
+    $transaction: async (ops) => ops
+  })
+
+  const response = await call(updateSubjectEnrollments, { ...coordinatorContext, params: { id: 'sub' }, body: { studentIds: ['stu-1', 'eee-1'] } })
+  assert.equal(response.statusCode, 400)
+  assert.equal(studentQueries[0].department, 'CS')
+
+  const roster = await call(getSubjectEnrollments, { ...coordinatorContext, params: { id: 'sub' } })
+  assert.equal(roster.statusCode, 200)
+  const serialized = JSON.stringify(roster.body ?? roster.data ?? roster)
+  assert.doesNotMatch(serialized, /bloodGroup|permanentAddress|fatherPhone|localGuardianPhone/)
+  assert.match(serialized, /CS-1/)
+})
+
 test('instructors only see department-targeted notices for their own departments', async () => {
   const queries = []
   const { getAllNotices } = load('notice.service', {
@@ -277,4 +389,481 @@ test('instructors only see department-targeted notices for their own departments
   })
 
   assert.deepEqual(queries[0].OR, [{ targetDepartment: null }, { targetDepartment: { in: ['CS'] } }])
+})
+
+test('student ID updates reject a sparse sheet with one stray far-away row', async () => {
+  const fs = require('node:fs')
+  const os = require('node:os')
+  const ExcelJS = require('exceljs')
+  const workbook = new ExcelJS.Workbook()
+  const sheet = workbook.addWorksheet('Updates')
+  sheet.addRow(['currentStudentId', 'newStudentId'])
+  sheet.addRow(['CS-001', 'CS-101'])
+  sheet.getCell(300000, 1).value = 'x'
+  const filePath = path.join(os.tmpdir(), `sparse-ids-${Date.now()}.xlsx`)
+  await workbook.xlsx.writeFile(filePath)
+
+  try {
+    const { bulkUpdateStudentIds } = load('users.service', { student: { findMany: async () => [] } }, {
+      '../utils/fileStorage': { getFileBuffer: async () => null }
+    })
+    const response = await call(bulkUpdateStudentIds, {
+      user: { id: 'admin', role: 'ADMIN' },
+      file: { path: filePath, originalname: 'ids.xlsx', filename: path.basename(filePath) }
+    })
+    assert.equal(response.statusCode, 400)
+    assert.match(response.body.message, /too many rows/)
+  } finally {
+    await fs.promises.unlink(filePath).catch(() => {})
+  }
+})
+
+test('student ID updates read the sheet from object storage when the upload path is a URL', async () => {
+  const fetched = []
+  const { bulkUpdateStudentIds } = load('users.service', { student: { findMany: async () => [] } }, {
+    '../utils/fileStorage': {
+      getFileBuffer: async (name) => { fetched.push(name); return Buffer.from('currentStudentId,newStudentId\nCS-001,CS-101\n') }
+    },
+    '../utils/temporaryUploads': { disposeTemporaryUpload: async () => {} }
+  })
+  const response = await call(bulkUpdateStudentIds, {
+    user: { id: 'admin', role: 'ADMIN' },
+    file: { path: '/api/v1/uploads/ids-1.csv', originalname: 'ids.csv', filename: 'ids-1.csv' }
+  })
+
+  assert.deepEqual(fetched, ['ids-1.csv'])
+  // The sheet was read: the row is checked against the students (none exist here).
+  assert.doesNotMatch(JSON.stringify(response.body), /ENOENT|no such file/)
+  assert.match(JSON.stringify(response.body), /CS-001/)
+})
+
+test('student ID updates dispose of the uploaded sheet after processing', async () => {
+  const disposed = []
+  const { bulkUpdateStudentIds } = load('users.service', { student: { findMany: async () => [] } }, {
+    '../utils/temporaryUploads': { disposeTemporaryUpload: async (file) => { disposed.push(file) } }
+  })
+  const file = { path: path.join(__dirname, 'does-not-exist.csv'), originalname: 'ids.csv', filename: 'ids-1.csv' }
+  const response = await call(bulkUpdateStudentIds, { user: { id: 'admin', role: 'ADMIN' }, file })
+
+  assert.equal(response.statusCode, 400)
+  assert.deepEqual(disposed, [file])
+})
+
+test('logout revokes the whole sign-in family, including a successor from a concurrent refresh', async () => {
+  const revocations = []
+  const svc = load('auth.session.service', {
+    refreshToken: {
+      findFirst: async () => ({ id: 'token-a', userId: 'user', familyId: 'family-1' }),
+      updateMany: async ({ where }) => { revocations.push(where); return { count: 1 } }
+    }
+  }, {
+    '../utils/token': { hashToken: v => v, getRefreshCookieOptions: () => ({}), getAccessCookieOptions: () => ({}), ACCESS_TOKEN_COOKIE_NAME: 'accessToken' },
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null, revokeAccessTokenFromRequest: async () => true },
+    '../middleware/csrf.middleware': { clearCsrfCookie: () => {} }
+  })
+
+  const response = await call(svc.logout, { get: () => '', body: {}, cookies: { refreshToken: 'token-a-value' } })
+
+  assert.equal(response.statusCode, 200)
+  const familyRevocations = revocations.filter((where) => where.OR)
+  assert.equal(familyRevocations.length, 2, 'a second pass catches a successor committed during the first')
+  assert.deepEqual(familyRevocations[0], { userId: 'user', revokedAt: null, OR: [{ familyId: 'family-1' }, { id: 'family-1' }] })
+})
+
+test('access tokens carry their sign-in family as the session id', async () => {
+  const signed = []
+  const tx = {
+    user: { findUnique: async () => ({ isActive: true, passwordChangedAt: null }) },
+    refreshToken: {
+      updateMany: async () => ({ count: 1 }),
+      findUnique: async () => ({ id: 'token-a', familyId: 'family-1' }),
+      create: async () => {}
+    }
+  }
+  const { issueAuthSession } = load('session.service', { $transaction: async (fn) => fn(tx) }, {
+    '../utils/token': {
+      signAccessToken: (_user, options) => { signed.push(options); return 'access' },
+      signRefreshToken: () => 'refresh',
+      verifyRefreshToken: () => ({ iat: 100 }),
+      hashToken: v => v,
+      getRefreshTokenExpiry: () => new Date(Date.now() + 1000)
+    },
+    '../utils/accessTokenRevocation': { trackAccessToken: async () => {} }
+  })
+
+  await issueAuthSession({ id: 'user' }, {}, { get: () => '' }, 'old', { setRefreshCookie: false })
+  assert.deepEqual(signed[0], { sessionId: 'family-1' }, 'a rotated token keeps the family as its session')
+
+  await issueAuthSession({ id: 'user', password: 'x' }, {}, { get: () => '' }, null, { setRefreshCookie: false }).catch(() => {})
+})
+
+test('logout revokes the sign-in session so a raced access token is refused', async () => {
+  const revokedSessions = []
+  const svc = load('auth.session.service', {
+    refreshToken: {
+      findFirst: async () => ({ id: 'token-a', userId: 'user', familyId: 'family-1' }),
+      updateMany: async () => ({ count: 1 })
+    }
+  }, {
+    '../utils/token': { hashToken: v => v, getRefreshCookieOptions: () => ({}), getAccessCookieOptions: () => ({}), ACCESS_TOKEN_COOKIE_NAME: 'accessToken' },
+    '../utils/accessTokenRevocation': {
+      revokeAccessTokenFromRequest: async () => true,
+      getRequestSessionId: () => 'family-1',
+      revokeSessions: async (ids) => { revokedSessions.push(ids); return ids.length }
+    },
+    '../middleware/csrf.middleware': { clearCsrfCookie: () => {} }
+  })
+
+  const response = await call(svc.logout, { get: () => '', body: {}, cookies: { refreshToken: 'token-a-value' } })
+
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(revokedSessions, [['family-1', 'family-1']])
+})
+
+test('logout reports a partial sign-out when the session cannot be revoked', async () => {
+  const svc = load('auth.session.service', {
+    refreshToken: {
+      findFirst: async () => ({ id: 'token-a', userId: 'user', familyId: 'family-1' }),
+      updateMany: async () => ({ count: 1 })
+    }
+  }, {
+    '../utils/token': { hashToken: v => v, getRefreshCookieOptions: () => ({}), getAccessCookieOptions: () => ({}), ACCESS_TOKEN_COOKIE_NAME: 'accessToken' },
+    '../utils/accessTokenRevocation': {
+      revokeAccessTokenFromRequest: async () => true,
+      getRequestSessionId: () => null,
+      revokeSessions: async () => { throw new Error('redis down') }
+    },
+    '../middleware/csrf.middleware': { clearCsrfCookie: () => {} }
+  })
+
+  const response = await call(svc.logout, { get: () => '', body: {}, cookies: { refreshToken: 'token-a-value' } })
+  assert.equal(response.statusCode, 503)
+  assert.equal(response.body.sessionCleared, true)
+})
+
+test('device tokens record their push provider, and older iOS registrations count as APNs', async () => {
+  const upserts = []
+  const { registerDeviceToken } = load('notification.service', {
+    deviceToken: { upsert: async (payload) => { upserts.push(payload); return {} } }
+  })
+  const user = { id: 'user-1', role: 'STUDENT' }
+
+  await call(registerDeviceToken, { user, body: { token: 'fcm-token-ios-0001', platform: 'IOS', provider: 'FCM' } })
+  await call(registerDeviceToken, { user, body: { token: 'apns-token-old-0001', platform: 'IOS' } })
+  await call(registerDeviceToken, { user, body: { token: 'fcm-token-android-1', platform: 'ANDROID' } })
+
+  assert.deepEqual(upserts.map((entry) => entry.create.provider), ['FCM', 'APNS', 'FCM'])
+  assert.deepEqual(upserts.map((entry) => entry.update.provider), ['FCM', 'APNS', 'FCM'])
+})
+
+test('subject detail gives staff only teaching fields of enrolled students', async () => {
+  const queries = []
+  const { getSubjectById } = load('subject.service', {
+    subject: { findFirst: async (args) => { queries.push(args); return { id: 'sub', enrollments: [] } } }
+  })
+
+  const response = await call(getSubjectById, { ...coordinator, params: { id: 'sub' } })
+  assert.equal(response.statusCode, 200)
+  const studentShape = queries[0].include.enrollments.include.student
+  assert.ok(studentShape.select, 'student fields are selected explicitly')
+  for (const privateField of ['bloodGroup', 'permanentAddress', 'temporaryAddress', 'fatherPhone', 'motherPhone', 'localGuardianPhone', 'dateOfBirth']) {
+    assert.equal(studentShape.select[privateField], undefined, `${privateField} is not returned`)
+  }
+  assert.equal(studentShape.select.rollNumber, true)
+})
+
+test('instructors see only their enrolled students, not every enrollment candidate', async () => {
+  let candidateQueries = 0
+  const { getSubjectEnrollments } = load('subject.service', {
+    subject: {
+      findFirst: async () => ({ id: 'sub' }),
+      findUnique: async () => ({
+        id: 'sub', department: 'CS', semester: 1, instructor: null,
+        enrollments: [{ id: 'e1', studentId: 'stu-1', student: { id: 'stu-1', rollNumber: 'CS-1', semester: 1, section: 'A', department: 'CS', user: { name: 'In Class', email: 'in@example.com' } } }]
+      })
+    },
+    student: { findMany: async () => { candidateQueries += 1; return [{ id: 'stu-2', rollNumber: 'CS-2', user: { name: 'Other', email: 'other@example.com' } }] } }
+  })
+
+  const response = await call(getSubjectEnrollments, { user: { id: 'teacher-user', role: 'INSTRUCTOR' }, params: { id: 'sub' } })
+  assert.equal(response.statusCode, 200)
+  assert.equal(candidateQueries, 0)
+  assert.deepEqual(response.body.students.map((student) => student.id), ['stu-1'])
+  assert.doesNotMatch(JSON.stringify(response.body), /other@example.com/)
+})
+
+test('coordinators cannot change or delete a shared timetable entry with no department', async () => {
+  const writes = []
+  const shared = { id: 'r1', department: null, semester: 1, subject: {}, instructor: {} }
+  const { updateRoutine, deleteRoutine } = load('routine.service', {
+    routine: {
+      findUnique: async () => shared,
+      update: async (args) => { writes.push(args) },
+      delete: async (args) => { writes.push(args) }
+    }
+  })
+
+  const update = await call(updateRoutine, { ...coordinator, params: { id: 'r1' }, body: { subjectId: 's', instructorId: 'i', semester: 1, dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00' } })
+  const remove = await call(deleteRoutine, { ...coordinator, params: { id: 'r1' } })
+  assert.equal(update.statusCode, 403)
+  assert.equal(remove.statusCode, 403)
+  assert.equal(writes.length, 0)
+})
+
+test('reading one timetable entry applies the same scope as the timetable list', async () => {
+  const queries = []
+  const { getRoutineById } = load('routine.service', {
+    student: { findUnique: async () => ({ id: 'stu', semester: 3, department: 'CS', section: 'A' }) },
+    routine: { findFirst: async (args) => { queries.push(args.where); return null } }
+  })
+
+  const response = await call(getRoutineById, { user: { id: 'student-user', role: 'STUDENT' }, params: { id: 'other-semester-routine' }, query: {} })
+  assert.equal(response.statusCode, 404)
+  const [idFilter, scope] = queries[0].AND
+  assert.deepEqual(idFilter, { id: 'other-semester-routine' })
+  assert.ok(JSON.stringify(scope).includes('"semester":3'))
+})
+
+test('disabling an account revokes its refresh tokens and sets a session cutoff', async () => {
+  const userWrites = []
+  const refreshRevocations = []
+  const { toggleUserStatus } = load('users.service', {
+    user: {
+      findFirst: async () => ({ id: 'student-user', role: 'STUDENT', isActive: userWrites.length ? userWrites[0].data.isActive : true, student: { department: 'CS' } }),
+      updateMany: async (args) => { userWrites.push(args); return { count: 1 } }
+    },
+    refreshToken: { updateMany: async (args) => { refreshRevocations.push(args); return { count: 2 } } }
+  }, {
+    '../utils/accessTokenRevocation': { revokeAllAccessTokensForUser: async () => 0 }
+  })
+
+  await call(toggleUserStatus, { user: { id: 'admin', role: 'ADMIN' }, params: { id: 'student-user' } })
+
+  assert.equal(userWrites[0].data.isActive, false)
+  assert.ok(userWrites[0].data.sessionsRevokedAt instanceof Date)
+  assert.deepEqual(refreshRevocations[0].where, { userId: 'student-user', revokedAt: null })
+})
+
+test('signing out everywhere removes the account push tokens', async () => {
+  const deleted = []
+  const svc = load('auth.session.service', {
+    refreshToken: { findMany: async () => [], updateMany: async () => ({ count: 1 }) },
+    deviceToken: { deleteMany: async (args) => { deleted.push(args); return { count: 2 } } }
+  }, {
+    '../utils/accessTokenRevocation': {
+      revokeAccessTokenFromRequest: async () => true,
+      revokeAllAccessTokensForUser: async () => true,
+      revokeSessions: async () => 0,
+      getRequestSessionId: () => null
+    }
+  })
+  const result = await call(svc.logoutAll, { user: { id: 'user', role: 'STUDENT' }, headers: {}, cookies: {}, body: {}, get: () => undefined })
+  assert.equal(result.statusCode, 200)
+  assert.deepEqual(deleted, [{ where: { userId: 'user' } }])
+})
+
+test('forgot password answers the same when the reset email cannot be sent', async () => {
+  const previousFlag = process.env.ENABLE_PASSWORD_RESET
+  process.env.ENABLE_PASSWORD_RESET = 'true'
+  try {
+    const svc = load('auth.email.service', {
+      user: { findUnique: async () => ({ id: 'user', name: 'Student', email: 'student@example.com' }), update: async () => ({}) }
+    }, {
+      '../utils/mailer': { sendMail: async () => { throw new Error('smtp down') } },
+      '../jobs/notificationQueue': { PASSWORD_RESET_EMAIL_JOB: 'password-reset-email', notificationQueue: null },
+      './auth.shared.service': { waitForMinimumDuration: async () => {} }
+    })
+    const known = await call(svc.forgotPassword, { body: { email: 'student@example.com' } })
+    assert.equal(known.statusCode, 200)
+    assert.equal(known.body.message, 'If an account with that email exists, a reset link has been sent.')
+  } finally {
+    if (previousFlag === undefined) delete process.env.ENABLE_PASSWORD_RESET
+    else process.env.ENABLE_PASSWORD_RESET = previousFlag
+  }
+})
+
+test('only admins rename or delete departments, and assigned staff block deletion', async () => {
+  const changes = []
+  const prisma = {
+    department: {
+      findUnique: async () => ({ id: 'other', name: 'Business' }),
+      update: async (args) => { changes.push(args); return args.data },
+      delete: async (args) => { changes.push(args); return {} }
+    },
+    student: { count: async () => 0 },
+    instructor: { count: async () => 0 },
+    subject: { count: async () => 0 },
+    coordinator: { count: async () => 1 },
+    gatekeeper: { count: async () => 0 },
+    notice: { count: async () => 0 },
+    routine: { count: async () => 0 }
+  }
+  const svc = load('department.service', prisma)
+  const asCoordinator = { ...coordinator, params: { id: 'other' }, body: { name: 'Renamed', code: 'RN' } }
+  assert.equal((await call(svc.updateDepartment, asCoordinator)).statusCode, 403)
+  assert.equal((await call(svc.deleteDepartment, asCoordinator)).statusCode, 403)
+  assert.equal(changes.length, 0)
+  const asAdmin = { ...asCoordinator, user: { id: 'admin', role: 'ADMIN' }, coordinator: null }
+  assert.equal((await call(svc.deleteDepartment, asAdmin)).statusCode, 400)
+  assert.equal(changes.length, 0)
+  const fs = require('node:fs')
+  const routes = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'department.routes.js'), 'utf8')
+  assert.match(routes, /router\.put\('\/:id', allowRoles\('ADMIN'\),/)
+  assert.match(routes, /router\.delete\('\/:id', allowRoles\('ADMIN'\),/)
+})
+
+test('coursework follows the subject current instructor after reassignment', async () => {
+  const graded = []
+  const submission = { id: 'sub', assignment: { instructorId: 'former', totalMarks: 10, subject: { department: 'CS', instructorId: 'current' } } }
+  const svc = load('assignment.service', {
+    submission: { findUnique: async () => submission, update: async (args) => { graded.push(args); return {} } }
+  })
+  const grade = (instructorId) => call(svc.gradeSubmission, { user: { id: 'u', role: 'INSTRUCTOR' }, instructor: { id: instructorId }, params: { submissionId: 'sub' }, body: { obtainedMarks: 5, feedback: 'ok' } })
+  assert.equal((await grade('former')).statusCode, 403)
+  assert.equal(graded.length, 0)
+  assert.equal((await grade('current')).statusCode, 200)
+  assert.equal(graded.length, 1)
+
+  const listed = []
+  const tasks = load('task.service', { task: { findMany: async ({ where }) => { listed.push(where); return [] }, count: async () => 0 } })
+  await call(tasks.getAllTasks, { user: { role: 'INSTRUCTOR' }, instructor: { id: 'current' }, query: {} })
+  assert.deepEqual(listed[0], { subject: { instructorId: 'current' } })
+
+  const files = load('upload.service', { subject: { findUnique: async () => ({ instructorId: 'current' }) }, task: { findUnique: async () => ({ id: 't', subjectId: 's', instructorId: 'former' }) } })
+  const record = { entityType: 'TASK', entityId: 't', uploadedById: 'someone' }
+  assert.equal(await files.canAccessUploadedFileEntity({ id: 'u1', role: 'INSTRUCTOR', instructor: { id: 'former' } }, record), false)
+  assert.equal(await files.canAccessUploadedFileEntity({ id: 'u2', role: 'INSTRUCTOR', instructor: { id: 'current' } }, record), true)
+})
+
+test('task detail returns teaching fields only, not guardian contacts or addresses', async () => {
+  let include
+  const svc = load('task.service', { task: { findUnique: async (args) => { include = args.include; return null } } })
+  await call(svc.getTaskById, { user: { role: 'INSTRUCTOR' }, instructor: { id: 'i' }, params: { id: 't' } })
+  const studentSelect = include.submissions.include.student.select
+  assert.ok(studentSelect, 'student fields must be selected explicitly')
+  for (const field of ['fatherPhone', 'localGuardianPhone', 'permanentAddress', 'temporaryAddress', 'dateOfBirth']) {
+    assert.equal(studentSelect[field], undefined)
+  }
+})
+
+test('department names that differ only by case are refused and never share rights', async () => {
+  let created = 0
+  const svc = load('department.service', {
+    department: {
+      findFirst: async ({ where }) => (where.OR[0].name.mode === 'insensitive' && where.OR[0].name.equals.toLowerCase() === 'computer science' ? { id: 'cs' } : null),
+      create: async () => { created++; return {} }
+    }
+  })
+  const admin = { user: { id: 'a', role: 'ADMIN' }, params: {}, query: {} }
+  assert.equal((await call(svc.createDepartment, { ...admin, body: { name: 'COMPUTER SCIENCE', code: 'CS2' } })).statusCode, 409)
+  assert.equal(created, 0)
+  assert.equal((await call(svc.createDepartment, { ...admin, body: { name: 'Physics', code: 'PHY' } })).statusCode, 201)
+
+  const { departmentsMatch } = require('../src/utils/departments')
+  assert.equal(departmentsMatch('Computer Science', 'computer science'), false)
+  assert.equal(departmentsMatch(' Computer Science ', 'Computer Science'), true)
+})
+
+test('notices and timetables follow department renames in the database', () => {
+  const fs = require('node:fs')
+  const schema = fs.readFileSync(path.join(__dirname, '..', 'prisma', 'schema.prisma'), 'utf8')
+  assert.match(schema, /targetDepartmentDetails Department\? @relation\("NoticeDepartment", fields: \[targetDepartment\], references: \[name\], onDelete: Restrict, onUpdate: Cascade\)/)
+  assert.match(schema, /departmentDetails Department\? @relation\("RoutineDepartment", fields: \[department\], references: \[name\], onDelete: Restrict, onUpdate: Cascade\)/)
+})
+
+test('the attendance QR request keeps the countdown the instructor chose', () => {
+  const { schemas } = require('../src/validators/schemas')
+  const body = schemas.attendance.generateQr.body.parse({ subjectId: '3df9f708-8c1a-4e29-ae8e-bf3d47e1870f', validMinutes: 5, date: '2026-12-04' })
+  assert.equal(body.validMinutes, 5)
+  assert.throws(() => schemas.attendance.generateQr.body.parse({ subjectId: '3df9f708-8c1a-4e29-ae8e-bf3d47e1870f', validMinutes: 60 }))
+})
+
+test('verification resend replies without waiting for the mail server', async () => {
+  let releaseMail
+  let mailStarted = false
+  const svc = load('auth.email.service', {
+    user: { findUnique: async () => ({ id: 'user', name: 'Student', email: 'student@example.com', emailVerified: false, deletedAt: null }), update: async () => ({}) }
+  }, {
+    '../utils/emailVerification': {
+      createEmailVerificationToken: () => ({ token: 't', tokenHash: 'h', expiresAt: new Date() }),
+      sendEmailVerificationEmail: () => { mailStarted = true; return new Promise((resolve) => { releaseMail = resolve }) }
+    },
+    './auth.shared.service': { waitForMinimumDuration: async () => {} }
+  })
+  const result = await call(svc.resendVerification, { body: { email: 'student@example.com' } })
+  assert.equal(result.statusCode, 200)
+  assert.equal(mailStarted, true)
+  releaseMail(true)
+})
+
+test('a second overlapping assignment submission is refused by the unique index', async () => {
+  const svc = load('assignment.service', {
+    assignment: { findUnique: async () => ({ id: 'a', subjectId: 's', dueDate: new Date(Date.now() + 86400000), extendedDueDate: null }) },
+    subjectEnrollment: { findUnique: async () => ({ id: 'e' }) },
+    submission: {
+      findFirst: async () => null,
+      create: async () => { throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' }) }
+    }
+  })
+  const result = await call(svc.submitAssignment, { user: { role: 'STUDENT' }, student: { id: 'st' }, params: { id: 'a' }, body: {}, file: { path: 'x.pdf', filename: 'x.pdf' } })
+  assert.equal(result.statusCode, 400)
+  assert.equal(result.body.message, 'You have already submitted this assignment')
+})
+
+test('the subject marks summary covers every record, not just the current page', async () => {
+  const svc = load('marks.service', {
+    subject: { findUnique: async () => ({ id: 's', name: 'Maths', code: 'M1', department: 'CS', instructorId: 'i' }) },
+    mark: {
+      findMany: async () => [{ id: 'm1', examType: 'FINAL', obtainedMarks: 10, totalMarks: 100, isPublished: false, grade: 'F', gradePoint: 0, student: {}, subject: {} }],
+      count: async () => 3,
+      aggregate: async () => ({ _sum: { obtainedMarks: 190, totalMarks: 300 } }),
+      groupBy: async ({ by }) => (by[0] === 'isPublished'
+        ? [{ isPublished: true, _count: { _all: 2 } }, { isPublished: false, _count: { _all: 1 } }]
+        : [{ examType: 'FINAL' }, { examType: 'MIDTERM' }])
+    }
+  })
+  const result = await call(svc.getMarksBySubject, { user: { role: 'ADMIN' }, params: { subjectId: 's' }, query: { page: '2', limit: '1' } })
+  assert.equal(result.statusCode, 200)
+  assert.deepEqual(result.body.stats, { records: 3, published: 2, unpublished: 1, overallPercentage: 63.33, overallGrade: result.body.stats.overallGrade })
+  assert.deepEqual(result.body.availableExamTypes, ['FINAL', 'MIDTERM'])
+})
+
+test('timetable conflicts treat a class with no section as covering every section', () => {
+  const { getOverlapFilter } = load('routine.service', {})
+  const base = { dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00', department: 'CS', semester: 3, instructorId: 'i', room: null }
+  const cohort = (filter) => filter.OR.find((entry) => entry.semester === 3)
+  const sectionA = cohort(getOverlapFilter({ ...base, section: 'A' }))
+  assert.deepEqual(sectionA.AND[1], { OR: [{ section: 'A' }, { section: null }] })
+  assert.equal(sectionA.section, undefined)
+  const allSections = cohort(getOverlapFilter({ ...base, section: null }))
+  assert.equal(allSections.AND.length, 1)
+  assert.equal(allSections.section, undefined)
+})
+
+test('every routine change gets its own notification job and recipient keys, stable across retries', async () => {
+  const added = []
+  const keys = []
+  const { enqueueRoutineNotification, processRoutineNotificationJob } = load('../utils/routineNotifications', {
+    student: { findMany: async () => [{ userId: 'student-1' }] }
+  }, {
+    '../jobs/notificationQueue': { ROUTINE_NOTIFICATION_JOB: 'routine', notificationQueue: { add: async (name, data, options) => { added.push({ data, options }); return { id: String(added.length) } } } },
+    './notifications': { createNotifications: async ({ userIds, dedupeKeyFactory }) => { keys.push(...userIds.map(dedupeKeyFactory)); return { count: userIds.length } } }
+  })
+  // The same routine moved twice: each move is a separate change.
+  await enqueueRoutineNotification({ event: 'created', routineId: 'r1' })
+  await enqueueRoutineNotification({ event: 'created', routineId: 'r1' })
+  await enqueueRoutineNotification({ event: 'deleted', routineId: 'r1' })
+  await enqueueRoutineNotification({ event: 'deleted', routineId: 'r1' })
+  const jobIds = added.map((entry) => entry.options.jobId)
+  assert.equal(new Set(jobIds).size, 4)
+  assert.ok(jobIds.every((id, index) => id === `routine-${added[index].data.event}-r1-${added[index].data.revision}`))
+
+  const routine = { id: 'r1', subjectId: 's2', department: 'CS', semester: 3, section: 'A', dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00', instructorId: 'i1', subject: { name: 'Maths', code: 'M1' } }
+  await processRoutineNotificationJob({ event: 'created', routineId: 'r1', routine, revision: added[0].data.revision })
+  await processRoutineNotificationJob({ event: 'created', routineId: 'r1', routine, revision: added[0].data.revision })
+  await processRoutineNotificationJob({ event: 'created', routineId: 'r1', routine, revision: added[1].data.revision })
+  const studentKeys = keys.filter((key) => key.endsWith(':student-1'))
+  // A retry repeats its key (and is deduplicated); the next move gets a new one.
+  assert.equal(studentKeys[0], studentKeys[1])
+  assert.notEqual(studentKeys[0], studentKeys[2])
 })

@@ -48,7 +48,7 @@ const instructorHasDepartment = (/** @type {DepartmentSource} */ instructorOrVal
   }
 
   return getInstructorDepartments(/** @type {DepartmentSource} */ instructorOrValue)
-    .some((department) => department.toLowerCase() === normalizedDepartment.toLowerCase())
+    .some((department) => department === normalizedDepartment)
 }
 
 module.exports = {

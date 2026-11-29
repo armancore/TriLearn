@@ -108,7 +108,7 @@ const getMaterialsBySubject = async (context, result = createServiceResponder())
   }
 
   if (context.user.role === 'INSTRUCTOR') {
-    where.instructorId = context.instructor?.id || '__no_materials__'
+    where.subject = { instructorId: context.instructor?.id || '__no_materials__' }
   }
 
   if (context.user.role === 'STUDENT') {
@@ -156,7 +156,7 @@ const getAllMaterials = async (context, result = createServiceResponder()) => {
   }
 
   if (context.user.role === 'INSTRUCTOR') {
-    where.instructorId = context.instructor?.id || '__no_materials__'
+    where.subject = { instructorId: context.instructor?.id || '__no_materials__' }
   }
 
   if (context.user.role === 'STUDENT') {
@@ -202,7 +202,7 @@ const getAllMaterials = async (context, result = createServiceResponder()) => {
 const deleteMaterial = async (context, result = createServiceResponder()) => {
     const { id } = context.params
 
-  const material = await prisma.studyMaterial.findUnique({ where: { id }, include: { subject: { select: { department: true } } } })
+  const material = await prisma.studyMaterial.findUnique({ where: { id }, include: { subject: { select: { department: true, instructorId: true } } } })
   if (!material) {
     return result.withStatus(404, { message: 'Material not found' })
   }
@@ -213,8 +213,8 @@ const deleteMaterial = async (context, result = createServiceResponder()) => {
   }
 
   if (context.user.role === 'INSTRUCTOR') {
-    if (material.instructorId !== context.instructor?.id) {
-      return result.withStatus(403, { message: 'You can only delete your own materials' })
+    if (!context.instructor?.id || material.subject?.instructorId !== context.instructor.id) {
+      return result.withStatus(403, { message: 'You can only delete materials for subjects you teach' })
     }
   }
 

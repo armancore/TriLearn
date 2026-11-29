@@ -147,6 +147,16 @@ const canCoordinatorAccessSubject = async (user, subjectId) => {
   return subject?.department === department
 }
 
+// Coursework files follow the subject's current instructor, so a reassigned
+// instructor loses access and the replacement gains it.
+/** @param {UploadUser} user @param {string | null | undefined} subjectId */
+const canInstructorAccessSubject = async (user, subjectId) => {
+  const instructorId = user?.instructor?.id
+  if (!instructorId || !subjectId) return false
+  const subject = await prisma.subject.findUnique({ where: { id: subjectId }, select: { instructorId: true } })
+  return subject?.instructorId === instructorId
+}
+
 /** @param {UploadUser} user @param {{subjectId: string, instructorId: string}} assignment */
 const canAccessAssignmentFile = async (user, assignment) => {
   if (!user) {
@@ -159,7 +169,7 @@ const canAccessAssignmentFile = async (user, assignment) => {
   }
 
   if (user.role === 'INSTRUCTOR') {
-    return assignment.instructorId === user.instructor?.id
+    return canInstructorAccessSubject(user, assignment.subjectId)
   }
 
   if (user.role === 'STUDENT' && user.student?.id) {
@@ -181,7 +191,7 @@ const canAccessSubmissionFile = async (user, submission) => {
   }
 
   if (user.role === 'INSTRUCTOR') {
-    return submission.assignment.instructorId === user.instructor?.id
+    return canInstructorAccessSubject(user, submission.assignment?.subjectId)
   }
 
   if (user.role === 'STUDENT') {
@@ -203,7 +213,7 @@ const canAccessTaskFile = async (user, task) => {
   }
 
   if (user.role === 'INSTRUCTOR') {
-    return task.instructorId === user.instructor?.id
+    return canInstructorAccessSubject(user, task.subjectId)
   }
 
   if (user.role === 'STUDENT' && user.student?.id) {
@@ -225,7 +235,7 @@ const canAccessTaskSubmissionFile = async (user, submission) => {
   }
 
   if (user.role === 'INSTRUCTOR') {
-    return submission.task.instructorId === user.instructor?.id
+    return canInstructorAccessSubject(user, submission.task?.subjectId)
   }
 
   if (user.role === 'STUDENT') {
@@ -247,7 +257,7 @@ const canAccessMaterialFile = async (user, material) => {
   }
 
   if (user.role === 'INSTRUCTOR') {
-    return material.instructorId === user.instructor?.id
+    return canInstructorAccessSubject(user, material.subjectId)
   }
 
   if (user.role === 'STUDENT' && user.student?.id) {
@@ -423,5 +433,6 @@ const serveUploadedFile = async (context, result = createServiceResponder()) => 
 
 module.exports = {
   serveUploadedFile,
-  resolveExistingUploadFilePath
+  resolveExistingUploadFilePath,
+  canAccessUploadedFileEntity
 }

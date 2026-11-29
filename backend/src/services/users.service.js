@@ -24,7 +24,10 @@ const {
   sanitizeOptionalPlainText,
   releaseArchivedStudentIdentifiers
 } = require('../utils/adminHelpers')
+const { disposeTemporaryUpload } = require('../utils/temporaryUploads')
 const { assertZipWithinLimits } = require('../utils/zipLimits')
+const { getFileBuffer } = require('../utils/fileStorage')
+const { Readable } = require('stream')
 const {
   getInstructorDepartments,
   normalizeDepartmentList
@@ -395,14 +398,33 @@ const coordinatorCanManageUser = (/** @type {ReturnType<typeof import('../utils/
     return false
   }
 
-  const normalizedCoordinatorDepartments = new Set(
-    coordinatorDepartments.map((department) => department.toLowerCase())
-  )
+  // Exact names: a case-insensitive match could reach another department.
+  const coordinatorDepartmentSet = new Set(coordinatorDepartments)
 
-  return targetDepartments.some((department) => (
-    normalizedCoordinatorDepartments.has(department.toLowerCase())
-  ))
+  return targetDepartments.some((department) => coordinatorDepartmentSet.has(department))
 }
+
+/**
+ * Account-wide actions (suspend, delete, contact edits) affect the user in
+ * every department. Sharing one department is enough to view an instructor or
+ * manage that department's membership, but a coordinator controls the account
+ * itself only when every one of the user's departments is theirs. Otherwise
+ * an administrator must act.
+ */
+const coordinatorControlsAccount = (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, /** @type {ManagedUser | null} */ user) => {
+  if (context?.user?.role !== 'COORDINATOR') {
+    return true
+  }
+
+  if (!coordinatorCanManageUser(context, user)) {
+    return false
+  }
+
+  const coordinatorDepartments = new Set(getCoordinatorDepartments(context))
+  return getManagedUserDepartments(user).every((department) => coordinatorDepartments.has(department))
+}
+
+const ACCOUNT_OUTSIDE_SCOPE_MESSAGE = 'This account also belongs to departments you do not manage. Ask an administrator to make account-wide changes.'
 
 // ================================
 // GET ALL USERS
@@ -768,8 +790,21 @@ const resolveStudentIdUpdateColumns = (/** @type {unknown[]} */ headers = []) =>
   }
 }
 
+// Bounds for the Student ID update sheet. rowCount and cellCount follow the
+// last populated position, so one stray far-away cell would otherwise make the
+// loops below visit millions of empty rows or cells.
+const MAX_STUDENT_ID_UPDATE_ROWS = 5000
+const MAX_STUDENT_ID_UPDATE_COLUMNS = 50
+
 const buildStudentIdUpdateRowsFromWorksheet = (/** @type {ExcelJS.Worksheet} */ worksheet) => {
+  if (Math.max(worksheet.rowCount || 0, worksheet.actualRowCount || 0) > MAX_STUDENT_ID_UPDATE_ROWS + 1) {
+    throw new Error(`The uploaded file has too many rows. Split it into files of at most ${MAX_STUDENT_ID_UPDATE_ROWS} updates.`)
+  }
+
   const headerRow = worksheet.getRow(1)
+  if (headerRow.cellCount > MAX_STUDENT_ID_UPDATE_COLUMNS) {
+    throw new Error(`The uploaded file has too many columns. Remove stray cells to the right of the data.`)
+  }
   const headers = Array.from({ length: headerRow.cellCount }, (_, index) => headerRow.getCell(index + 1).text)
   const columns = resolveStudentIdUpdateColumns(headers)
 
@@ -791,22 +826,28 @@ const buildStudentIdUpdateRowsFromWorksheet = (/** @type {ExcelJS.Worksheet} */ 
   return rows
 }
 
-const loadStudentIdUpdateRows = async (/** @type {string} */ filePath, /** @type {string} */ originalName) => {
+/**
+ * Reads an uploaded spreadsheet from whichever storage holds it. With S3 the
+ * upload's path is an API URL, not a local file, so it is fetched by name.
+ * @param {string} filePath
+ * @param {string | undefined} fileName
+ */
+const readUploadedSpreadsheet = async (filePath, fileName) => {
+  const storedBuffer = fileName && typeof getFileBuffer === 'function' ? await getFileBuffer(fileName) : null
+  return storedBuffer || fs.promises.readFile(filePath)
+}
+
+const loadStudentIdUpdateRows = async (/** @type {string} */ filePath, /** @type {string} */ originalName, /** @type {string | undefined} */ fileName) => {
   const extension = path.extname(String(originalName || filePath)).toLowerCase()
   const workbook = new ExcelJS.Workbook()
 
   if (extension === '.csv') {
-    await workbook.csv.readFile(filePath)
+    await workbook.csv.read(Readable.from([await readUploadedSpreadsheet(filePath, fileName)]))
   } else if (extension === '.xlsx') {
+    const workbookBuffer = await readUploadedSpreadsheet(filePath, fileName)
     // Reject compression bombs before ExcelJS inflates the workbook.
-    assertZipWithinLimits(await fs.promises.readFile(filePath))
-
-    try {
-      await workbook.xlsx.readFile(filePath)
-    } catch {
-      const workbookBuffer = await fs.promises.readFile(filePath)
-      await workbook.xlsx.load(Uint8Array.from(workbookBuffer).buffer)
-    }
+    assertZipWithinLimits(workbookBuffer)
+    await workbook.xlsx.load(Uint8Array.from(workbookBuffer).buffer)
   } else {
     throw new Error('Please upload a CSV or XLSX file')
   }
@@ -826,14 +867,24 @@ const buildStudentIdUpdateError = (/** @type {number} */ rowNumber, /** @type {s
   message
 })
 
+// The uploaded sheet is only an input. It is deleted, from local disk or S3,
+// together with its registry row, whether the update succeeds or fails.
 const bulkUpdateStudentIds = async (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, result = createServiceResponder()) => {
+  try {
+    return await applyStudentIdUpdatesFromUpload(context, result)
+  } finally {
+    await disposeTemporaryUpload(context.file)
+  }
+}
+
+const applyStudentIdUpdatesFromUpload = async (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, /** @type {import('../utils/serviceResult').ServiceResponder} */ result) => {
   if (!context.file?.path) {
     return result.withStatus(400, { message: 'Please upload a CSV or XLSX file' })
   }
 
   let rows
   try {
-    rows = await loadStudentIdUpdateRows(context.file.path, context.file.originalname)
+    rows = await loadStudentIdUpdateRows(context.file.path, context.file.originalname, context.file.filename)
   } catch (error) {
     return result.withStatus(400, { message: errorInfo(error).message || 'Unable to read uploaded file' })
   }
@@ -1401,8 +1452,8 @@ const updateUser = async (context, result = createServiceResponder()) => {
   // The instructor-membership path lets a coordinator add their own department
   // to an instructor outside it. It must not also edit that instructor's
   // contact details.
-  if (Object.keys(userUpdateData).length > 0 && !coordinatorCanManageUser(context, user)) {
-    return result.withStatus(403, { message: 'You can only manage users in your own department' })
+  if (Object.keys(userUpdateData).length > 0 && !coordinatorControlsAccount(context, user)) {
+    return result.withStatus(403, { message: coordinatorCanManageUser(context, user) ? ACCOUNT_OUTSIDE_SCOPE_MESSAGE : 'You can only manage users in your own department' })
   }
 
   // Validate every requested change before writing any of them.
@@ -1611,12 +1662,20 @@ const toggleUserStatus = async (context, result = createServiceResponder()) => {
     return result.withStatus(403, { message: 'You can only manage users in your own department' })
   }
 
+  if (!coordinatorControlsAccount(context, user)) {
+    return result.withStatus(403, { message: ACCOUNT_OUTSIDE_SCOPE_MESSAGE })
+  }
+
   const updateResult = await prisma.user.updateMany({
     where: {
       id,
       isActive: user.isActive
     },
-    data: { isActive: !user.isActive }
+    // Disabling ends every session: refresh tokens issued before now must not
+    // work again if the account is enabled later.
+    data: user.isActive
+      ? { isActive: false, sessionsRevokedAt: new Date() }
+      : { isActive: true }
   })
 
   if (updateResult.count === 0) {
@@ -1640,6 +1699,10 @@ const toggleUserStatus = async (context, result = createServiceResponder()) => {
   })
 
   if (!updatedUser.isActive) {
+    await prisma.refreshToken.updateMany({
+      where: { userId: id, revokedAt: null },
+      data: { revokedAt: new Date() }
+    })
     await revokeAllAccessTokensForUser(id)
   }
 
@@ -1688,6 +1751,10 @@ const deleteUser = async (context, result = createServiceResponder()) => {
 
   if (!coordinatorCanManageUser(context, user)) {
     return result.withStatus(403, { message: 'You can only manage users in your own department' })
+  }
+
+  if (!coordinatorControlsAccount(context, user)) {
+    return result.withStatus(403, { message: ACCOUNT_OUTSIDE_SCOPE_MESSAGE })
   }
 
   if (user.role === 'ADMIN') {

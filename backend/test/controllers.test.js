@@ -93,8 +93,26 @@ const createResponse = () => {
   return res
 }
 
+const createLoginFailuresMock = (initialCount = 0, retryAfterSeconds = null) => {
+  const state = { count: initialCount, recorded: 0, cleared: 0 }
+  return {
+    state,
+    getLoginFailures: async () => ({ count: state.count, retryAfterSeconds }),
+    recordLoginFailure: async () => {
+      state.count += 1
+      state.recorded += 1
+      return { count: state.count, retryAfterSeconds: retryAfterSeconds ?? 900 }
+    },
+    clearLoginFailures: async () => {
+      state.count = 0
+      state.cleared += 1
+    }
+  }
+}
+
 const authControllerMocks = (overrides = {}) => ({
   '../utils/prisma': {},
+  '../utils/loginFailures': createLoginFailuresMock(),
   'bcryptjs': {
     compare: async () => false,
     hash: async () => 'hashed'
@@ -224,6 +242,7 @@ test('login enforces captcha before evaluating password after repeated failed at
   const updates = []
 
   const { login } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+    '../utils/loginFailures': createLoginFailuresMock(4),
     '../utils/prisma': {
       user: {
         findUnique: async () => ({
@@ -266,6 +285,7 @@ test('login returns a captcha challenge after repeated failed attempts below loc
   const updates = []
 
   const { login } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+    '../utils/loginFailures': createLoginFailuresMock(2),
     '../utils/prisma': {
       user: {
         findUnique: async () => ({
@@ -297,7 +317,7 @@ test('login returns a captcha challenge after repeated failed attempts below loc
 
   assert.equal(res.statusCode, 401)
   assert.equal(updates.length, 1)
-  assert.equal(updates[0].data.failedLoginAttempts, 3)
+  assert.deepEqual(updates[0].data.failedLoginAttempts, { increment: 1 })
   assert.equal(res.body.requiresCaptcha, true)
   assert.equal(typeof res.body.captchaChallenge?.prompt, 'string')
   assert.equal(typeof res.body.captchaChallenge?.token, 'string')
@@ -311,6 +331,7 @@ test('login requires a captcha challenge once the failure threshold is reached',
   const studentUpdates = []
 
   const { login } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+    '../utils/loginFailures': createLoginFailuresMock(3),
     '../utils/prisma': {
       user: {
         findUnique: async (...args) => {
@@ -389,6 +410,7 @@ test('login fails closed when captcha is required but signing secret is missing'
 
   try {
     const { login } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+    '../utils/loginFailures': createLoginFailuresMock(3),
       '../utils/prisma': {
         user: {
           findUnique: async () => ({
@@ -445,6 +467,7 @@ test('login returns captcha challenge at threshold even when password is incorre
   const updates = []
 
   const { login } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+    '../utils/loginFailures': createLoginFailuresMock(3),
     '../utils/prisma': {
       user: {
         findUnique: async () => ({
@@ -484,10 +507,11 @@ test('login returns captcha challenge at threshold even when password is incorre
   assert.equal(updates.length, 0)
 })
 
-test('login blocks requests while the account is locked', async () => {
+test('login blocks requests while the email is locked out', async () => {
   process.env.QR_SIGNING_SECRET = 'test-qr-secret'
 
   const { login } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+    '../utils/loginFailures': createLoginFailuresMock(5, 600),
     '../utils/prisma': {
       user: {
         findUnique: async () => ({
@@ -503,20 +527,94 @@ test('login blocks requests while the account is locked', async () => {
     }
   }))
 
-  const req = {
-    body: {
-      email: 'student@example.com',
-      password: 'Password123'
-    }
-  }
   const res = createResponse()
-
-  await login(req, res)
+  await login({ body: { email: 'student@example.com', password: 'Password123' } }, res)
 
   assert.equal(res.statusCode, 401)
   assert.equal(res.body.message, 'Invalid credentials')
-  assert.equal(typeof res.body.retryAfter, 'number')
-  assert.ok(res.body.retryAfter > 0)
+  assert.equal(res.body.retryAfter, 600)
+})
+
+test('login keeps a locked account closed even with the right password', async () => {
+  process.env.QR_SIGNING_SECRET = 'test-qr-secret'
+  const lockUpdates = []
+
+  const { login } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+    '../utils/prisma': {
+      user: {
+        findUnique: async () => ({
+          id: 'user-1',
+          email: 'student@example.com',
+          password: 'hashed-password',
+          role: 'STUDENT',
+          isActive: true,
+          failedLoginAttempts: 5,
+          lockedUntil: new Date(Date.now() + 60_000)
+        }),
+        update: async () => ({ failedLoginAttempts: 6 }),
+        updateMany: async (payload) => { lockUpdates.push(payload); return { count: 0 } }
+      }
+    },
+    'bcryptjs': { compare: async () => true, hash: async () => 'hashed' }
+  }))
+
+  const res = createResponse()
+  await login({ body: { email: 'student@example.com', password: 'Password123' } }, res)
+
+  assert.equal(res.statusCode, 401)
+  assert.deepEqual(res.body, { message: 'Invalid credentials' })
+  assert.equal(lockUpdates.length, 0, 'an active lock is not extended')
+})
+
+test('login shows unknown and existing emails the same challenge', async () => {
+  process.env.QR_SIGNING_SECRET = 'test-qr-secret'
+  process.env.LOGIN_CAPTCHA_SECRET = 'test-login-captcha-secret'
+
+  const respond = async (foundUser) => {
+    const { login } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+      '../utils/loginFailures': createLoginFailuresMock(2),
+      '../utils/prisma': {
+        user: {
+          findUnique: async () => foundUser,
+          update: async () => ({ failedLoginAttempts: 1 }),
+          updateMany: async () => ({ count: 0 })
+        }
+      }
+    }))
+    const res = createResponse()
+    await login({ body: { email: 'someone@example.com', password: 'wrong-password' } }, res)
+    return { status: res.statusCode, keys: Object.keys(res.body).sort(), requiresCaptcha: res.body.requiresCaptcha }
+  }
+
+  const unknown = await respond(null)
+  const known = await respond({ id: 'user-1', email: 'someone@example.com', password: 'hashed', role: 'STUDENT', isActive: true, failedLoginAttempts: 0, lockedUntil: null })
+
+  assert.equal(unknown.requiresCaptcha, true)
+  assert.deepEqual(unknown, known)
+})
+
+test('login counts failures atomically and locks at the threshold', async () => {
+  process.env.QR_SIGNING_SECRET = 'test-qr-secret'
+  process.env.LOGIN_CAPTCHA_SECRET = 'test-login-captcha-secret'
+  const updates = []
+  const lockUpdates = []
+
+  const { login } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+    '../utils/prisma': {
+      user: {
+        findUnique: async () => ({ id: 'user-1', email: 'student@example.com', password: 'hashed', role: 'STUDENT', isActive: true, failedLoginAttempts: 4, lockedUntil: null }),
+        update: async (payload) => { updates.push(payload); return { failedLoginAttempts: 5 } },
+        updateMany: async (payload) => { lockUpdates.push(payload); return { count: 1 } }
+      }
+    }
+  }))
+
+  const res = createResponse()
+  await login({ body: { email: 'student@example.com', password: 'wrong-password' } }, res)
+
+  assert.deepEqual(updates[0].data, { failedLoginAttempts: { increment: 1 } })
+  assert.equal(lockUpdates.length, 1)
+  assert.ok(lockUpdates[0].data.lockedUntil instanceof Date)
 })
 
 test('forgotPassword returns the same generic response when account exists and queues reset email', async () => {
@@ -992,15 +1090,9 @@ test('changePassword updates passwordChangedAt when password is changed', async 
           name: 'Student User',
           mustChangePassword: true
         }),
-        update: async (payload) => {
+        updateMany: async (payload) => {
           userUpdates.push(payload)
-          return {
-            id: 'user-1',
-            role: 'STUDENT',
-            email: 'student@example.com',
-            name: 'Student User',
-            mustChangePassword: false
-          }
+          return { count: 1 }
         }
       }
     },
@@ -1028,6 +1120,8 @@ test('changePassword updates passwordChangedAt when password is changed', async 
   assert.equal(userUpdates.length, 1)
   assert.equal(userUpdates[0].data.password, 'hashed-new-password')
   assert.ok(userUpdates[0].data.passwordChangedAt instanceof Date)
+  assert.equal(userUpdates[0].data.passwordResetTokenHash, null)
+  assert.equal(userUpdates[0].data.passwordResetExpiresAt, null)
 })
 
 test('register blocks self-registration when OPEN_REGISTRATION is disabled', async () => {
@@ -1420,7 +1514,7 @@ test('logout does not run token revocation when no refresh token is provided', a
 test('logout revokes the current access token jti when bearer token is provided', async () => {
   let revokeCalledWith
   const { logout } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
-    '../utils/accessTokenRevocation': {
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null,
       revokeAccessTokenFromRequest: async (req) => {
         revokeCalledWith = req.headers.authorization
         return true
@@ -1690,12 +1784,17 @@ test('updateProfile maps temporaryAddress as canonical address when both address
 })
 
 test('refresh revokes all active sessions when a rotated refresh token is replayed', async () => {
+  const userUpdates = []
+  const revocationCalls = []
   const updateManyCalls = []
   const warnCalls = []
   const auditCalls = []
 
   const { refresh } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
     '../utils/prisma': {
+      user: {
+        update: async (payload) => { userUpdates.push(payload); return {} }
+      },
       refreshToken: {
         findUnique: async () => ({
           id: 'session-1',
@@ -1708,11 +1807,19 @@ test('refresh revokes all active sessions when a rotated refresh token is replay
             isActive: true
           }
         }),
+        findMany: async () => [{ id: 'session-2', familyId: 'family-2' }, { id: 'session-3', familyId: null }],
         updateMany: async (payload) => {
           updateManyCalls.push(payload)
           return { count: 2 }
         }
       }
+    },
+    '../utils/accessTokenRevocation': {
+      revokeAccessTokenFromRequest: async () => true,
+      revokeAllAccessTokensForUser: async (userId) => { revocationCalls.push(['user', userId]); return 2 },
+      revokeSessions: async (ids) => { revocationCalls.push(['sessions', ids]); return ids.length },
+      getRequestSessionId: () => null,
+      trackAccessToken: async () => true
     },
     '../utils/logger': {
       info: () => {},
@@ -1767,6 +1874,15 @@ test('refresh revokes all active sessions when a rotated refresh token is replay
   })
   assert.equal(auditCalls.length, 1)
   assert.equal(auditCalls[0].action, 'AUTH_REFRESH_TOKEN_REUSE_DETECTED')
+  // A database cutoff refuses every earlier token even if Redis loses the records.
+  assert.equal(userUpdates.length, 1)
+  assert.deepEqual(userUpdates[0].where, { id: 'user-1' })
+  assert.ok(userUpdates[0].data.sessionsRevokedAt instanceof Date)
+  // Access tokens already issued, and every sign-in session, are refused too.
+  assert.deepEqual(revocationCalls, [
+    ['user', 'user-1'],
+    ['sessions', ['session-1', 'family-2', 'session-3']]
+  ])
   assert.equal(res.cookies[0][0], 'clearCookie')
   assert.equal(res.cookies[0][1], 'refreshToken')
 })
@@ -1836,6 +1952,7 @@ test('refreshMobile rotates only the body refresh token and does not set a cooki
             updateManyCalls.push(payload)
             return { count: 1 }
           },
+          findUnique: async () => ({ id: 'session-1', familyId: 'family-1' }),
           create: async (payload) => {
             createCalls.push(payload)
             return { id: 'session-2' }
@@ -1877,6 +1994,7 @@ test('refreshMobile rotates only the body refresh token and does not set a cooki
   assert.equal(findUniqueCalls[0].where.tokenHash, 'hash:body-refresh-token')
   assert.equal(updateManyCalls[0].where.tokenHash, 'hash:body-refresh-token')
   assert.equal(createCalls[0].data.tokenHash, 'hash:new-refresh-token')
+  assert.equal(createCalls[0].data.familyId, 'family-1', 'the successor stays in the sign-in family')
   assert.deepEqual(res.cookies, [])
 })
 
@@ -2902,7 +3020,7 @@ test('createGatekeeper scopes coordinator-created gatekeepers to their departmen
     '../utils/statsCache': {
       clearStatsCache: () => {}
     },
-    '../utils/accessTokenRevocation': {
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null,
       revokeAllAccessTokensForUser: async () => {}
     },
     '../utils/audit': {
@@ -2989,7 +3107,7 @@ test('createGatekeeper releases a soft-deleted account email before creating the
     '../utils/statsCache': {
       clearStatsCache: () => {}
     },
-    '../utils/accessTokenRevocation': {
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null,
       revokeAllAccessTokensForUser: async () => {}
     },
     '../utils/audit': {
@@ -3124,7 +3242,7 @@ test('deleteUser soft-deletes the user and revokes refresh and access tokens ins
     '../utils/emailTemplates': {
       welcomeTemplate: () => ({ subject: 'Welcome', html: '<p>Welcome</p>', text: 'Welcome' })
     },
-    '../utils/accessTokenRevocation': {
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null,
       revokeAllAccessTokensForUser: async (userId, options) => {
         accessRevocations.push({ userId, options })
         return 1
@@ -3262,7 +3380,7 @@ test('soft-deleted user cannot refresh with the prior session token', async () =
       getAccessCookieOptions: () => ({}),
       ACCESS_TOKEN_COOKIE_NAME: 'accessToken'
     },
-    '../utils/accessTokenRevocation': {
+    '../utils/accessTokenRevocation': { revokeSessions: async () => 0, getRequestSessionId: () => null,
       revokeAllAccessTokensForUser: async () => 1,
       revokeAccessTokenFromRequest: async () => true,
       trackAccessToken: async () => true
@@ -4080,25 +4198,44 @@ test('getAbsenceTicketsForStaff returns paginated metadata', async () => {
   assert.equal(res.body.total, 8)
 })
 
-test('absence ticket review persists the validated response and uses it in the notification', async () => {
+const loadTicketReview = ({ claimCount = 1 } = {}) => {
   const updates = [], notifications = []
+  let stored = { id: 'ticket-1', attendanceId: 'attendance-1', status: 'PENDING', attendance: { instructorId: 'teacher', student: { userId: 'student', department: 'CS' } } }
   const { reviewAbsenceTicket } = loadWithMocks(resolveFromTest('src', 'controllers', 'attendance', 'tickets.controller.js'), {
     './shared': {
       prisma: { absenceTicket: {
-        findUnique: async () => ({ id: 'ticket-1', status: 'PENDING', attendance: { instructorId: 'teacher', student: { userId: 'student', department: 'CS' } } }),
-        update: async input => { updates.push(input); return { id: 'ticket-1', attendanceId: 'attendance-1', ...input.data } }
+        findUnique: async () => stored,
+        updateMany: async input => {
+          updates.push(input)
+          if (claimCount === 1) stored = { ...stored, ...input.data }
+          return { count: claimCount }
+        }
       } },
       hasAbsenceTicketDelegate: () => true,
       respondAttendanceTicketUnavailable() {}
     },
     '../../utils/notifications': { createNotification: async input => notifications.push(input) }
   })
+  return { reviewAbsenceTicket, updates, notifications }
+}
+
+test('absence ticket review persists the validated response and uses it in the notification', async () => {
+  const { reviewAbsenceTicket, updates, notifications } = loadTicketReview()
   const res = createResponse()
   await reviewAbsenceTicket({ params: { id: 'ticket-1' }, body: { status: 'APPROVED', response: 'Medical documentation accepted.' }, user: { id: 'admin', role: 'ADMIN' } }, res)
   assert.equal(res.statusCode, 200)
+  assert.deepEqual(updates[0].where, { id: 'ticket-1', status: 'PENDING' })
   assert.equal(updates[0].data.response, 'Medical documentation accepted.')
   assert.equal(Object.prototype.hasOwnProperty.call(updates[0].data, 'result'), false)
   assert.equal(notifications[0].message, 'Medical documentation accepted.')
+})
+
+test('absence ticket review loses cleanly to a concurrent review and sends no notification', async () => {
+  const { reviewAbsenceTicket, notifications } = loadTicketReview({ claimCount: 0 })
+  const res = createResponse()
+  await reviewAbsenceTicket({ params: { id: 'ticket-1' }, body: { status: 'REJECTED', response: 'Not enough evidence.' }, user: { id: 'admin', role: 'ADMIN' } }, res)
+  assert.equal(res.statusCode, 409)
+  assert.equal(notifications.length, 0)
 })
 
 test('updateStudentApplicationStatus blocks manual conversion without account creation', async () => {
@@ -4849,7 +4986,7 @@ test('getStudentIdQr creates a stable signed student QR payload with identity de
   const parsed = JSON.parse(encodedPayloads[0])
   assert.equal(parsed.kid, 'legacy')
   assert.equal(parsed.payload.type, 'Student')
-  assert.equal(parsed.payload.studentId, undefined)
+  assert.equal(parsed.payload.studentId, 'student-1')
   assert.equal(parsed.payload.name, 'Arman Dev')
   assert.equal(parsed.payload.rollNumber, 'BCA-001')
   assert.equal(parsed.payload.semester, 4)
@@ -4891,6 +5028,7 @@ test('getStudentByIdCardQr accepts student ID QR payloads without expiry', async
 
   const qrData = createSignedStudentIdQr({
     type: 'Student',
+    studentId: 'student-1',
     semester: 4,
     rollNumber: 'BCA-001',
     section: 'A'
@@ -4931,6 +5069,7 @@ test('getStudentByIdCardQr rejects student ID QR payloads after the semester cha
 
   const qrData = createSignedStudentIdQr({
     type: 'Student',
+    studentId: 'student-1',
     rollNumber: 'BCA-001',
     semester: 4
   })
@@ -4943,6 +5082,37 @@ test('getStudentByIdCardQr rejects student ID QR payloads after the semester cha
       message: 'Student ID QR code is no longer valid for the current semester'
     }
   })
+})
+
+test('getStudentByIdCardQr refuses a card whose roll number now belongs to another student, and cards without a student ID', async () => {
+  process.env.QR_SIGNING_SECRET = 'test-qr-secret'
+
+  const { getStudentByIdCardQr } = loadWithMocks(resolveFromTest('src', 'controllers', 'attendance', 'shared.js'), {
+    '../../utils/prisma': {
+      student: {
+        findUnique: async () => ({
+          id: 'student-new',
+          semester: 4,
+          section: 'A',
+          user: { id: 'user-new', name: 'New Holder', email: 'new@example.com', isActive: true, deletedAt: null }
+        })
+      }
+    },
+    '../../utils/audit': { recordAuditLog: async () => {} },
+    '../../utils/security': { getRequiredSecret: () => 'test-qr-secret' }
+  })
+
+  const reassigned = await getStudentByIdCardQr(createSignedStudentIdQr({
+    type: 'Student', studentId: 'student-old', rollNumber: 'BCA-001', semester: 4, section: 'A'
+  }))
+  assert.equal(reassigned.error?.status, 400)
+  assert.equal(reassigned.student, undefined)
+
+  const legacy = await getStudentByIdCardQr(createSignedStudentIdQr({
+    type: 'Student', rollNumber: 'BCA-001', semester: 4, section: 'A'
+  }))
+  assert.equal(legacy.error?.status, 400)
+  assert.match(legacy.error.message, /out of date/)
 })
 
 test('getStudentScheduledRoutinesForDay includes general-department routines for department students', async () => {
@@ -5650,6 +5820,7 @@ test('getStudentResultForStaff scopes instructor result queries to assigned subj
 test('getMarksReview scopes coordinators to their department', async () => {
   const findManyCalls = []
   const countCalls = []
+  const groupByCalls = []
   const { getMarksReview } = loadWithMocks(resolveFromTest('src', 'controllers', 'marks.controller.js'), {
     '../utils/prisma': {
       subject: {
@@ -5667,6 +5838,10 @@ test('getMarksReview scopes coordinators to their department', async () => {
         count: async (payload) => {
           countCalls.push(payload)
           return 0
+        },
+        groupBy: async (payload) => {
+          groupByCalls.push(payload)
+          return []
         }
       }
     },
@@ -5705,6 +5880,67 @@ test('getMarksReview scopes coordinators to their department', async () => {
     }
   })
   assert.deepEqual(countCalls[0].where, findManyCalls[0].where)
+  assert.deepEqual(groupByCalls[0].where, findManyCalls[0].where)
+})
+
+test('getMarksReview counts published results across every page, not just the current one', async () => {
+  const { getMarksReview } = loadWithMocks(resolveFromTest('src', 'controllers', 'marks.controller.js'), {
+    '../utils/prisma': {
+      subject: { findUnique: async () => ({ id: 'subject-1', department: 'BCA' }) },
+      mark: {
+        // Page 1 holds two unpublished results only.
+        findMany: async () => [
+          { id: 'm1', examType: 'FINAL', isPublished: false, obtainedMarks: 10, totalMarks: 20 },
+          { id: 'm2', examType: 'FINAL', isPublished: false, obtainedMarks: 12, totalMarks: 20 }
+        ],
+        count: async () => 5,
+        groupBy: async () => [
+          { examType: 'FINAL', isPublished: false, _count: { _all: 2 } },
+          { examType: 'FINAL', isPublished: true, _count: { _all: 2 } },
+          { examType: 'MIDTERM', isPublished: true, _count: { _all: 1 } }
+        ]
+      }
+    },
+    '../utils/pagination': { getPagination: () => ({ page: 1, limit: 2, skip: 0 }) },
+    '../utils/audit': { recordAuditLog: async () => {} },
+    '../utils/notifications': { createNotifications: async () => {} },
+    pdfkit: class MockPdfDocument {}
+  })
+
+  const res = createResponse()
+  await getMarksReview({ query: {}, user: { id: 'admin-1', role: 'ADMIN' } }, res)
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.body.stats.total, 5)
+  assert.equal(res.body.stats.published, 3)
+  assert.equal(res.body.stats.unpublished, 2)
+  assert.deepEqual(res.body.stats.byExamType.find((item) => item.examType === 'FINAL'), { examType: 'FINAL', count: 4, published: 2 })
+})
+
+test('updateMarks refuses a score above the stored total', async () => {
+  const updates = []
+  const { updateMarks } = loadWithMocks(resolveFromTest('src', 'controllers', 'marks.controller.js'), {
+    '../utils/prisma': {
+      mark: {
+        findUnique: async () => ({ id: 'mark-1', subjectId: 'subject-1', totalMarks: 100 }),
+        update: async (payload) => { updates.push(payload); return { id: 'mark-1', ...payload.data, totalMarks: 100 } }
+      },
+      subject: { findUnique: async () => ({ id: 'subject-1', department: 'BCA', instructor: null }) }
+    },
+    '../utils/audit': { recordAuditLog: async () => {} },
+    '../utils/notifications': { createNotifications: async () => {} },
+    pdfkit: class MockPdfDocument {}
+  })
+
+  const over = createResponse()
+  await updateMarks({ params: { id: 'mark-1' }, body: { obtainedMarks: 101 }, user: { id: 'admin-1', role: 'ADMIN' } }, over)
+  assert.equal(over.statusCode, 400)
+  assert.equal(updates.length, 0)
+
+  const atMax = createResponse()
+  await updateMarks({ params: { id: 'mark-1' }, body: { obtainedMarks: 100 }, user: { id: 'admin-1', role: 'ADMIN' } }, atMax)
+  assert.equal(atMax.statusCode, 200)
+  assert.equal(updates.length, 1)
 })
 
 test('getMarksReview blocks coordinators without a configured department', async () => {

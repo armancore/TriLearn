@@ -193,7 +193,7 @@ const getStudentProfile = async (/** @type {ReturnType<typeof import('../utils/c
     prisma.submission.findMany({
       where: {
         studentId: student.id,
-        ...(role === 'INSTRUCTOR' ? { assignment: { instructorId: context.instructor.id } } : {})
+        ...(role === 'INSTRUCTOR' ? { assignment: { subject: { instructorId: context.instructor.id } } } : {})
       },
       include: {
         assignment: {
@@ -210,7 +210,7 @@ const getStudentProfile = async (/** @type {ReturnType<typeof import('../utils/c
     prisma.taskSubmission.findMany({
       where: {
         studentId: student.id,
-        ...(role === 'INSTRUCTOR' ? { task: { instructorId: context.instructor.id } } : {})
+        ...(role === 'INSTRUCTOR' ? { task: { subject: { instructorId: context.instructor.id } } } : {})
       },
       include: {
         task: {

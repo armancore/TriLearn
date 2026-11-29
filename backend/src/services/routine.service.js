@@ -18,7 +18,9 @@ const ensureCoordinatorDepartmentScope = async (/** @type {ReturnType<typeof imp
     return null
   }
 
-  if (departmentValue && !coordinatorDepartments.includes(departmentValue)) {
+  // A routine with no department is shared across departments, so it is
+  // outside every coordinator's scope and only admins change it.
+  if (!departmentValue || !coordinatorDepartments.includes(departmentValue)) {
     result.withStatus(403, { message })
     return null
   }
@@ -153,7 +155,8 @@ const validateRoutineAcademicScope = async ({ subjectId, instructorId, departmen
     }
 
     if (
-      (normalizedDepartment && !coordinatorDepartments.includes(normalizedDepartment)) ||
+      !normalizedDepartment ||
+      !coordinatorDepartments.includes(normalizedDepartment) ||
       (normalizedSubjectDepartment && !coordinatorDepartments.includes(normalizedSubjectDepartment))
     ) {
       return { error: { status: 403, message: 'You can only manage routines in your own department' } }
@@ -186,11 +189,15 @@ const getOverlapFilter = ({ dayOfWeek, startTime, endTime, section, room, depart
             OR: overlapConditions
           }
         : null,
+      // A class with no section is for every section, so it clashes with any
+      // section's class, and a section's class clashes with an all-section one.
       {
         department: department || null,
         semester,
-        section: section || null,
-        OR: overlapConditions
+        AND: [
+          { OR: overlapConditions },
+          ...(section ? [{ OR: [{ section }, { section: null }] }] : [])
+        ]
       },
       {
         instructorId,
@@ -298,16 +305,14 @@ const getAllRoutines = async (context, result = createServiceResponder()) => {
  */
 const getRoutineById = async (context, result = createServiceResponder()) => {
     const { id } = context.params
-  const routine = await prisma.routine.findUnique({
-    where: { id },
+  // The same visibility as the timetable list: students see their own
+  // semester, department and section, instructors their own classes and
+  // coordinators their department.
+  const routine = await prisma.routine.findFirst({
+    where: { AND: [{ id }, await buildRoutineFilters({ ...context, query: {} })] },
     include: getRoutineInclude()
   })
   if (!routine) return result.withStatus(404, { message: 'Routine not found' })
-
-  const departmentAllowed = await ensureCoordinatorDepartmentScope(context, result, routine.department)
-  if (context.user.role === 'COORDINATOR' && !departmentAllowed) {
-    return
-  }
 
   result.ok({ routine })
 }
@@ -426,4 +431,4 @@ const deleteRoutine = async (context, result = createServiceResponder()) => {
   result.ok({ message: 'Routine deleted successfully!' })
 }
 
-module.exports = { createRoutine, getAllRoutines, getRoutineById, updateRoutine, deleteRoutine }
+module.exports = { createRoutine, getAllRoutines, getRoutineById, updateRoutine, deleteRoutine, getOverlapFilter }

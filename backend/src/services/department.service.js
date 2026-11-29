@@ -58,6 +58,19 @@ const getCoordinatorDepartments = (/** @type {ReturnType<typeof import('../utils
     : []
 )
 
+// Names and codes must differ by more than letter case, or people (and any
+// case-insensitive lookup such as the student import) could confuse them.
+const findDepartmentNameClash = (/** @type {string} */ name, /** @type {string} */ code, /** @type {string | undefined} */ excludeId = undefined) => prisma.department.findFirst({
+  where: {
+    ...(excludeId ? { id: { not: excludeId } } : {}),
+    OR: [
+      { name: { equals: name, mode: 'insensitive' } },
+      { code: { equals: code, mode: 'insensitive' } }
+    ]
+  },
+  select: { id: true }
+})
+
 const canManageDepartment = (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, /** @type {{name: string} | null} */ department) => {
   if (!department) {
     return false
@@ -101,6 +114,10 @@ const createDepartment = async (context, result = createServiceResponder()) => {
 
   if (!name || !code) {
     return result.withStatus(400, { message: 'Department name and code are required' })
+  }
+
+  if (await findDepartmentNameClash(name, code)) {
+    return result.withStatus(409, { message: 'A department with this name or code already exists' })
   }
 
   const department = await prisma.department.create({
@@ -214,7 +231,10 @@ const getPublicDepartments = async (_req, /** @type {import('../utils/serviceRes
  * @returns {Promise<any>} Service result.
  */
 const updateDepartment = async (context, result = createServiceResponder()) => {
-    const { id } = context.params
+  if (context.user?.role !== 'ADMIN') {
+    return result.withStatus(403, { message: 'Only admins can change departments' })
+  }
+  const { id } = context.params
   const name = normalizeDepartment(context.body.name)
   const code = normalizeDepartment(context.body.code).toUpperCase()
   const description = normalizeDepartment(context.body.description) || null
@@ -226,6 +246,10 @@ const updateDepartment = async (context, result = createServiceResponder()) => {
 
   if (!name || !code) {
     return result.withStatus(400, { message: 'Department name and code are required' })
+  }
+
+  if (await findDepartmentNameClash(name, code, id)) {
+    return result.withStatus(409, { message: 'A department with this name or code already exists' })
   }
 
   const updated = await prisma.department.update({
@@ -245,14 +269,17 @@ const updateDepartment = async (context, result = createServiceResponder()) => {
  * @returns {Promise<any>} Service result.
  */
 const deleteDepartment = async (context, result = createServiceResponder()) => {
-    const { id } = context.params
+  if (context.user?.role !== 'ADMIN') {
+    return result.withStatus(403, { message: 'Only admins can delete departments' })
+  }
+  const { id } = context.params
 
   const existing = await prisma.department.findUnique({ where: { id } })
   if (!existing) {
     return result.withStatus(404, { message: 'Department not found' })
   }
 
-  const [students, instructors, subjects] = await Promise.all([
+  const [students, instructors, subjects, coordinators, gatekeepers, notices, routines] = await Promise.all([
     prisma.student.count({
       where: {
         department: existing.name,
@@ -273,11 +300,18 @@ const deleteDepartment = async (context, result = createServiceResponder()) => {
         ]
       }
     }),
-    prisma.subject.count({ where: { department: existing.name } })
+    prisma.subject.count({ where: { department: existing.name } }),
+    // Deleting would silently unassign these staff from their department.
+    prisma.coordinator.count({ where: { department: existing.name } }),
+    prisma.gatekeeper.count({ where: { department: existing.name } }),
+    // Notices and timetables addressed to the department would otherwise lose
+    // their audience.
+    prisma.notice.count({ where: { targetDepartment: existing.name } }),
+    prisma.routine.count({ where: { department: existing.name } })
   ])
 
-  if (students > 0 || instructors > 0 || subjects > 0) {
-    return result.withStatus(400, { message: 'Cannot delete a department that is still used by users or subjects' })
+  if ([students, instructors, subjects, coordinators, gatekeepers, notices, routines].some((count) => count > 0)) {
+    return result.withStatus(400, { message: 'Cannot delete a department that is still used by users, subjects, notices or timetables' })
   }
 
   await prisma.department.delete({ where: { id } })

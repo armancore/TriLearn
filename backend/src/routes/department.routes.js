@@ -25,7 +25,9 @@ router.post('/', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.department
 router.get('/:id/sections', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.departments.getSections), getDepartmentSections)
 router.post('/:id/sections', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.departments.createSection), createDepartmentSection)
 router.delete('/:id/sections/:sectionId', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.departments.sectionId), deleteDepartmentSection)
-router.put('/:id', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.departments.update), updateDepartment)
-router.delete('/:id', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.departments.id), deleteDepartment)
+// Renaming or deleting a department changes every account and record tied to
+// it, so only admins do it.
+router.put('/:id', allowRoles('ADMIN'), validate(schemas.departments.update), updateDepartment)
+router.delete('/:id', allowRoles('ADMIN'), validate(schemas.departments.id), deleteDepartment)
 
 module.exports = router

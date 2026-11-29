@@ -1,5 +1,6 @@
 const { createServiceResponder } = require('../utils/serviceResult')
 const prisma = require('../utils/prisma')
+const { errorInfo } = require('../utils/errorInfo')
 const { buildUploadedFileUrl } = require('../utils/fileStorage')
 const { attachUploadedFileToEntity } = require('../utils/uploadRecords')
 const { getPagination } = require('../utils/pagination')
@@ -47,13 +48,14 @@ const resolveAssignmentManager = async (/** @type {ReturnType<typeof import('../
   return { subject, instructorId: instructor.id }
 }
 
-const ensureAssignmentViewer = (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, /** @type {{instructorId: string, subject?: {department: string | null}}} */ assignment, /** @type {import('../utils/serviceResult').ServiceResponder} */ result) => {
+const ensureAssignmentViewer = (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, /** @type {{instructorId: string, subject?: {department: string | null, instructorId?: string | null}}} */ assignment, /** @type {import('../utils/serviceResult').ServiceResponder} */ result) => {
   if (context.user.role === 'ADMIN') {
     return true
   }
 
   if (context.user.role === 'INSTRUCTOR') {
-    if (assignment.instructorId !== context.instructor?.id) {
+    // The subject's current instructor, not whoever created the assignment.
+    if (!context.instructor?.id || assignment.subject?.instructorId !== context.instructor.id) {
       result.withStatus(403, { message: 'You can only view assignments for your assigned subjects' })
       return false
     }
@@ -228,7 +230,7 @@ const getAllAssignments = async (context, result = createServiceResponder()) => 
   }
 
   if (context.user.role === 'INSTRUCTOR') {
-    filters.instructorId = context.instructor?.id || '__no_assignments__'
+    filters.subject = { instructorId: context.instructor?.id || '__no_assignments__' }
   }
 
   if (context.user.role === 'STUDENT') {
@@ -278,11 +280,11 @@ const getAssignmentById = async (context, result = createServiceResponder()) => 
   const assignment = await prisma.assignment.findUnique({
     where: { id },
     include: {
-      subject: { select: { name: true, code: true, department: true } },
+      subject: { select: { name: true, code: true, department: true, instructorId: true } },
       instructor: { include: { user: { select: { name: true } } } },
       submissions: {
         include: {
-          student: { include: { user: { select: { name: true } } } }
+          student: { select: { id: true, rollNumber: true, semester: true, section: true, department: true, user: { select: { name: true } } } }
         }
       }
     }
@@ -464,20 +466,30 @@ const submitAssignment = async (context, result = createServiceResponder()) => {
 
   const sanitizedNote = sanitizePlainText(note)
 
-  const submission = await prisma.submission.create({
-    data: {
-      assignmentId: id,
-      studentId: student.id,
-      note: sanitizedNote,
-      fileUrl,
-      isExtended: submissionStatus.status === 'EXTENDED',
-      status: submissionStatus.status
-    },
-    include: {
-      assignment: { select: { title: true, dueDate: true } },
-      student: { include: { user: { select: { name: true } } } }
+  // The unique (assignment, student) index settles two overlapping requests:
+  // the second one is refused like any repeat submission.
+  let submission
+  try {
+    submission = await prisma.submission.create({
+      data: {
+        assignmentId: id,
+        studentId: student.id,
+        note: sanitizedNote,
+        fileUrl,
+        isExtended: submissionStatus.status === 'EXTENDED',
+        status: submissionStatus.status
+      },
+      include: {
+        assignment: { select: { title: true, dueDate: true } },
+        student: { select: { id: true, rollNumber: true, semester: true, section: true, department: true, user: { select: { name: true } } } }
+      }
+    })
+  } catch (error) {
+    if (errorInfo(error).code === 'P2002') {
+      return result.withStatus(400, { message: 'You have already submitted this assignment' })
     }
-  })
+    throw error
+  }
   await attachUploadedFileToEntity(context.file, 'SUBMISSION', submission.id)
 
   result.withStatus(201, {
@@ -537,7 +549,7 @@ const gradeSubmission = async (context, result = createServiceResponder()) => {
     include: {
       assignment: {
         include: {
-          subject: { select: { department: true } }
+          subject: { select: { department: true, instructorId: true } }
         }
       }
     }
@@ -548,7 +560,7 @@ const gradeSubmission = async (context, result = createServiceResponder()) => {
   }
 
   if (context.user.role === 'INSTRUCTOR') {
-    if (submission.assignment.instructorId !== context.instructor?.id) {
+    if (!context.instructor?.id || submission.assignment.subject?.instructorId !== context.instructor.id) {
       return result.withStatus(403, { message: 'You can only grade submissions for your own assignments' })
     }
   }
@@ -595,11 +607,16 @@ const exportAssignmentGrades = async (context, result = createServiceResponder()
   const assignment = await prisma.assignment.findUnique({
     where: { id },
     include: {
-      subject: { select: { name: true, code: true, department: true } },
+      subject: { select: { name: true, code: true, department: true, instructorId: true } },
       submissions: {
         include: {
           student: {
-            include: {
+            select: {
+              id: true,
+              rollNumber: true,
+              semester: true,
+              section: true,
+              department: true,
               user: { select: { name: true, email: true } }
             }
           }
@@ -615,7 +632,7 @@ const exportAssignmentGrades = async (context, result = createServiceResponder()
     return result.withStatus(404, { message: 'Assignment not found' })
   }
 
-  if (context.user.role === 'INSTRUCTOR' && assignment.instructorId !== context.instructor?.id) {
+  if (context.user.role === 'INSTRUCTOR' && (!context.instructor?.id || assignment.subject?.instructorId !== context.instructor.id)) {
     return result.withStatus(403, { message: 'You can only export grades for your own assignments' })
   }
 
