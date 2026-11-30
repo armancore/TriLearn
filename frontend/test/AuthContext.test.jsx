@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import { AuthProvider, useAuth } from '../src/context/AuthContext'
 
 const getAuthStateMock = vi.fn()
@@ -10,6 +10,7 @@ const hasSessionHintMock = vi.fn()
 const subscribeToAuthStateMock = vi.fn(() => () => {})
 const registerUnauthorizedHandlerMock = vi.fn(() => () => {})
 const apiPostMock = vi.fn()
+let accountChangeListener = null
 
 vi.mock('../src/utils/api', () => ({
   default: {
@@ -20,7 +21,11 @@ vi.mock('../src/utils/api', () => ({
   refreshSession: (...args) => refreshSessionMock(...args),
   registerUnauthorizedHandler: (...args) => registerUnauthorizedHandlerMock(...args),
   setAuthState: (...args) => setAuthStateMock(...args),
-  subscribeToAuthState: (...args) => subscribeToAuthStateMock(...args)
+  subscribeToAuthState: (...args) => subscribeToAuthStateMock(...args),
+  subscribeToAccountChanges: (listener) => {
+    accountChangeListener = listener
+    return () => { accountChangeListener = null }
+  }
 }))
 
 const Consumer = () => {
@@ -125,5 +130,52 @@ describe('AuthContext', () => {
 
     expect(apiPostMock).toHaveBeenCalledWith('/auth/logout')
     expect(setAuthStateMock).toHaveBeenCalledWith({ token: null, user: null })
+  })
+
+  it('tells the user when the server could not confirm the logout', async () => {
+    apiPostMock.mockRejectedValueOnce(new Error('503'))
+    const LoginProbe = () => <span data-testid="notice">{useLocation().state?.logoutNotice || ''}</span>
+
+    render(
+      <MemoryRouter initialEntries={['/dashboard']}>
+        <AuthProvider>
+          <Routes>
+            <Route path="/dashboard" element={<Consumer />} />
+            <Route path="/login" element={<LoginProbe />} />
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    )
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'Logout' }).click()
+    })
+
+    await waitFor(() => {
+      expect(screen.getByTestId('notice')).toHaveTextContent('did not confirm')
+    })
+    expect(setAuthStateMock).toHaveBeenCalledWith({ token: null, user: null })
+  })
+
+  it('signs this tab out when another tab signs out', async () => {
+    const LoginProbe = () => <span data-testid="login-page">login</span>
+
+    render(
+      <MemoryRouter initialEntries={['/dashboard']}>
+        <AuthProvider>
+          <Routes>
+            <Route path="/dashboard" element={<Consumer />} />
+            <Route path="/login" element={<LoginProbe />} />
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    )
+
+    await act(async () => {
+      accountChangeListener('')
+    })
+
+    expect(setAuthStateMock).toHaveBeenCalledWith({ token: null, user: null })
+    expect(screen.getByTestId('login-page')).toBeInTheDocument()
   })
 })

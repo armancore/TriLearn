@@ -150,6 +150,132 @@ describe('api auth persistence', () => {
     expect(window.localStorage.getItem('trilearn.auth.session')).toBe('1')
   })
 
+  it('drops a refresh response that arrives after the user signed out', async () => {
+    const apiClient = createAxiosClient()
+    const refreshClient = createAxiosClient()
+    const csrfClient = createAxiosClient()
+    csrfClient.get.mockResolvedValue({ data: { csrfToken: 'csrf-token-1' } })
+
+    let resolveRefresh
+    refreshClient.post.mockImplementation(() => new Promise((resolve) => { resolveRefresh = resolve }))
+
+    vi.doMock('axios', () => ({
+      default: {
+        create: vi.fn()
+          .mockReturnValueOnce(apiClient)
+          .mockReturnValueOnce(refreshClient)
+          .mockReturnValueOnce(csrfClient)
+      }
+    }))
+
+    const { getAuthState, refreshSession, setAuthState } = await import('../src/utils/api')
+    setAuthState({ user: { id: 'user-7', role: 'ADMIN' } })
+
+    const pending = refreshSession()
+    await vi.waitFor(() => expect(refreshClient.post).toHaveBeenCalled())
+
+    setAuthState({ token: null, user: null })
+    resolveRefresh({ data: { user: { id: 'user-7', role: 'ADMIN' } } })
+
+    await expect(pending).rejects.toThrow(/Signed out/)
+    expect(getAuthState().user).toBeNull()
+  })
+
+  it('drops replies and retries for a request sent under an account that is no longer signed in', async () => {
+    const apiClient = createAxiosClient()
+    const refreshClient = createAxiosClient()
+    const csrfClient = createAxiosClient()
+    csrfClient.get.mockResolvedValue({ data: { csrfToken: 'csrf-token-1' } })
+
+    vi.doMock('axios', () => ({
+      default: {
+        create: vi.fn()
+          .mockReturnValueOnce(apiClient)
+          .mockReturnValueOnce(refreshClient)
+          .mockReturnValueOnce(csrfClient)
+      }
+    }))
+
+    const { setAuthState } = await import('../src/utils/api')
+    const stamp = apiClient.interceptors.request.use.mock.calls[0][0]
+    const [onResponse, onError] = apiClient.interceptors.response.use.mock.calls[0]
+
+    setAuthState({ user: { id: 'account-a', role: 'STUDENT' } })
+    const sentAsA = await stamp({ method: 'get', url: '/marks/my', headers: {} })
+    const writeAsA = await stamp({ method: 'post', url: '/tickets', headers: {} })
+
+    // Still account A: the reply is delivered.
+    await expect(Promise.resolve(onResponse({ config: sentAsA, data: { ok: true } }))).resolves.toMatchObject({ data: { ok: true } })
+
+    // Account B signs in before the replies and retries arrive.
+    setAuthState({ token: null, user: null })
+    setAuthState({ user: { id: 'account-b', role: 'STUDENT' } })
+
+    await expect(onResponse({ config: sentAsA, data: { marks: ['for A'] } })).rejects.toMatchObject({ reason: 'ACCOUNT_CHANGED' })
+    await expect(onError({ config: writeAsA, response: { status: 401 } })).rejects.toMatchObject({ reason: 'ACCOUNT_CHANGED' })
+    await expect(onError({ config: writeAsA, code: 'ERR_NETWORK' })).rejects.toMatchObject({ reason: 'ACCOUNT_CHANGED' })
+  })
+
+  it('never sends a write when the account changes while its CSRF token is being fetched', async () => {
+    const apiClient = createAxiosClient()
+    const refreshClient = createAxiosClient()
+    const csrfClient = createAxiosClient()
+    let releaseCsrf
+    csrfClient.get.mockReturnValue(new Promise((resolve) => {
+      releaseCsrf = () => resolve({ data: { csrfToken: 'csrf-token-1' } })
+    }))
+
+    vi.doMock('axios', () => ({
+      default: {
+        create: vi.fn()
+          .mockReturnValueOnce(apiClient)
+          .mockReturnValueOnce(refreshClient)
+          .mockReturnValueOnce(csrfClient)
+      }
+    }))
+
+    const { setAuthState } = await import('../src/utils/api')
+    const prepare = apiClient.interceptors.request.use.mock.calls[0][0]
+
+    setAuthState({ user: { id: 'account-a', role: 'STUDENT' } })
+    const pending = prepare({ method: 'post', url: '/tickets', headers: {} })
+
+    // Account B signs in while the CSRF token for A's write is still loading.
+    setAuthState({ token: null, user: null })
+    setAuthState({ user: { id: 'account-b', role: 'STUDENT' } })
+    releaseCsrf()
+
+    // The interceptor rejects, so axios never hands the write to the network.
+    await expect(pending).rejects.toMatchObject({ reason: 'ACCOUNT_CHANGED' })
+  })
+
+  it('drops a reply when another tab has signed in to a different account', async () => {
+    const apiClient = createAxiosClient()
+    const refreshClient = createAxiosClient()
+    const csrfClient = createAxiosClient()
+    csrfClient.get.mockResolvedValue({ data: { csrfToken: 'csrf-token-1' } })
+
+    vi.doMock('axios', () => ({
+      default: {
+        create: vi.fn()
+          .mockReturnValueOnce(apiClient)
+          .mockReturnValueOnce(refreshClient)
+          .mockReturnValueOnce(csrfClient)
+      }
+    }))
+
+    const { setAuthState } = await import('../src/utils/api')
+    const stamp = apiClient.interceptors.request.use.mock.calls[0][0]
+    const [onResponse] = apiClient.interceptors.response.use.mock.calls[0]
+
+    setAuthState({ user: { id: 'account-a', role: 'STUDENT' } })
+    const sent = await stamp({ method: 'get', url: '/marks/my', headers: {} })
+
+    window.localStorage.setItem('trilearn.auth.account', 'account-b')
+
+    await expect(onResponse({ config: sent, data: {} })).rejects.toMatchObject({ reason: 'ACCOUNT_CHANGED' })
+  })
+
   it('logs only sanitized axios metadata in response interceptor errors', async () => {
     const apiClient = createAxiosClient()
     const refreshClient = createAxiosClient()

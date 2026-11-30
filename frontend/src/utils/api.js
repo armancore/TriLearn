@@ -3,8 +3,11 @@ import { API_BASE_URL, API_ORIGIN } from './apiConfig'
 import {
   clearAuthState,
   getAuthState,
+  getSignOutGeneration,
   hasSessionHint,
+  readStoredAccount,
   setAuthState,
+  subscribeToAccountChanges,
   subscribeToAuthState
 } from './apiAuthState'
 import { isRequestCanceled } from './http'
@@ -15,6 +18,7 @@ export {
   getAuthState,
   hasSessionHint,
   setAuthState,
+  subscribeToAccountChanges,
   subscribeToAuthState
 }
 
@@ -299,6 +303,44 @@ export const fetchFileBlob = async (fileUrl, { signal } = {}) => {
   }
 }
 
+const PDF_MIME_TYPE = 'application/pdf'
+
+const isPdfBlob = async (blob) => {
+  if (!blob || typeof blob.slice !== 'function') return false
+  const head = blob.slice(0, 5)
+  const bytes = typeof head.arrayBuffer === 'function'
+    ? new Uint8Array(await head.arrayBuffer())
+    : new Uint8Array(await new Response(head).arrayBuffer())
+  return String.fromCharCode(...bytes) === '%PDF-'
+}
+
+/**
+ * Prepares an in-app preview. External material is opened on its own origin
+ * and never re-served from ours: a blob: URL inherits this app's origin, so
+ * external HTML turned into a blob could run as TriLearn. Protected uploads
+ * are previewed only when the bytes really are a PDF, and the blob is always
+ * typed as a PDF.
+ * @returns {Promise<{ objectUrl: string } | null>} null when the file was opened externally.
+ */
+export const loadFilePreview = async (fileUrl, { signal } = {}) => {
+  const resolvedUrl = resolveFileUrl(fileUrl)
+  if (!resolvedUrl) {
+    throw new Error('Invalid file URL')
+  }
+
+  if (!isProtectedUploadUrl(resolvedUrl)) {
+    window.open(resolvedUrl, '_blank', 'noopener,noreferrer')
+    return null
+  }
+
+  const { blob } = await fetchFileBlob(resolvedUrl, { signal })
+  if (!(await isPdfBlob(blob))) {
+    throw new Error('Only PDF files can be previewed')
+  }
+
+  return { objectUrl: window.URL.createObjectURL(new Blob([blob], { type: PDF_MIME_TYPE })) }
+}
+
 export const openFileUrl = async (fileUrl, { signal } = {}) => {
   const resolvedUrl = resolveFileUrl(fileUrl)
   if (!resolvedUrl) {
@@ -310,8 +352,8 @@ export const openFileUrl = async (fileUrl, { signal } = {}) => {
     return { resolvedUrl, objectUrl: null }
   }
 
-  const { blob } = await fetchFileBlob(resolvedUrl, { signal })
-  const objectUrl = window.URL.createObjectURL(blob)
+  const preview = await loadFilePreview(resolvedUrl, { signal })
+  const objectUrl = preview.objectUrl
   window.open(objectUrl, '_blank', 'noopener,noreferrer')
 
   window.setTimeout(() => {
@@ -518,8 +560,48 @@ const isAuthRouteRequest = (requestConfig) => {
   )
 }
 
+// Each request remembers the account it was sent for. Its first stamp is kept
+// across retries, so a retry never goes out under a different account. While
+// a reloaded page is still restoring its session, the account last signed in
+// (shared by every tab) stands in for the one not yet loaded.
+const currentAccountId = () => {
+  const { user } = getAuthState()
+  return user?.id ? String(user.id) : readStoredAccount()
+}
+
+const stampRequestAccount = (config) => {
+  if (config._accountId === undefined) {
+    config._accountId = currentAccountId()
+    config._storedAccount = readStoredAccount()
+    config._signOutGeneration = getSignOutGeneration()
+  }
+  return config
+}
+
+const belongsToCurrentAccount = (config) => (
+  !config ||
+  config._accountId === undefined ||
+  (
+    config._accountId === currentAccountId() &&
+    config._storedAccount === readStoredAccount() &&
+    config._signOutGeneration === getSignOutGeneration()
+  )
+)
+
+const buildAccountChangedError = (config) => Object.assign(
+  new Error('The signed-in account changed while this request was in flight'),
+  { name: 'CanceledError', code: 'ERR_CANCELED', reason: 'ACCOUNT_CHANGED', config }
+)
+
 api.interceptors.request.use(async (config) => {
+  stampRequestAccount(config)
   await attachCsrfToken(config)
+  // Fetching the CSRF token can take a moment. If another account signed in
+  // meanwhile, the browser would send this request with that account's
+  // cookies, so it must not go out at all.
+  if (!belongsToCurrentAccount(config)) {
+    throw buildAccountChangedError(config)
+  }
   return config
 })
 
@@ -529,10 +611,16 @@ export const refreshSession = async () => {
   }
 
   if (!refreshPromise) {
+    const generationAtStart = getSignOutGeneration()
     refreshPromise = runWithRefreshLock(async () => {
       try {
         const refreshConfig = await attachCsrfToken({ method: 'post' })
         const response = await refreshClient.post('/auth/refresh', undefined, refreshConfig)
+        if (getSignOutGeneration() !== generationAtStart) {
+          // Signed out while this refresh was in flight: drop its result. The
+          // server revoked the whole session family at logout.
+          throw Object.assign(new Error('Signed out during session refresh'), { code: 'SIGNED_OUT' })
+        }
         const { user } = response.data
         clearRefreshCooldown()
         setAuthState({ user })
@@ -554,9 +642,18 @@ export const refreshSession = async () => {
 
 // Handle token expiry
 api.interceptors.response.use(
-  (response) => response,
+  // A reply for an account that is no longer signed in here (signed out, or
+  // another account signed in in this or another tab) is dropped unseen.
+  (response) => (
+    belongsToCurrentAccount(response?.config)
+      ? response
+      : Promise.reject(buildAccountChangedError(response?.config))
+  ),
   async (error) => {
     const originalRequest = error.config
+    if (originalRequest && !belongsToCurrentAccount(originalRequest)) {
+      return Promise.reject(buildAccountChangedError(originalRequest))
+    }
     const hadSessionHintBeforeUnauthorized = hasSessionHint()
     const usedAccessTokenBeforeUnauthorized = requestUsedAccessToken(originalRequest)
     const shouldRefresh = shouldRefreshUnauthorizedRequest(error, {
@@ -587,6 +684,9 @@ api.interceptors.response.use(
       if (originalRequest._retryCount < MAX_NETWORK_RETRIES) {
         originalRequest._retryCount += 1
         await wait(300 * originalRequest._retryCount)
+        if (!belongsToCurrentAccount(originalRequest)) {
+          return Promise.reject(buildAccountChangedError(originalRequest))
+        }
         return api(originalRequest)
       }
     }
@@ -597,6 +697,9 @@ api.interceptors.response.use(
       try {
         await refreshSession()
 
+        if (!belongsToCurrentAccount(originalRequest)) {
+          return Promise.reject(buildAccountChangedError(originalRequest))
+        }
         return api(originalRequest)
       } catch (refreshError) {
         handleUnauthorizedRedirect()
@@ -607,6 +710,9 @@ api.interceptors.response.use(
     if (shouldRetryUnauthorizedRequest(error)) {
       originalRequest._authRetryAttempted = true
       await wait(200)
+      if (!belongsToCurrentAccount(originalRequest)) {
+        return Promise.reject(buildAccountChangedError(originalRequest))
+      }
       return api(originalRequest)
     }
 

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, test, vi, beforeEach } from 'vitest'
 import { MemoryRouter } from 'react-router'
 import Login from '../src/pages/auth/Login'
@@ -131,5 +131,59 @@ describe('Login', () => {
         captchaAnswer: '5'
       })
     })
+  })
+
+  test('offers to retry a sign-out the server did not confirm, and reports when it succeeds', async () => {
+    postMock.mockResolvedValueOnce({ data: { message: 'Logged out successfully' } })
+
+    render(
+      <MemoryRouter initialEntries={[{ pathname: '/login', state: { logoutNotice: 'Sign-out is not finished.', logoutPending: true } }]}>
+        <Login />
+      </MemoryRouter>
+    )
+
+    expect(screen.getByText('Sign-out is not finished.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Try sign-out again' }))
+
+    await waitFor(() => {
+      expect(screen.getByText(/You are signed out/)).toBeInTheDocument()
+    })
+    expect(postMock).toHaveBeenCalledWith('/auth/logout')
+    expect(screen.queryByRole('button', { name: 'Try sign-out again' })).not.toBeInTheDocument()
+  })
+
+  test('shows the sign-out warning when it arrives after the page has already opened', async () => {
+    const { Routes, Route, useNavigate: useRealNavigate } = await vi.importActual('react-router')
+    const Capture = () => {
+      const navigateLater = useRealNavigate()
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() => navigateLater('/login', { replace: true, state: { logoutNotice: 'Sign-out is not finished.', logoutPending: true } })}
+          >
+            simulate failed logout
+          </button>
+          <Login />
+        </>
+      )
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/login']}>
+        <Routes>
+          <Route path="/login" element={<Capture />} />
+        </Routes>
+      </MemoryRouter>
+    )
+
+    expect(screen.queryByRole('button', { name: 'Try sign-out again' })).not.toBeInTheDocument()
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'simulate failed logout' }))
+    })
+
+    expect(screen.getByText('Sign-out is not finished.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Try sign-out again' })).toBeInTheDocument()
   })
 })

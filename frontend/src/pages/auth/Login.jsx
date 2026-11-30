@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, Building2, Eye, EyeOff, KeyRound, ShieldCheck } from 'lucide-react'
-import { useNavigate } from 'react-router'
+import { useLocation, useNavigate } from 'react-router'
 import Alert from '../../components/Alert'
 import AuthSplitLayout from '../../components/AuthSplitLayout'
 import { useAuth } from '../../context/AuthContext'
@@ -37,6 +37,47 @@ const Login = () => {
   const [captchaChallenge, setCaptchaChallenge] = useState(null)
   const { login } = useAuth()
   const navigate = useNavigate()
+  const location = useLocation()
+  const [logoutNotice, setLogoutNotice] = useState(location.state?.logoutNotice || '')
+  const [logoutPending, setLogoutPending] = useState(Boolean(location.state?.logoutPending))
+  const [retryingLogout, setRetryingLogout] = useState(false)
+
+  // Logout opens this page before the server answers, then navigates here
+  // again with the warning if it failed. The page is already mounted by then,
+  // so pick up the new navigation state instead of only the first one.
+  const stateNotice = location.state?.logoutNotice
+  const statePending = Boolean(location.state?.logoutPending)
+  useEffect(() => {
+    if (stateNotice) {
+      setLogoutNotice(stateNotice)
+      setLogoutPending(statePending)
+    }
+  }, [location.key, stateNotice, statePending])
+
+  // The refresh cookie is still in this browser, so posting logout again
+  // revokes it once the server is reachable.
+  const retryLogout = async () => {
+    setRetryingLogout(true)
+    try {
+      await api.post('/auth/logout')
+      setLogoutPending(false)
+      setLogoutNotice('You are signed out. The session has ended on the server.')
+      navigate(location.pathname, { replace: true, state: null })
+    } catch {
+      setLogoutNotice('Sign-out is still not confirmed. Check your connection and try again.')
+    } finally {
+      setRetryingLogout(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!logoutPending) return undefined
+    const retryWhenOnline = () => { void retryLogout() }
+    window.addEventListener('online', retryWhenOnline)
+    return () => window.removeEventListener('online', retryWhenOnline)
+    // retryLogout only reads values that change with logoutPending.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [logoutPending])
   const { values, errors, handleChange, handleSubmit, setValues } = useForm({
     email: '',
     password: '',
@@ -134,6 +175,17 @@ const Login = () => {
       </div>
 
       <div className="mt-6">
+        <Alert type={logoutPending ? 'error' : 'info'} message={logoutNotice} />
+        {logoutPending ? (
+          <button
+            type="button"
+            onClick={retryLogout}
+            disabled={retryingLogout}
+            className="mb-4 inline-flex items-center gap-2 rounded-lg border border-[var(--color-card-border)] bg-[var(--color-card-surface)] px-4 py-2 text-sm font-medium text-[var(--color-heading)] hover:bg-[var(--color-surface-muted)] disabled:opacity-60"
+          >
+            {retryingLogout ? 'Signing out…' : 'Try sign-out again'}
+          </button>
+        ) : null}
         <Alert type="error" message={error} />
         {retryCountdown > 0 ? (
           <Alert

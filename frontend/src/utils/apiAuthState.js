@@ -1,5 +1,9 @@
 const LEGACY_AUTH_USER_STORAGE_KEY = 'trilearn.auth.user'
 const AUTH_SESSION_HINT_STORAGE_KEY = 'trilearn.auth.session'
+// Holds the id of the account signed in on this browser ('' when signed out).
+// Tabs share the session cookies, so a sign-in or sign-out in one tab changes
+// the account for every tab; the storage event tells the others.
+const AUTH_ACCOUNT_STORAGE_KEY = 'trilearn.auth.account'
 
 const clearLegacyStoredUser = () => {
   if (typeof window === 'undefined') {
@@ -43,6 +47,20 @@ const writeStoredSessionHint = (hasSession) => {
   }
 }
 
+const writeStoredAccount = (accountId) => {
+  if (typeof window === 'undefined') {
+    return
+  }
+
+  try {
+    if (window.localStorage.getItem(AUTH_ACCOUNT_STORAGE_KEY) !== accountId) {
+      window.localStorage.setItem(AUTH_ACCOUNT_STORAGE_KEY, accountId)
+    }
+  } catch {
+    // Ignore storage failures so auth remains functional in restricted environments.
+  }
+}
+
 let hasStoredSessionHint = readStoredSessionHint()
 
 let authState = {
@@ -51,6 +69,25 @@ let authState = {
 }
 
 const authSubscribers = new Set()
+
+// Bumped on every sign-out. A refresh that started before a sign-out must not
+// restore the signed-out session when its response arrives late.
+let signOutGeneration = 0
+
+export const getSignOutGeneration = () => signOutGeneration
+
+/** The account last signed in by any tab of this browser ('' when none). */
+export const readStoredAccount = () => {
+  if (typeof window === 'undefined') {
+    return ''
+  }
+
+  try {
+    return window.localStorage.getItem(AUTH_ACCOUNT_STORAGE_KEY) || ''
+  } catch {
+    return ''
+  }
+}
 
 const notifyAuthSubscribers = () => {
   const snapshot = { ...authState }
@@ -71,10 +108,50 @@ export const hasSessionHint = () => {
 }
 
 export const setAuthState = ({ token = null, user = null } = {}) => {
+  if (!token && !user && (authState.token || authState.user)) {
+    signOutGeneration += 1
+  }
+
   authState = { token, user }
   hasStoredSessionHint = Boolean(token || user)
   writeStoredSessionHint(hasStoredSessionHint)
+  if (user?.id || !(token || user)) {
+    writeStoredAccount(user?.id ? String(user.id) : '')
+  }
   notifyAuthSubscribers()
+}
+
+/**
+ * Calls `listener(accountId)` when another tab signs in to a different account
+ * ('' when it signs out). Changes made by this tab are not reported.
+ */
+export const subscribeToAccountChanges = (listener) => {
+  if (typeof window === 'undefined') {
+    return () => {}
+  }
+
+  const handleStorage = (event) => {
+    if (event.key !== AUTH_ACCOUNT_STORAGE_KEY && event.key !== null) {
+      return
+    }
+
+    let accountId = event.newValue
+    if (event.key === null) {
+      // localStorage.clear() in another tab
+      accountId = ''
+    }
+    accountId = accountId || ''
+
+    const currentAccountId = authState.user?.id ? String(authState.user.id) : ''
+    if (accountId === currentAccountId) {
+      return
+    }
+
+    listener(accountId)
+  }
+
+  window.addEventListener('storage', handleStorage)
+  return () => window.removeEventListener('storage', handleStorage)
 }
 
 export const clearAuthState = () => {

@@ -7,6 +7,7 @@ import {
   refreshSession,
   registerUnauthorizedHandler,
   setAuthState,
+  subscribeToAccountChanges,
   subscribeToAuthState
 } from '../utils/api'
 
@@ -110,6 +111,19 @@ export const AuthProvider = ({ children }) => {
     }
   }, [isLoginRoute, isPublicAuthRoute, navigate])
 
+  // Keep every open tab on the same account as the session cookies.
+  useEffect(() => subscribeToAccountChanges((accountId) => {
+    if (!accountId) {
+      clearClientSession()
+      navigate('/login', { replace: true })
+      return
+    }
+
+    // Another tab signed in to a different account. Reload so no data cached
+    // for the previous account stays on screen.
+    window.location.reload()
+  }), [navigate])
+
   const login = (userData) => {
     setAuthState({ user: userData })
   }
@@ -118,8 +132,21 @@ export const AuthProvider = ({ children }) => {
     clearClientSession()
     navigate('/login', { replace: true })
 
-    if (!skipRequest) {
-      await api.post('/auth/logout').catch(() => null)
+    if (skipRequest) {
+      return { ok: true }
+    }
+
+    try {
+      await api.post('/auth/logout')
+      return { ok: true }
+    } catch {
+      // The local session is already gone, but the server could not confirm it
+      // revoked the session. Tell the user instead of reporting a clean sign-out.
+      // The refresh cookie can stay valid for days, so do not suggest it
+      // expires soon: the login page offers a retry until the server confirms.
+      const logoutNotice = 'Sign-out is not finished. This device no longer shows your account, but the server did not confirm it ended your session, so this browser could still sign back in. Try again before leaving a shared computer.'
+      navigate('/login', { replace: true, state: { logoutNotice, logoutPending: true } })
+      return { ok: false, logoutNotice }
     }
   }
 
