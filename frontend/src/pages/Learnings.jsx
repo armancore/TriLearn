@@ -7,7 +7,7 @@ import LoadingSkeleton from '../components/LoadingSkeleton'
 import PageHeader from '../components/PageHeader'
 import Alert from '../components/Alert'
 import EmptyState from '../components/EmptyState'
-import api, { fetchFileBlob } from '../utils/api'
+import api, { loadFilePreview } from '../utils/api'
 import { isRequestCanceled } from '../utils/http'
 import logger from '../utils/logger'
 
@@ -88,14 +88,15 @@ const Learnings = () => {
     }
 
     try {
-      const { blob } = await fetchFileBlob(fileUrl)
-      const objectUrl = window.URL.createObjectURL(blob)
+      const preview = await loadFilePreview(fileUrl)
+      if (!preview) return
+      const { objectUrl } = preview
 
       if (previewFile?.objectUrl) {
         window.URL.revokeObjectURL(previewFile.objectUrl)
       }
 
-      setPreviewFile({ title, url: objectUrl, objectUrl, canEmbed: blob.type === 'application/pdf' })
+      setPreviewFile({ title, url: objectUrl, objectUrl, canEmbed: true })
     } catch (previewError) {
       logger.error('Failed to preview learning file', previewError)
       setError('Unable to open this file right now.')

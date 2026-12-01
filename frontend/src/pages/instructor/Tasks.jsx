@@ -9,7 +9,7 @@ import PageHeader from '../../components/PageHeader'
 import InstructorLayout from '../../layouts/InstructorLayout'
 import { useReferenceData } from '../../context/ReferenceDataContext'
 import { useToast } from '../../components/Toast'
-import api, { fetchFileBlob } from '../../utils/api'
+import api, { loadFilePreview } from '../../utils/api'
 import { isRequestCanceled } from '../../utils/http'
 import logger from '../../utils/logger'
 
@@ -104,10 +104,11 @@ const Tasks = () => {
 
   const openPreview = async (title, fileUrl) => {
     try {
-      const { blob } = await fetchFileBlob(fileUrl)
-      const objectUrl = window.URL.createObjectURL(blob)
+      const preview = await loadFilePreview(fileUrl)
+      if (!preview) return
+      const { objectUrl } = preview
       if (previewFile?.objectUrl) window.URL.revokeObjectURL(previewFile.objectUrl)
-      setPreviewFile({ title, url: objectUrl, objectUrl, canEmbed: blob.type === 'application/pdf' })
+      setPreviewFile({ title, url: objectUrl, objectUrl, canEmbed: true })
     } catch (previewError) {
       logger.error('Failed to preview task file', previewError)
       setError('Unable to open this PDF preview right now.')

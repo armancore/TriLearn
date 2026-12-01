@@ -5,7 +5,7 @@ import EmptyState from '../../components/EmptyState'
 import PageHeader from '../../components/PageHeader'
 import StudentLayout from '../../layouts/StudentLayout'
 import { useToast } from '../../components/Toast'
-import api, { fetchFileBlob, openFileUrl } from '../../utils/api'
+import api, { loadFilePreview, openFileUrl } from '../../utils/api'
 import Alert from '../../components/Alert'
 import { isRequestCanceled } from '../../utils/http'
 import logger from '../../utils/logger'
@@ -165,14 +165,15 @@ const StudentMaterials = () => {
     }
 
     try {
-      const { blob } = await fetchFileBlob(fileUrl)
-      const objectUrl = window.URL.createObjectURL(blob)
+      const preview = await loadFilePreview(fileUrl)
+      if (!preview) return
+      const { objectUrl } = preview
 
       if (previewFile?.objectUrl) {
         window.URL.revokeObjectURL(previewFile.objectUrl)
       }
 
-      setPreviewFile({ title, url: objectUrl, objectUrl, canEmbed: blob.type === 'application/pdf' })
+      setPreviewFile({ title, url: objectUrl, objectUrl, canEmbed: true })
     } catch {
       showToast({
         title: 'Preview unavailable',

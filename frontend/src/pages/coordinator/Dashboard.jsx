@@ -19,8 +19,9 @@ import EmptyState from '../../components/EmptyState'
 import { useAuth } from '../../context/AuthContext'
 import api from '../../utils/api'
 import logger from '../../utils/logger'
+import { getCampusMonth } from '../../utils/campusDate'
 
-const currentMonth = () => new Date().toISOString().slice(0, 7)
+const currentMonth = () => getCampusMonth()
 
 const panelClassName = 'ui-card rounded-[1.75rem] p-5 md:p-6'
 
@@ -265,6 +266,8 @@ const CoordinatorDashboard = () => {
   const departmentName = user?.coordinator?.department || 'Department'
   const pendingTickets = tickets.filter((ticket) => ticket.status === 'PENDING')
   const unpublishedMarks = marksReview.marks.filter((mark) => !mark.isPublished)
+  // Totals come from the server and cover every page; the list above is one page.
+  const unpublishedTotal = marksReview.stats.unpublished ?? unpublishedMarks.length
   const recentNotices = [...notices].slice(0, 4)
   const now = new Date()
   const sortedAssignments = [...assignments].sort((left, right) => new Date(left.dueDate) - new Date(right.dueDate))
@@ -338,8 +341,8 @@ const CoordinatorDashboard = () => {
     },
     {
       label: 'Pending Reviews',
-      value: pendingTickets.length + unpublishedMarks.length,
-      detail: `${pendingTickets.length} tickets • ${unpublishedMarks.length} marks`
+      value: pendingTickets.length + unpublishedTotal,
+      detail: `${pendingTickets.length} tickets • ${unpublishedTotal} marks`
     }
   ]
 
@@ -352,7 +355,7 @@ const CoordinatorDashboard = () => {
     },
     {
       title: 'Unpublished marks',
-      value: unpublishedMarks.length,
+      value: unpublishedTotal,
       description: `${marksReview.stats.published || 0} results are already visible`,
       tone: 'border-violet-200/70 bg-violet-50/80 text-[var(--color-text)] dark:border-violet-400/25 dark:bg-violet-500/10'
     },
@@ -606,7 +609,7 @@ const CoordinatorDashboard = () => {
                       </div>
                       <div>
                         <p className="font-semibold text-[var(--color-heading)]">Results</p>
-                        <p className="text-xs text-[var(--color-text-soft)]">{unpublishedMarks.length} awaiting publish</p>
+                        <p className="text-xs text-[var(--color-text-soft)]">{unpublishedTotal} awaiting publish</p>
                       </div>
                     </div>
                     <Link to="/coordinator/marks" className="text-xs font-semibold uppercase tracking-[0.18em] text-[var(--color-role-accent)]">

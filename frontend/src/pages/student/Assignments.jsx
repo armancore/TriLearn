@@ -6,7 +6,7 @@ import EmptyState from '../../components/EmptyState'
 import LoadingSkeleton from '../../components/LoadingSkeleton'
 import PageHeader from '../../components/PageHeader'
 import { useToast } from '../../components/Toast'
-import api, { fetchFileBlob } from '../../utils/api'
+import api, { loadFilePreview } from '../../utils/api'
 import { isRequestCanceled } from '../../utils/http'
 import logger from '../../utils/logger'
 const StudentAssignments = () => {
@@ -36,8 +36,9 @@ const StudentAssignments = () => {
     }
 
     try {
-      const { blob } = await fetchFileBlob(fileUrl)
-      const objectUrl = window.URL.createObjectURL(blob)
+      const preview = await loadFilePreview(fileUrl)
+      if (!preview) return
+      const { objectUrl } = preview
 
       if (previewFile?.objectUrl) {
         window.URL.revokeObjectURL(previewFile.objectUrl)
@@ -47,7 +48,7 @@ const StudentAssignments = () => {
         title,
         url: objectUrl,
         objectUrl,
-        canEmbed: blob.type === 'application/pdf'
+        canEmbed: true
       })
     } catch (previewError) {
       logger.error('Failed to preview assignment file', previewError)

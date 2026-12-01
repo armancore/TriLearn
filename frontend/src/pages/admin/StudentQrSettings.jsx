@@ -42,6 +42,8 @@ const StudentQrSettings = () => {
   const { user } = useAuth()
   const isCoordinator = user?.role === ROLES.COORDINATOR
   const Layout = isCoordinator ? CoordinatorLayout : AdminLayout
+  // Windows and holidays apply to the whole institution, so only admins edit them.
+  const canManage = !isCoordinator
   const [windows, setWindows] = useState([])
   const [holidays, setHolidays] = useState([])
   const [loading, setLoading] = useState(true)
@@ -236,12 +238,12 @@ const StudentQrSettings = () => {
       <div className={pageClassName}>
         <PageHeader
           title="Student QR Settings"
-          subtitle={isCoordinator ? 'Control Student QR scan windows and attendance-safe holiday rules for your department.' : 'Set which semesters may scan the gate Student QR at each time slot, and define holidays that skip attendance deduction.'}
+          subtitle={isCoordinator ? 'Student QR scan windows and attendance holidays apply to the whole institution. Ask an administrator to change them.' : 'Set which semesters may scan the gate Student QR at each time slot, and define holidays that skip attendance deduction.'}
           breadcrumbs={[isCoordinator ? 'Coordinator' : 'Admin', 'Student QR']}
-          actions={[
+          actions={canManage ? [
             { label: 'Add Window', icon: Plus, variant: 'primary', onClick: openCreateWindow },
             { label: 'Add Holiday', icon: CalendarDays, variant: 'secondary', onClick: openCreateHoliday }
-          ]}
+          ] : []}
         />
 
         <Alert type="error" message={error} />
@@ -287,7 +289,7 @@ const StudentQrSettings = () => {
                                   {!windowItem.isActive ? <span className="ui-status-badge ui-status-danger">Inactive</span> : null}
                                 </div>
                               </div>
-                              <div className="flex gap-2">
+                              {canManage ? <div className="flex gap-2">
                                 <button type="button" onClick={() => openEditWindow(windowItem)} className="inline-flex items-center gap-2 rounded-lg border border-[var(--color-card-border)] bg-[var(--color-card-surface)] px-3 py-2 text-sm text-[var(--color-text-muted)] hover:bg-[var(--color-surface-muted)]">
                                   <Pencil className="h-4 w-4" />
                                   <span>Edit</span>
@@ -296,7 +298,7 @@ const StudentQrSettings = () => {
                                   <Trash2 className="h-4 w-4" />
                                   <span>Delete</span>
                                 </button>
-                              </div>
+                              </div> : null}
                             </div>
                           </div>
                         ))}
@@ -333,10 +335,10 @@ const StudentQrSettings = () => {
                             <p className="mt-1 text-sm text-[var(--color-text-muted)]">{new Date(holiday.date).toLocaleDateString()}</p>
                             {holiday.description ? <p className="mt-3 text-sm text-[var(--color-text-muted)]">{holiday.description}</p> : null}
                           </div>
-                          <button type="button" onClick={() => confirmDeleteHoliday(holiday)} className="inline-flex items-center gap-2 rounded-lg border border-accent-100 bg-accent-50 px-3 py-2 text-sm text-accent-600 hover:bg-accent-100">
+                          {canManage ? <button type="button" onClick={() => confirmDeleteHoliday(holiday)} className="inline-flex items-center gap-2 rounded-lg border border-accent-100 bg-accent-50 px-3 py-2 text-sm text-accent-600 hover:bg-accent-100">
                             <Trash2 className="h-4 w-4" />
                             <span>Delete</span>
-                          </button>
+                          </button> : null}
                         </div>
                       </div>
                     ))}

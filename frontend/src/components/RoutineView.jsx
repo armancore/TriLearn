@@ -5,6 +5,7 @@ import Alert from './Alert'
 import EmptyState from './EmptyState'
 import LoadingSkeleton from './LoadingSkeleton'
 import PageHeader from './PageHeader'
+import { getCampusDate } from '../utils/campusDate'
 
 const DAYS = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY']
 const DAY_SHORT = { SUNDAY: 'Sun', MONDAY: 'Mon', TUESDAY: 'Tue', WEDNESDAY: 'Wed', THURSDAY: 'Thu', FRIDAY: 'Fri', SATURDAY: 'Sat' }
@@ -24,7 +25,7 @@ const todayName = () => {
   return days[new Date().getDay()]
 }
 
-const getTodayDateValue = () => new Date().toISOString().slice(0, 10)
+const getTodayDateValue = () => getCampusDate()
 const timeRange = (start, end) => `${start} - ${end}`
 const CLASS_TYPE_LABELS = { LECTURE: 'Lecture', TUTORIAL: 'Tutorial', WORKSHOP: 'Workshop' }
 const formatClassType = (value) => CLASS_TYPE_LABELS[value] || 'Lecture'

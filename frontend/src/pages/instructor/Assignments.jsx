@@ -13,7 +13,7 @@ import { useToast } from '../../components/Toast'
 import { useAuth } from '../../context/AuthContext'
 import { ROLES } from '../../constants/roles'
 import { useReferenceData } from '../../context/ReferenceDataContext'
-import api, { fetchFileBlob } from '../../utils/api'
+import api, { loadFilePreview } from '../../utils/api'
 import { isRequestCanceled } from '../../utils/http'
 import logger from '../../utils/logger'
 
@@ -130,8 +130,9 @@ const Assignments = () => {
 
     try {
       setPreviewLoading(true)
-      const { blob } = await fetchFileBlob(fileUrl)
-      const objectUrl = window.URL.createObjectURL(blob)
+      const preview = await loadFilePreview(fileUrl)
+      if (!preview) return
+      const { objectUrl } = preview
 
       if (previewFile?.objectUrl) {
         window.URL.revokeObjectURL(previewFile.objectUrl)
@@ -141,7 +142,7 @@ const Assignments = () => {
         title,
         url: objectUrl,
         objectUrl,
-        canEmbed: blob.type === 'application/pdf'
+        canEmbed: true
       })
     } catch (previewError) {
       logger.error('Failed to preview assignment file', previewError)

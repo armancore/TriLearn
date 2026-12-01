@@ -13,7 +13,7 @@ import { useToast } from '../../components/Toast'
 import { useAuth } from '../../context/AuthContext'
 import { ROLES } from '../../constants/roles'
 import { useReferenceData } from '../../context/ReferenceDataContext'
-import api, { fetchFileBlob, openFileUrl } from '../../utils/api'
+import api, { loadFilePreview, openFileUrl } from '../../utils/api'
 import { isRequestCanceled } from '../../utils/http'
 import logger from '../../utils/logger'
 
@@ -255,14 +255,15 @@ const InstructorMaterials = () => {
     }
 
     try {
-      const { blob } = await fetchFileBlob(fileUrl)
-      const objectUrl = window.URL.createObjectURL(blob)
+      const preview = await loadFilePreview(fileUrl)
+      if (!preview) return
+      const { objectUrl } = preview
 
       if (previewFile?.objectUrl) {
         window.URL.revokeObjectURL(previewFile.objectUrl)
       }
 
-      setPreviewFile({ title, url: objectUrl, objectUrl, canEmbed: blob.type === 'application/pdf' })
+      setPreviewFile({ title, url: objectUrl, objectUrl, canEmbed: true })
     } catch {
       setError('Unable to open this file right now.')
     }

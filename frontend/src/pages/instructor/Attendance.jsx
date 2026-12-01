@@ -16,11 +16,14 @@ import useDebouncedValue from '../../hooks/useDebouncedValue'
 import { getFriendlyErrorMessage } from '../../utils/errors'
 import { isRequestCanceled } from '../../utils/http'
 import logger from '../../utils/logger'
+import { getCampusDate, getCampusMonth } from '../../utils/campusDate'
 const DEFAULT_STATUS = 'PRESENT'
 const STATUSES = ['PRESENT', 'ABSENT', 'LATE']
 
-const getToday = () => new Date().toISOString().slice(0, 10)
-const getCurrentMonth = () => new Date().toISOString().slice(0, 7)
+const getToday = () => getCampusDate()
+const getCurrentMonth = () => getCampusMonth()
+
+const WEB_QR_VALID_MINUTES = 10
 
 const statusClasses = {
   PRESENT: 'status-present',
@@ -214,7 +217,9 @@ const Attendance = () => {
 
     try {
       setError('')
-      const res = await api.post('/attendance/generate-qr', { subjectId: selectedSubject })
+      // The code is hidden after WEB_QR_VALID_MINUTES, so ask the server for a
+      // code that stops working at the same time.
+      const res = await api.post('/attendance/generate-qr', { subjectId: selectedSubject, validMinutes: WEB_QR_VALID_MINUTES })
       setQrCode(res.data.qrCode)
       setQrExpiry(res.data.expiresIn)
       setSuccess('QR code generated successfully')
@@ -222,7 +227,7 @@ const Attendance = () => {
         setQrCode(null)
         setQrExpiry('')
         setSuccess('')
-      }, 10 * 60 * 1000)
+      }, WEB_QR_VALID_MINUTES * 60 * 1000)
     } catch (requestError) {
       setError(getFriendlyErrorMessage(requestError, 'Unable to generate the QR code right now.'))
     }

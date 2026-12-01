@@ -14,6 +14,7 @@ import EmptyState from '../../components/EmptyState'
 import { useToast } from '../../components/Toast'
 import { getFriendlyErrorMessage } from '../../utils/errors'
 import { isRequestCanceled } from '../../utils/http'
+import { getCampusDate } from '../../utils/campusDate'
 
 const tabsBase = ['info', 'attendance', 'marks', 'assignments', 'tickets']
 const disciplinaryTypes = ['WARNING', 'MISCONDUCT', 'CHEATING', 'ABSENCE_VIOLATION', 'PROPERTY_DAMAGE', 'OTHER']
@@ -65,7 +66,7 @@ const ticketStatusClasses = {
 const emptyDisciplinaryForm = () => ({
   type: 'WARNING',
   severity: 'MINOR',
-  date: new Date().toISOString().slice(0, 10),
+  date: getCampusDate(),
   description: '',
   action: ''
 })

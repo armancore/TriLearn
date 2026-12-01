@@ -6,7 +6,7 @@ import LoadingSkeleton from '../../components/LoadingSkeleton'
 import PageHeader from '../../components/PageHeader'
 import StudentLayout from '../../layouts/StudentLayout'
 import { useToast } from '../../components/Toast'
-import api, { fetchFileBlob } from '../../utils/api'
+import api, { loadFilePreview } from '../../utils/api'
 import { isRequestCanceled } from '../../utils/http'
 import logger from '../../utils/logger'
 
@@ -49,8 +49,9 @@ const StudentTasks = () => {
 
   const openPreview = async (title, fileUrl) => {
     try {
-      const { blob } = await fetchFileBlob(fileUrl)
-      const objectUrl = window.URL.createObjectURL(blob)
+      const preview = await loadFilePreview(fileUrl)
+      if (!preview) return
+      const { objectUrl } = preview
       if (previewFile?.objectUrl) window.URL.revokeObjectURL(previewFile.objectUrl)
       setPreviewFile({ title, url: objectUrl, objectUrl })
     } catch (previewError) {
