@@ -5,6 +5,7 @@ import { Platform } from 'react-native';
 
 import { api } from '@/src/services/api';
 import { queryClient } from '@/src/services/queryClient';
+import { useAuthStore } from '@/src/store/auth.store';
 import { useNotificationsStore } from '@/src/store/notifications.store';
 import type { NotificationItem } from '@/src/types/notification';
 
@@ -61,22 +62,55 @@ export const notificationFromExpo = (notification: Notification): NotificationIt
 export const routeForNotification = (notification: NotificationItem): Href | undefined =>
   notificationRouteForType(notification.type) ?? routeFromLink(notification.link ?? null);
 
+// A push can arrive (or be tapped, or be replayed at startup) after the device
+// has switched accounts. Only act on one addressed to the signed-in user.
+export const isForSignedInAccount = (notification: Notification): boolean => {
+  const signedInUserId = useAuthStore.getState().user?.id;
+  const recipientId = notification.request.content.data?.recipientId;
+  return Boolean(signedInUserId) && typeof recipientId === 'string' && recipientId === signedInUserId;
+};
+
+// The push's title and body are not stored. The list is reloaded from the
+// server, which only returns the signed-in user's notifications.
 export const handleReceivedPushNotification = (notification: Notification): void => {
-  useNotificationsStore.getState().addNotification(notificationFromExpo(notification));
+  if (!isForSignedInAccount(notification)) {
+    return;
+  }
+
   void queryClient.invalidateQueries({ queryKey: ['notifications'] });
 };
 
 export const handlePushNotificationResponse = (response: NotificationResponse): void => {
+  if (!isForSignedInAccount(response.notification)) {
+    return;
+  }
+
   const notification = notificationFromExpo(response.notification);
   const route = routeForNotification(notification);
   const notificationId = notification.id;
 
-  useNotificationsStore.getState().addNotification(notification);
   useNotificationsStore.getState().markAsRead(notificationId);
   void queryClient.invalidateQueries({ queryKey: ['notifications'] });
   void api.patch(`/notifications/${notificationId}/read`).catch(() => {});
 
   if (route) {
     router.push(route);
+  }
+};
+
+/** Removes notifications already shown on the device, for sign-out. */
+export const clearDeliveredNotifications = async (): Promise<void> => {
+  if (isPushUnsupportedRuntime) {
+    return;
+  }
+
+  try {
+    const Notifications = await import('expo-notifications');
+    await Promise.all([
+      Notifications.dismissAllNotificationsAsync(),
+      Notifications.setBadgeCountAsync(0),
+    ]);
+  } catch {
+    // Nothing more to clear if notifications are unavailable.
   }
 };

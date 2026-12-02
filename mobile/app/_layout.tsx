@@ -2,7 +2,7 @@ import { Component, useEffect, useState, type ReactNode } from 'react';
 import { Redirect, Stack, useSegments } from 'expo-router';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { ActivityIndicator, Platform, View } from 'react-native';
+import { ActivityIndicator, Linking, Platform, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import Toast, { BaseToast, ErrorToast, type ToastConfig } from 'react-native-toast-message';
@@ -10,15 +10,18 @@ import Toast, { BaseToast, ErrorToast, type ToastConfig } from 'react-native-toa
 import OfflineBanner from '@/src/components/OfflineBanner';
 import { Button, Text } from '@/src/components/ui';
 import { ROLE_GROUP_MAP, ROLE_HOME_MAP } from '@/src/constants/routes';
+import { WEB_APP_URL } from '@/src/constants/config';
 import { restoreSession } from '@/src/services/restoreSession';
 import { useAuth } from '@/src/hooks/useAuth';
 import { useNotifications } from '@/src/hooks/useNotifications';
 import { queryClient } from '@/src/services/queryClient';
 import { useSocket } from '@/src/hooks/useSocket';
+import { clearDownloadedFiles } from '@/src/utils/uploadFiles';
 import { ThemeProvider, useTheme } from '@/src/theme/ThemeProvider';
 import {
   handlePushNotificationResponse,
   handleReceivedPushNotification,
+  isForSignedInAccount,
   isPushUnsupportedRuntime,
 } from '@/src/services/pushNotifications';
 import '../global.css';
@@ -161,6 +164,12 @@ function AppLayout() {
   }, [isHydrated]);
   const activeGroup = segments[0];
 
+  // Downloads are only kept while they are being viewed; sweep any left over
+  // from an earlier run.
+  useEffect(() => {
+    void clearDownloadedFiles();
+  }, []);
+
   useSocket();
   useNotifications();
 
@@ -179,13 +188,17 @@ function AppLayout() {
       }
 
       Notifications.setNotificationHandler({
-        handleNotification: async () => ({
-          shouldShowAlert: true,
-          shouldPlaySound: true,
-          shouldSetBadge: true,
-          shouldShowBanner: true,
-          shouldShowList: true,
-        }),
+        // While the app is open, show only pushes addressed to the signed-in account.
+        handleNotification: async (notification) => {
+          const show = isForSignedInAccount(notification);
+          return {
+            shouldShowAlert: show,
+            shouldPlaySound: show,
+            shouldSetBadge: show,
+            shouldShowBanner: show,
+            shouldShowList: show,
+          };
+        },
       });
 
       if (Platform.OS === 'android') {
@@ -279,7 +292,26 @@ function AppLayout() {
   );
 }
 
+/**
+ * The mobile auth client keeps tokens in app memory and sends them in request
+ * bodies, which is safe on a phone but not in a browser, where the TriLearn web
+ * app uses httpOnly cookies and CSRF protection. A production web export of
+ * this app therefore points people to the web app instead of signing them in.
+ */
+function WebBuildNotice() {
+  return (
+    <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 16 }}>
+      <Text>TriLearn in a browser runs as its own web app.</Text>
+      <Button label="Open the TriLearn web app" onPress={() => { void Linking.openURL(WEB_APP_URL); }} />
+    </View>
+  );
+}
+
 export default function RootLayout() {
+  if (Platform.OS === 'web' && !__DEV__) {
+    return <WebBuildNotice />;
+  }
+
   return (
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>

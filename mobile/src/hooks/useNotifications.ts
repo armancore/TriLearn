@@ -8,6 +8,7 @@ import { useAuth } from '@/src/hooks/useAuth';
 import { useAuthStore } from '@/src/store/auth.store';
 import { useNotificationsStore } from '@/src/store/notifications.store';
 import { isPushUnsupportedRuntime } from '@/src/services/pushNotifications';
+import { getPushRegistration } from '@/src/services/pushToken';
 import type { NotificationsResponse } from '@/src/types/notification';
 
 const devicePlatform = Platform.select({
@@ -59,16 +60,17 @@ export const useNotifications = () => {
         return;
       }
 
-      const tokenResponse = await Notifications.getDevicePushTokenAsync();
-      const token = String(tokenResponse.data || '');
+      const registration = await getPushRegistration(Platform.OS);
+      const token = registration?.token ?? '';
 
-      if (!token || token === storedPushToken) {
+      if (!registration || !token || token === storedPushToken) {
         return;
       }
 
       await api.post('/notifications/device-token', {
         token,
         platform: devicePlatform,
+        provider: registration.provider,
       });
 
       if (isMounted) {

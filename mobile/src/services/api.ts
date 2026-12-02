@@ -4,6 +4,7 @@ import Constants from 'expo-constants';
 import { API_BASE_URL } from '@/src/constants/config';
 import { refreshAccessToken, logout as revokeSession } from '@/src/services/auth.service';
 import { APP_PLATFORM, CLIENT_TYPE } from '@/src/services/mobileClientSignature';
+import { isSessionRejected } from '@/src/services/sessionErrors';
 import { updateSocketToken } from '@/src/services/socket.service';
 import { useAuthStore } from '@/src/store/auth.store';
 import type { RefreshTokenResponse } from '@/src/types/auth';
@@ -112,9 +113,13 @@ api.interceptors.response.use(
 
       return api(originalRequest);
     } catch (refreshError) {
-      if (useAuthStore.getState().sessionVersion !== authState.sessionVersion) return Promise.reject(refreshError);
-      authState.clearSession();
       refreshPromise = null;
+      if (useAuthStore.getState().sessionVersion !== authState.sessionVersion) return Promise.reject(refreshError);
+      // Only a definitive refusal signs the user out. A dropped connection,
+      // 429 or 503 keeps the saved session so the next request can refresh.
+      if (isSessionRejected(refreshError)) {
+        authState.clearSession();
+      }
       return Promise.reject(refreshError);
     }
   },

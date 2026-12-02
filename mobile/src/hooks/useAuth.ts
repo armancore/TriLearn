@@ -4,6 +4,8 @@ import { disconnectSocket } from '@/src/services/socket.service';
 import { resetRefreshState } from '@/src/services/api';
 import { login as loginRequest, logout as logoutRequest } from '@/src/services/auth.service';
 import { useAuthStore } from '@/src/store/auth.store';
+import { clearDownloadedFiles } from '@/src/utils/uploadFiles';
+import { clearDeliveredNotifications } from '@/src/services/pushNotifications';
 import { useNotificationsStore } from '@/src/store/notifications.store';
 import type { LoginRequest } from '@/src/types/auth';
 
@@ -45,6 +47,8 @@ export const useAuth = () => {
     resetRefreshState();
     resetNotifications();
     disconnectSocket();
+    void clearDownloadedFiles();
+    void clearDeliveredNotifications();
     return revocation.catch(() => {
       console.warn('Signed out locally, but server session revocation failed.');
     });

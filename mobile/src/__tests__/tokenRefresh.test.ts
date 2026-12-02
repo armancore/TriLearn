@@ -151,13 +151,13 @@ describe('api token refresh interceptor', () => {
     }));
   });
 
-  it('clears the session and does not retry when refresh fails', async () => {
+  it('clears the session and does not retry when the server rejects the refresh', async () => {
     useAuthStore.getState().setSession({
       user: testUser,
       accessToken: 'expired-access-token',
       refreshToken: 'refresh-token',
     });
-    const refreshError = new Error('refresh failed');
+    const refreshError = Object.assign(new Error('refresh rejected'), { response: { status: 401 } });
     refreshAccessTokenMock.mockRejectedValueOnce(refreshError);
     const originalRequest = {
       headers: {},
@@ -171,6 +171,26 @@ describe('api token refresh interceptor', () => {
     expect(useAuthStore.getState().user).toBeNull();
     expect(useAuthStore.getState().accessToken).toBeNull();
     expect(useAuthStore.getState().refreshToken).toBeNull();
+    expect(mockApiClient).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a dropped connection', new Error('Network Error')],
+    ['rate limiting', Object.assign(new Error('Too many requests'), { response: { status: 429 } })],
+    ['a server outage', Object.assign(new Error('Unavailable'), { response: { status: 503 } })],
+  ])('keeps the saved session after %s during refresh', async (_label, refreshError) => {
+    useAuthStore.getState().setSession({
+      user: testUser,
+      accessToken: 'expired-access-token',
+      refreshToken: 'refresh-token',
+    });
+    refreshAccessTokenMock.mockRejectedValueOnce(refreshError);
+    const originalRequest = { headers: {}, method: 'get', url: '/protected' } as InternalAxiosRequestConfig;
+
+    await expect(getRejectedResponseInterceptor()(createUnauthorizedError(originalRequest))).rejects.toBe(refreshError);
+
+    expect(useAuthStore.getState().user?.id).toBe('user-1');
+    expect(useAuthStore.getState().refreshToken).toBe('refresh-token');
     expect(mockApiClient).not.toHaveBeenCalled();
   });
 });

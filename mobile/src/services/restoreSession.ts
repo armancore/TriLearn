@@ -1,5 +1,5 @@
-import { isAxiosError } from 'axios';
 import { refreshAccessToken, logout as revokeSession } from '@/src/services/auth.service';
+import { isSessionRejected } from '@/src/services/sessionErrors';
 import { useAuthStore } from '@/src/store/auth.store';
 
 let pending: Promise<void> | null = null;
@@ -22,7 +22,7 @@ export const restoreSession = (): Promise<void> => {
     } catch (error) {
       const current = useAuthStore.getState();
       if (current.sessionVersion === session.sessionVersion && current.refreshToken === refreshToken &&
-          isAxiosError(error) && [401, 403, 426].includes(error.response?.status ?? 0)) {
+          isSessionRejected(error)) {
         current.clearSession();
       }
       // Keep a saved session on temporary network failures so the next launch can retry.

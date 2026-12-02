@@ -22,11 +22,22 @@ describe('native logout transport', () => {
     });
     expect(mockPost).toHaveBeenCalledWith('/auth/logout/mobile', {
       refreshToken: 'captured-refresh',
+      pushToken: 'push-token',
     }, { headers: { Authorization: 'Bearer captured-access' } });
   });
 
   it('can revoke a restored refresh-only session', async () => {
     await logout(null, 'restored-refresh', null);
     expect(mockPost).toHaveBeenLastCalledWith('/auth/logout/mobile', { refreshToken: 'restored-refresh' }, { headers: {} });
+  });
+
+  it('sends the push token with a refresh-only logout so the server can drop it', async () => {
+    mockDelete.mockClear();
+    await logout(null, 'restored-refresh', 'push-token');
+    expect(mockDelete).not.toHaveBeenCalled();
+    expect(mockPost).toHaveBeenLastCalledWith('/auth/logout/mobile', {
+      refreshToken: 'restored-refresh',
+      pushToken: 'push-token',
+    }, { headers: {} });
   });
 });

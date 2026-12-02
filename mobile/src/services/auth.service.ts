@@ -53,5 +53,7 @@ export const logout = async (accessToken: string | null, refreshToken: string | 
   if (pushToken && accessToken) {
     await authClient.delete('/notifications/device-token', { data: { token: pushToken }, headers }).catch(() => {});
   }
-  await authClient.post('/auth/logout/mobile', { refreshToken }, { headers });
+  // The push token also rides with the logout itself, so the server removes it
+  // even when there is no access token left (a refresh-only restored session).
+  await authClient.post('/auth/logout/mobile', pushToken ? { refreshToken, pushToken } : { refreshToken }, { headers });
 };

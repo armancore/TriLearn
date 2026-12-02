@@ -1,6 +1,12 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { routeForNotification } from '@/src/services/pushNotifications';
+import type { Notification, NotificationResponse } from 'expo-notifications';
+import {
+  handlePushNotificationResponse,
+  handleReceivedPushNotification,
+  isForSignedInAccount,
+  routeForNotification,
+} from '@/src/services/pushNotifications';
 import type { NotificationItem } from '@/src/types/notification';
 
 jest.mock('expo-router', () => ({
@@ -8,19 +14,28 @@ jest.mock('expo-router', () => ({
 }));
 
 jest.mock('@/src/services/api', () => ({
-  api: { patch: jest.fn() },
+  api: { patch: jest.fn(async () => ({ data: {} })) },
 }));
 
 jest.mock('@/src/services/queryClient', () => ({
   queryClient: { invalidateQueries: jest.fn() },
 }));
 
+const mockAddNotification = jest.fn();
+const mockMarkAsRead = jest.fn();
 jest.mock('@/src/store/notifications.store', () => ({
   useNotificationsStore: {
     getState: () => ({
-      addNotification: jest.fn(),
-      markAsRead: jest.fn(),
+      addNotification: mockAddNotification,
+      markAsRead: mockMarkAsRead,
     }),
+  },
+}));
+
+let mockSignedInUserId: string | null = 'user-b';
+jest.mock('@/src/store/auth.store', () => ({
+  useAuthStore: {
+    getState: () => ({ user: mockSignedInUserId ? { id: mockSignedInUserId } : null }),
   },
 }));
 
@@ -48,5 +63,53 @@ describe('routeForNotification', () => {
     expect(routeForNotification(notification({ type: 'ASSIGNMENT_DUE', link: '/admin/users' }))).toBe(
       '/(student)/assignments',
     );
+  });
+});
+
+const pushFor = (recipientId?: string): Notification => ({
+  date: 0,
+  request: {
+    identifier: 'push-1',
+    content: {
+      title: 'Marks published',
+      body: 'Private details for the recipient',
+      data: { notificationId: 'n-1', type: 'MARKS_PUBLISHED', ...(recipientId ? { recipientId } : {}) },
+    },
+    trigger: null,
+  },
+} as unknown as Notification);
+
+describe('push notifications after an account switch', () => {
+  it('ignores a push addressed to the previous account', () => {
+    const { router } = jest.requireMock('expo-router') as { router: { push: jest.Mock } };
+    const { api } = jest.requireMock('@/src/services/api') as { api: { patch: jest.Mock } };
+    router.push.mockClear();
+    api.patch.mockClear();
+
+    handleReceivedPushNotification(pushFor('user-a'));
+    handlePushNotificationResponse({ notification: pushFor('user-a') } as NotificationResponse);
+    handleReceivedPushNotification(pushFor());
+
+    expect(mockAddNotification).not.toHaveBeenCalled();
+    expect(mockMarkAsRead).not.toHaveBeenCalled();
+    expect(router.push).not.toHaveBeenCalled();
+    expect(api.patch).not.toHaveBeenCalled();
+  });
+
+  it('opens a push addressed to the signed-in account without storing its content', () => {
+    const { router } = jest.requireMock('expo-router') as { router: { push: jest.Mock } };
+    router.push.mockClear();
+
+    handlePushNotificationResponse({ notification: pushFor('user-b') } as NotificationResponse);
+
+    expect(mockAddNotification).not.toHaveBeenCalled();
+    expect(mockMarkAsRead).toHaveBeenCalledWith('n-1');
+    expect(router.push).toHaveBeenCalledWith('/(student)/marks');
+  });
+
+  it('treats only a push for the signed-in account as showable', () => {
+    expect(isForSignedInAccount(pushFor('user-b'))).toBe(true);
+    expect(isForSignedInAccount(pushFor('user-a'))).toBe(false);
+    expect(isForSignedInAccount(pushFor())).toBe(false);
   });
 });
