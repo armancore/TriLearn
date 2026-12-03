@@ -25,6 +25,7 @@ import type { AssignmentsResponse, AssignmentSubmission } from '@/src/types/assi
 import type { AttendanceBulkSummaryResponse } from '@/src/types/instructorOps';
 import type { RoutinesResponse } from '@/src/types/routine';
 import type { Subject, SubjectsResponse } from '@/src/types/subject';
+import { getCampusDate } from '@/src/utils/campusDate';
 
 type ReviewSubmission = AssignmentSubmission & {
   student?: {
@@ -50,7 +51,7 @@ const classTypeLabel = (value?: string) => {
   return 'Lecture';
 };
 
-const getTodayDate = () => new Date().toISOString().slice(0, 10);
+const getTodayDate = () => getCampusDate();
 const getTodayDayName = () => DAY_NAMES[new Date().getDay()];
 
 const titleCase = (value: string) => value.charAt(0) + value.slice(1).toLowerCase();

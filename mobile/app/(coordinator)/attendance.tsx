@@ -18,10 +18,11 @@ import {
 import { api } from '@/src/services/api';
 import { useTheme } from '@/src/theme/ThemeProvider';
 import type { CoordinatorDepartmentReport } from '@/src/types/admin';
+import { getCampusMonth } from '@/src/utils/campusDate';
 
 const SEMESTERS = ['1', '2', '3', '4', '5', '6', '7', '8'] as const;
 
-const currentMonth = () => new Date().toISOString().slice(0, 7);
+const currentMonth = () => getCampusMonth();
 
 /** 75% is the minimum requirement; below 60% needs intervention. */
 const getStanding = (percentage: number) => {

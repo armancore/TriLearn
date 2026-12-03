@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { AuthUser } from '@/src/types/auth';
 import { useAuthStore } from '@/src/store/auth.store';
-import { openAuthenticatedUpload } from '@/src/utils/uploadFiles';
+import { clearDownloadedFiles, openAuthenticatedUpload } from '@/src/utils/uploadFiles';
 
 type DownloadOptions = {
   headers?: Record<string, string>;
@@ -17,10 +17,16 @@ const mockDownloadAsync = jest.fn(
 );
 const mockShareAsync = jest.fn(async (_uri: string, _options?: ShareOptions) => undefined);
 
+const mockDeleteAsync = jest.fn(async (_uri: string, _options?: unknown) => undefined);
+const mockReadDirectoryAsync = jest.fn(async (_uri: string) => [] as string[]);
+
 jest.mock('expo-file-system/legacy', () => ({
   documentDirectory: 'file://documents/',
+  cacheDirectory: 'file://cache/',
   downloadAsync: (url: string, fileUri: string, options?: DownloadOptions) => mockDownloadAsync(url, fileUri, options),
-  deleteAsync: jest.fn(async () => undefined),
+  deleteAsync: (uri: string, options?: unknown) => mockDeleteAsync(uri, options),
+  makeDirectoryAsync: jest.fn(async () => undefined),
+  readDirectoryAsync: (uri: string) => mockReadDirectoryAsync(uri),
 }));
 
 jest.mock('expo-sharing', () => ({
@@ -91,5 +97,24 @@ describe('openAuthenticatedUpload', () => {
         },
       }
     );
+  });
+
+  it('downloads into the cache folder rather than backed-up documents', async () => {
+    await openAuthenticatedUpload('https://cdn.example.com/materials/week-1.pdf');
+
+    expect(mockDownloadAsync.mock.calls[0]?.[1]).toMatch(/^file:\/\/cache\/trilearn-downloads\/\d+_week-1\.pdf$/);
+  });
+});
+
+describe('clearDownloadedFiles', () => {
+  it('removes the downloads folder and files left in documents by older versions', async () => {
+    mockReadDirectoryAsync.mockResolvedValueOnce(['1712345678901_notes.pdf', 'settings.json']);
+
+    await clearDownloadedFiles();
+
+    const deleted = mockDeleteAsync.mock.calls.map(([uri]) => uri);
+    expect(deleted).toContain('file://cache/trilearn-downloads/');
+    expect(deleted).toContain('file://documents/1712345678901_notes.pdf');
+    expect(deleted).not.toContain('file://documents/settings.json');
   });
 });

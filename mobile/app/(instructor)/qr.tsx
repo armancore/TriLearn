@@ -20,11 +20,14 @@ import { useTheme } from '@/src/theme/ThemeProvider';
 import { MAX_FONT_SCALE, radius } from '@/src/theme/tokens';
 import type { GenerateQrResponse } from '@/src/types/instructorOps';
 import type { Subject, SubjectsResponse } from '@/src/types/subject';
+import { getCampusDate } from '@/src/utils/campusDate';
+import { getQrTiming } from '@/src/utils/qrExpiry';
 
 const DEFAULT_VALID_MINUTES = 5;
-const MAX_VALID_MINUTES = 60;
+// The server signs codes for at most 15 minutes and refuses longer requests.
+const MAX_VALID_MINUTES = 15;
 
-const getTodayInputValue = () => new Date().toISOString().slice(0, 10);
+const getTodayInputValue = () => getCampusDate();
 
 const isValidDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value));
 
@@ -45,22 +48,25 @@ export default function InstructorQrScreen() {
   const [validMinutes, setValidMinutes] = useState(String(DEFAULT_VALID_MINUTES));
   const [generatedQr, setGeneratedQr] = useState<GenerateQrResponse | null>(null);
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
+  const [totalSeconds, setTotalSeconds] = useState(0);
   const [secondsRemaining, setSecondsRemaining] = useState(0);
 
-  const autoRefreshIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const autoRefreshIntervalRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const generateRef = useRef<(() => void) | null>(null);
 
   const clearAutoRefresh = useCallback(() => {
     if (autoRefreshIntervalRef.current) {
-      clearInterval(autoRefreshIntervalRef.current);
+      clearTimeout(autoRefreshIntervalRef.current);
       autoRefreshIntervalRef.current = null;
     }
   }, []);
 
+  // Renews once, when the code the server signed expires; each new code
+  // schedules its own renewal.
   const resetAutoRefresh = useCallback(
     (delayMs: number) => {
       clearAutoRefresh();
-      autoRefreshIntervalRef.current = setInterval(() => generateRef.current?.(), delayMs);
+      autoRefreshIntervalRef.current = setTimeout(() => generateRef.current?.(), Math.max(0, delayMs));
     },
     [clearAutoRefresh],
   );
@@ -97,19 +103,30 @@ export default function InstructorQrScreen() {
         throw new Error('Select a subject first.');
       }
 
+      const requestStartedAt = Date.now();
       const response = await api.post<GenerateQrResponse>('/attendance/generate-qr', {
         subjectId: selectedSubject.id,
         date,
         validMinutes: parsedValidMinutes,
       });
 
-      return response.data;
+      return { data: response.data, timing: getQrTiming(response.data, requestStartedAt) };
     },
-    onSuccess: (data) => {
+    onSuccess: ({ data, timing }) => {
       setGeneratedQr(data);
-      setExpiresAt(Date.now() + parsedValidMinutes * 60 * 1000);
-      setSecondsRemaining(parsedValidMinutes * 60);
-      resetAutoRefresh(parsedValidMinutes * 60 * 1000);
+      if (!timing) {
+        // No expiry in the reply: show the code but no countdown or renewal.
+        clearAutoRefresh();
+        setExpiresAt(null);
+        setTotalSeconds(0);
+        setSecondsRemaining(0);
+        return;
+      }
+      const remainingMs = timing.expiresAt - Date.now();
+      setExpiresAt(timing.expiresAt);
+      setTotalSeconds(timing.totalSeconds);
+      setSecondsRemaining(Math.max(0, Math.ceil(remainingMs / 1000)));
+      resetAutoRefresh(remainingMs);
     },
   });
 
@@ -123,6 +140,7 @@ export default function InstructorQrScreen() {
     clearAutoRefresh();
     setGeneratedQr(null);
     setExpiresAt(null);
+    setTotalSeconds(0);
     setSecondsRemaining(0);
   }, [clearAutoRefresh, selectedSubject?.id]);
 
@@ -146,8 +164,7 @@ export default function InstructorQrScreen() {
   }, [generateMutation, selectedSubject, subjectsQuery]);
 
   const canGenerate = Boolean(selectedSubject) && isDateValid;
-  const totalSeconds = parsedValidMinutes * 60;
-  const isExpired = Boolean(generatedQr) && secondsRemaining === 0;
+  const isExpired = Boolean(generatedQr) && expiresAt !== null && secondsRemaining === 0;
 
   if (subjectsQuery.isLoading) {
     return (

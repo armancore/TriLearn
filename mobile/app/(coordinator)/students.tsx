@@ -19,8 +19,9 @@ import {
 import { api } from '@/src/services/api';
 import { useTheme } from '@/src/theme/ThemeProvider';
 import type { AdminUser, AdminUsersResponse, CoordinatorDepartmentReport } from '@/src/types/admin';
+import { getCampusMonth } from '@/src/utils/campusDate';
 
-const currentMonth = () => new Date().toISOString().slice(0, 7);
+const currentMonth = () => getCampusMonth();
 
 export default function CoordinatorStudentsScreen() {
   const { colors } = useTheme();

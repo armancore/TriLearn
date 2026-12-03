@@ -21,10 +21,11 @@ import { api } from '@/src/services/api';
 import { useTheme } from '@/src/theme/ThemeProvider';
 import type { CoordinatorDepartmentReport, DepartmentsResponse } from '@/src/types/admin';
 import type { ProfileResponse } from '@/src/types/profile';
+import { getCampusMonth } from '@/src/utils/campusDate';
 
 const ATTENDANCE_MINIMUM = 75;
 
-const currentMonth = () => new Date().toISOString().slice(0, 7);
+const currentMonth = () => getCampusMonth();
 
 const toPercentage = (value: string) => {
   const parsed = parseFloat(value);

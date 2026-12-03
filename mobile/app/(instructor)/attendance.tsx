@@ -33,6 +33,7 @@ import type {
   SubjectStudentsResponse,
 } from '@/src/types/instructorOps';
 import type { Subject, SubjectsResponse } from '@/src/types/subject';
+import { getCampusDate } from '@/src/utils/campusDate';
 
 type RosterStatus = AttendanceStatus | 'NOT_MARKED';
 
@@ -45,7 +46,7 @@ const STATUS_STYLE: Record<RosterStatus, { tone: BadgeTone; label: string; icon:
   NOT_MARKED: { tone: 'neutral', label: 'Not marked', icon: 'ellipse-outline' },
 };
 
-const getTodayInputValue = () => new Date().toISOString().slice(0, 10);
+const getTodayInputValue = () => getCampusDate();
 
 const getSubjects = async (): Promise<Subject[]> => {
   const response = await api.get<Subject[] | SubjectsResponse>('/subjects');

@@ -74,6 +74,8 @@ export interface GenerateQrResponse {
   message: string;
   qrCode: string;
   expiresIn: string;
+  validMinutes?: number;
+  expiresAt?: string;
   subjectId: string;
   instructorId: string;
 }

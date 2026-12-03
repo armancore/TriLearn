@@ -5,6 +5,35 @@ import { BACKEND_ORIGIN } from '@/src/constants/config';
 import { useAuthStore } from '@/src/store/auth.store';
 
 const CLEANUP_DELAY_MS = 5 * 60 * 1000;
+const DOWNLOADS_FOLDER = 'trilearn-downloads/';
+// Earlier versions saved downloads as `<timestamp>_<name>` in the document
+// directory, which is backed up and survives app restarts.
+const LEGACY_DOWNLOAD_NAME = /^\d{13}_/;
+
+const getDownloadsDirectory = () => (
+  FileSystem.cacheDirectory ? `${FileSystem.cacheDirectory}${DOWNLOADS_FOLDER}` : null
+);
+
+/**
+ * Removes every downloaded file. Called at startup and at sign-out so a
+ * document opened by one account is not left on the device for the next.
+ */
+export const clearDownloadedFiles = async (): Promise<void> => {
+  const downloadsDirectory = getDownloadsDirectory();
+  if (downloadsDirectory) {
+    await FileSystem.deleteAsync(downloadsDirectory, { idempotent: true }).catch(() => undefined);
+  }
+
+  const documentDirectory = FileSystem.documentDirectory;
+  if (!documentDirectory) {
+    return;
+  }
+
+  const entries = await FileSystem.readDirectoryAsync(documentDirectory).catch(() => [] as string[]);
+  await Promise.all(entries
+    .filter((entry) => LEGACY_DOWNLOAD_NAME.test(entry))
+    .map((entry) => FileSystem.deleteAsync(`${documentDirectory}${entry}`, { idempotent: true }).catch(() => undefined)));
+};
 
 const getUploadUrl = (fileUrl: string) => {
   if (/^https?:\/\//i.test(fileUrl)) {
@@ -59,12 +88,15 @@ export const downloadFile = async (
   filename: string,
   accessToken?: string
 ): Promise<void> => {
-  if (!FileSystem.documentDirectory) {
-    throw new Error('Secure document storage is not available on this device.');
+  const downloadsDirectory = getDownloadsDirectory();
+  if (!downloadsDirectory) {
+    throw new Error('Temporary file storage is not available on this device.');
   }
 
+  await FileSystem.makeDirectoryAsync(downloadsDirectory, { intermediates: true }).catch(() => undefined);
+
   const safeFilename = getSafeFileName(filename);
-  const localUri = `${FileSystem.documentDirectory}${Date.now()}_${safeFilename}`;
+  const localUri = `${downloadsDirectory}${Date.now()}_${safeFilename}`;
   let shouldScheduleCleanup = false;
 
   try {
