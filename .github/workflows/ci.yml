@@ -71,6 +71,11 @@ jobs:
         run: npm test
         working-directory: backend
 
+      # This suite uses Jest mocks, so the node test runner above skips it.
+      - name: Run backend Jest suite
+        run: npm run test:jest
+        working-directory: backend
+
   mobile:
     needs: security
     runs-on: ubuntu-latest
@@ -174,7 +179,8 @@ jobs:
 
   frontend:
     needs: security
-    runs-on: ubuntu-latest
+    # Playwright has no Chromium build for ubuntu-latest (26.04) yet.
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository

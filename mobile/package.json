@@ -12,12 +12,17 @@
     "test": "jest"
   },
   "dependencies": {
+    "@expo/metro-runtime": "~55.0.12",
     "@expo/vector-icons": "^15.0.3",
     "@react-native-community/netinfo": "11.5.2",
+    "@react-native-firebase/app": "^27.2.0",
+    "@react-native-firebase/messaging": "^27.2.0",
     "@react-navigation/native": "^7.1.8",
     "@tanstack/react-query": "^5.100.1",
     "axios": "^1.19.0",
+    "decode-uri-component": "file:./vendor/decode-uri-component",
     "expo": "~55.0.30",
+    "expo-build-properties": "~55.0.18",
     "expo-camera": "~55.0.23",
     "expo-constants": "~55.0.17",
     "expo-file-system": "~55.0.26",
@@ -44,9 +49,7 @@
     "react-native-worklets": "0.7.4",
     "socket.io-client": "^4.8.3",
     "tailwindcss": "^3.4.19",
-    "zustand": "^5.0.12",
-    "decode-uri-component": "file:./vendor/decode-uri-component",
-    "@expo/metro-runtime": "~55.0.12"
+    "zustand": "^5.0.12"
   },
   "devDependencies": {
     "@testing-library/react-native": "^13.3.3",
@@ -67,6 +70,7 @@
     }
   },
   "overrides": {
+    "@grpc/grpc-js": "^1.13.6",
     "metro": "0.83.8",
     "metro-config": "0.83.8",
     "metro-transform-worker": "0.83.8",
@@ -79,9 +83,11 @@
     "shell-quote": "1.12.0",
     "socket.io-parser": "4.2.7",
     "uuid": "^14.0.0",
-    "ws": "8.21.0",
+    "ws": "8.23.1",
     "zod": "4.6.7",
-    "decode-uri-component": "$decode-uri-component"
+    "decode-uri-component": "$decode-uri-component",
+    "node-forge": "1.4.4",
+    "cross-spawn": "7.1.2"
   },
   "private": true
 }
