@@ -87,7 +87,10 @@
     "zod": "4.6.7",
     "decode-uri-component": "$decode-uri-component",
     "node-forge": "1.4.4",
-    "cross-spawn": "7.1.2"
+    "cross-spawn": "7.1.2",
+    "glob@>=9.0.0": "14.0.6",
+    "minimatch@>=7.0.0": "11.0.8",
+    "terser": "5.51.3"
   },
   "private": true
 }
