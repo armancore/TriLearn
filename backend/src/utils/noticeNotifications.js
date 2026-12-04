@@ -1,4 +1,5 @@
 const crypto = require('crypto')
+const { Prisma } = require('@prisma/client')
 const prisma = require('./prisma')
 const { createNotifications } = require('./notifications')
 const { inferNoticeLink } = require('./notificationLinks')
@@ -152,32 +153,46 @@ const createNoticeNotifications = async ({
   }
 }
 
+/** @param {{metadata?: unknown}} record */
+const getNoticeMeta = (record) => {
+  const metadata = /** @type {{noticeId?: unknown, noticeRevision?: unknown} | null} */ (record.metadata && typeof record.metadata === 'object' ? record.metadata : null)
+  return typeof metadata?.noticeId === 'string' ? { noticeId: metadata.noticeId, revision: metadata.noticeRevision } : null
+}
+
+/** @param {{metadata?: unknown}[]} records @returns {string[]} */
+const getNoticeIds = (records) => [...new Set(records.map(getNoticeMeta).filter(Boolean).map((meta) => /** @type {{noticeId: string}} */ (meta).noticeId))]
+
 /**
  * Runs just before queued notifications are stored. A notice notification is
  * kept only if its notice still exists, still has the revision the
  * notification was built from, and the recipient is still in its audience.
  * Other notifications pass through unchanged.
+ *
+ * Pass the transaction that will insert the records as client, with lock set:
+ * the notices are then held with a share lock until it commits, so an edit or
+ * deletion cannot land between this check and the insert. It waits for the
+ * insert instead, and the next check sees it.
  * @template {{userId: string, metadata?: unknown}} T
  * @param {T[]} records
+ * @param {{client?: import("@prisma/client").Prisma.TransactionClient, lock?: boolean}} [options]
  * @returns {Promise<T[]>}
  */
-const keepCurrentNoticeRecords = async (records) => {
-  /** @param {T} record */
-  const noticeMeta = (record) => {
-    const metadata = /** @type {{noticeId?: unknown, noticeRevision?: unknown} | null} */ (record.metadata && typeof record.metadata === 'object' ? record.metadata : null)
-    return typeof metadata?.noticeId === 'string' ? { noticeId: metadata.noticeId, revision: metadata.noticeRevision } : null
-  }
-
-  const noticeIds = [...new Set(records.map(noticeMeta).filter(Boolean).map((meta) => /** @type {{noticeId: string}} */ (meta).noticeId))]
+const keepCurrentNoticeRecords = async (records, { client = prisma, lock = false } = {}) => {
+  const noticeMeta = getNoticeMeta
+  const noticeIds = getNoticeIds(records)
   if (!noticeIds.length) return records
+
+  if (lock) {
+    await client.$queryRaw`SELECT "id" FROM "Notice" WHERE "id" IN (${Prisma.join(noticeIds)}) FOR SHARE`
+  }
 
   /** @type {Map<string, {revision: string, eligible: Set<string>}>} */
   const current = new Map()
   for (const noticeId of noticeIds) {
-    const notice = await prisma.notice.findUnique({ where: { id: noticeId } })
+    const notice = await client.notice.findUnique({ where: { id: noticeId } })
     if (!notice) continue
     const userIds = records.filter((record) => noticeMeta(record)?.noticeId === noticeId).map((record) => record.userId)
-    const eligible = await prisma.user.findMany({
+    const eligible = await client.user.findMany({
       where: { AND: [getNoticeRecipientWhere(notice), { id: { in: uniqueUserIds(userIds) } }] },
       select: { id: true }
     })
@@ -193,6 +208,7 @@ const keepCurrentNoticeRecords = async (records) => {
 }
 
 module.exports = {
+  getNoticeIds,
   getNoticeRevision,
   keepCurrentNoticeRecords,
   createNoticeNotifications,

@@ -7,7 +7,7 @@ const { sendMail } = require('../utils/mailer')
 const { sendPushNotification } = require('../utils/fcm')
 const { deleteFile } = require('../utils/fileStorage')
 const { emitNotificationCreated } = require('../utils/realtime')
-const { createNoticeNotifications, keepCurrentNoticeRecords } = require('../utils/noticeNotifications')
+const { createNoticeNotifications, getNoticeIds, keepCurrentNoticeRecords } = require('../utils/noticeNotifications')
 const {
   NOTIFICATION_QUEUE_NAME,
   CREATE_NOTIFICATIONS_JOB,
@@ -168,20 +168,29 @@ const deliverPushNotificationsSafely = async (/** @type {import("@prisma/client"
 }
 
 const createNotificationRecords = async (/** @type {import("@prisma/client").Prisma.NotificationCreateManyInput[]} */ notifications = [], /** @type {string | null} */ requestId = null) => {
-  // A notice may have been edited, narrowed or deleted after this job was
-  // queued: store only what still matches the notice as it is now.
-  const records = await keepCurrentNoticeRecords(normalizeNotificationRecords(notifications))
-  if (!records.length) {
+  const normalized = normalizeNotificationRecords(notifications)
+  if (!normalized.length) {
     return { count: 0 }
   }
 
   // Only rows inserted by this call are announced. A retried job skips the
   // rows it already created, so they are not pushed twice, and rows without a
   // dedupe key are announced like any other.
-  const createdNotifications = await prisma.notification.createManyAndReturn({
-    data: records,
-    skipDuplicates: true
-  })
+  /** @returns {Promise<import("@prisma/client").Notification[]>} */
+  const insert = async (/** @type {import("@prisma/client").Prisma.TransactionClient} */ client, /** @type {typeof normalized} */ records) => (records.length
+    ? client.notification.createManyAndReturn({ data: records, skipDuplicates: true })
+    : [])
+
+  // A notice may have been edited, narrowed or deleted after this job was
+  // queued: store only what still matches the notice as it is now. The check
+  // and the insert share one transaction that holds the notices, so a change
+  // cannot commit between them.
+  const createdNotifications = getNoticeIds(normalized).length
+    ? await prisma.$transaction(async (tx) => insert(tx, await keepCurrentNoticeRecords(normalized, { client: tx, lock: true })))
+    : await insert(prisma, normalized)
+  if (!createdNotifications.length) {
+    return { count: 0 }
+  }
 
   createdNotifications.forEach((notification) => {
     emitNotificationCreated(notification.userId, notification)

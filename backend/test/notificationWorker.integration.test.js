@@ -67,6 +67,7 @@ test('notification worker sends FCM pushes and removes stale device tokens', asy
   const { createNotificationRecords } = loadWithMocks(resolveFromTest('src', 'jobs', 'notificationWorker.js'), {
     '../utils/noticeNotifications': {
       createNoticeNotifications: async () => ({ count: 0 }),
+      getNoticeIds: () => [],
       keepCurrentNoticeRecords: async (records) => records
     },
     '../utils/prisma': {
@@ -419,4 +420,37 @@ test('a queued notice notification is dropped if the notice changed or the recip
   delete notices.n1
   kept = await keepCurrentNoticeRecords([record('u1')])
   assert.equal(kept.length, 0)
+})
+
+test('queued notice notifications are checked and inserted in one transaction that holds the notice', async () => {
+  const steps = []
+  const record = { userId: 'u1', type: 'NOTICE_POSTED', title: 'Exam', message: 'Text', metadata: { noticeId: 'n1', noticeRevision: 'r1' }, dedupeKey: 'notice:n1:u1' }
+  const tx = {
+    $queryRaw: async (strings, ...values) => { steps.push(['lock', strings.join('?'), values]); return [] },
+    notice: { findUnique: async () => { steps.push(['check']); return { id: 'n1', title: 'Exam', content: 'Text', audience: 'ALL', targetDepartment: null, targetSemester: null } } },
+    user: { findMany: async () => [{ id: 'u1' }] },
+    notification: { createManyAndReturn: async ({ data }) => { steps.push(['insert']); return data.map((row, index) => ({ id: `created-${index}`, ...row })) } }
+  }
+  const prismaMock = {
+    $transaction: async (fn) => { steps.push(['begin']); const result = await fn(tx); steps.push(['commit']); return result },
+    notification: { createManyAndReturn: async () => { throw new Error('a notice notification must not be inserted outside the transaction') } },
+    deviceToken: { findMany: async () => [], deleteMany: async () => ({ count: 0 }) }
+  }
+  const noticeNotifications = loadWithMocks(resolveFromTest('src', 'utils', 'noticeNotifications.js'), {
+    './prisma': prismaMock,
+    './notifications': { createNotifications: async () => ({ count: 0 }) }
+  })
+  const revision = noticeNotifications.getNoticeRevision({ title: 'Exam', content: 'Text', audience: 'ALL' })
+  record.metadata.noticeRevision = revision
+
+  const { createNotificationRecords } = loadWithMocks(resolveFromTest('src', 'jobs', 'notificationWorker.js'), {
+    '../utils/noticeNotifications': noticeNotifications,
+    '../utils/prisma': prismaMock,
+    '../utils/realtime': { emitNotificationCreated: () => {} }
+  })
+
+  const result = await createNotificationRecords([record])
+  assert.equal(result.count, 1)
+  assert.deepEqual(steps.map(([step]) => step), ['begin', 'lock', 'check', 'insert', 'commit'])
+  assert.match(steps[1][1], /FOR SHARE/)
 })
