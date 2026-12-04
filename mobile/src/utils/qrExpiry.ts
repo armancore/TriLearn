@@ -5,20 +5,23 @@ export type QrTiming = { expiresAt: number; totalSeconds: number };
 /**
  * When to treat a generated class QR as expired, from the server's reply alone.
  * The minutes field can change while the request is in flight, so it is never
- * used here. The countdown starts from when the request was sent, so it ends
- * no later than the signed expiry even on a slow network, and the signed
- * expiry time caps it in case the server granted less than expected.
+ * used here. The signed expiry is what the server enforces, so the countdown
+ * ends exactly then whenever the reply carries it. Only a reply without one
+ * falls back to the granted minutes, counted from when the request was sent.
  */
 export const getQrTiming = (
   response: Pick<GenerateQrResponse, 'validMinutes' | 'expiresAt'>,
   requestStartedAt: number,
 ): QrTiming | null => {
-  const minutes = Number(response.validMinutes);
-  const candidates: number[] = [];
-  if (Number.isFinite(minutes) && minutes > 0) candidates.push(requestStartedAt + minutes * 60 * 1000);
   const signed = response.expiresAt ? Date.parse(response.expiresAt) : Number.NaN;
-  if (Number.isFinite(signed)) candidates.push(signed);
-  if (candidates.length === 0) return null;
-  const expiresAt = Math.min(...candidates);
+  const minutes = Number(response.validMinutes);
+  let expiresAt: number;
+  if (Number.isFinite(signed)) {
+    expiresAt = signed;
+  } else if (Number.isFinite(minutes) && minutes > 0) {
+    expiresAt = requestStartedAt + minutes * 60 * 1000;
+  } else {
+    return null;
+  }
   return { expiresAt, totalSeconds: Math.max(1, Math.round((expiresAt - requestStartedAt) / 1000)) };
 };
