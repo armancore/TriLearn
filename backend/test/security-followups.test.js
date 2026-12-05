@@ -592,3 +592,32 @@ test('a status change returns the application as written, without its pending re
   assert.equal(responder.result.body.application.status, 'REVIEWED')
   assert.deepEqual(responder.result.body.application.omitted, { pendingRevision: true, pendingRevisionTokenHash: true, pendingRevisionExpiresAt: true })
 })
+
+test('the CSRF check compares the cookie the server sets', async (t) => {
+  process.env.CSRF_SECRET = process.env.CSRF_SECRET || 'test-csrf-secret-with-at-least-32-characters'
+  const { csrfProtection, attachCsrfCookie } = require(src('middleware', 'csrf.middleware.js'))
+  const set = {}
+  const token = attachCsrfCookie({ cookie: (name, value) => { set[name] = value } }, { headers: {}, secure: false, get: () => undefined })
+  const origin = 'http://localhost:5173'
+  const previousFrontendUrl = process.env.FRONTEND_URL
+  process.env.FRONTEND_URL = origin
+  t.after(() => {
+    if (previousFrontendUrl === undefined) delete process.env.FRONTEND_URL
+    else process.env.FRONTEND_URL = previousFrontendUrl
+  })
+  const send = (submitted) => {
+    let status = 200
+    let passed = false
+    csrfProtection(
+      { method: 'POST', headers: { origin, cookie: 'x=1' }, cookies: { ...set }, originalUrl: '/api/v1/tasks', get: (name) => (name.toLowerCase() === 'x-csrf-token' ? submitted : undefined) },
+      { status: (code) => { status = code; return { json: () => {} } } },
+      () => { passed = true }
+    )
+    return { status, passed }
+  }
+
+  // The cookie name the middleware reads is the one attachCsrfCookie writes.
+  assert.deepEqual(Object.keys(set), ['csrfToken'])
+  assert.equal(send(token).passed, true)
+  assert.equal(send('forged.token').status, 403)
+})
