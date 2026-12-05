@@ -1,4 +1,33 @@
 const { PDFDocument, PDFName } = require('pdf-lib')
+// Every pdf-lib decoder (Flate, LZW, ASCII85, ...) grows its output through
+// this one method, so it is where decoded bytes can be counted.
+const DecodeStream = require('pdf-lib/cjs/core/streams/DecodeStream').default
+/** @type {{ ensureBuffer: (requested: number) => Uint8Array }} */
+const decodeStreamPrototype = /** @type {any} */ (DecodeStream.prototype)
+
+// Decoded bytes allowed for one PDF. A few kilobytes of compressed data can
+// decode to gigabytes, held in buffers that a worker's heap limit does not
+// cover, so the decoders themselves stop at this budget.
+const getMaxDecodedBytes = () => Number.parseInt(process.env.PDF_MAX_DECODED_BYTES || '', 10) || 64 * 1024 * 1024
+
+/** @type {{ used: number, limit: number, exceeded: boolean } | null} */
+let decodeBudget = null
+const counted = new WeakMap()
+const ensureBuffer = decodeStreamPrototype.ensureBuffer
+decodeStreamPrototype.ensureBuffer = function ensureBufferWithinBudget (/** @type {number} */ requested) {
+  if (decodeBudget) {
+    const previous = counted.get(this) || 0
+    if (requested > previous) {
+      decodeBudget.used += requested - previous
+      counted.set(this, requested)
+      if (decodeBudget.used > decodeBudget.limit) {
+        decodeBudget.exceeded = true
+        throw new Error('PDF expands to more data than uploads may contain')
+      }
+    }
+  }
+  return ensureBuffer.call(this, requested)
+}
 
 // Removes JavaScript, actions, embedded files and XFA from an uploaded PDF.
 // It is loaded by the PDF worker, so it must stay free of app dependencies.
@@ -213,6 +242,21 @@ const sanitizePdfActiveContent = async (/** @type {PDFDocument} */ pdfDoc) => {
  * @param {Uint8Array} buffer
  * @returns {Promise<Buffer | null>}
  */
-const sanitizePdfBuffer = async (buffer) => sanitizePdfActiveContent(await PDFDocument.load(buffer))
+const sanitizePdfBuffer = async (buffer) => {
+  const budget = { used: 0, limit: getMaxDecodedBytes(), exceeded: false }
+  decodeBudget = budget
+  try {
+    const result = await sanitizePdfActiveContent(await PDFDocument.load(buffer))
+    // pdf-lib skips an object it fails to decode, so the budget is checked
+    // here too: a PDF that hit it is refused even if loading carried on.
+    if (budget.exceeded) throw new Error('PDF expands to more data than uploads may contain')
+    return result
+  } catch (error) {
+    if (budget.exceeded) throw new Error('PDF expands to more data than uploads may contain')
+    throw error
+  } finally {
+    decodeBudget = null
+  }
+}
 
 module.exports = { sanitizePdfActiveContent, sanitizePdfBuffer }

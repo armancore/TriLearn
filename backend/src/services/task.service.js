@@ -67,23 +67,27 @@ const createTask = async (/** @type {ReturnType<typeof import('../utils/controll
     return result.withStatus(access.error.status, { message: access.error.message })
   }
 
-  const task = await prisma.task.create({
-    data: {
-      title: sanitizePlainText(title),
-      description: sanitizePlainText(description),
-      questionPdfUrl,
-      subjectId,
-      instructorId: access.instructorId,
-      dueDate: new Date(dueDate)
-    },
-    include: {
-      subject: { select: { name: true, code: true } },
-      instructor: { include: { user: { select: { name: true } } } },
-      _count: { select: { submissions: true } }
-    }
+  // The record and its file's link to it are stored together, so a failed
+  // link cannot leave a record pointing at an upload that gets removed.
+  const task = await prisma.$transaction(async (tx) => {
+    const saved = await tx.task.create({
+      data: {
+        title: sanitizePlainText(title),
+        description: sanitizePlainText(description),
+        questionPdfUrl,
+        subjectId,
+        instructorId: access.instructorId,
+        dueDate: new Date(dueDate)
+      },
+      include: {
+        subject: { select: { name: true, code: true } },
+        instructor: { include: { user: { select: { name: true } } } },
+        _count: { select: { submissions: true } }
+      }
+    })
+    await attachUploadedFileToEntity(context.file, 'TASK', saved.id, tx)
+    return saved
   })
-
-  await attachUploadedFileToEntity(context.file, 'TASK', task.id)
 
   result.withStatus(201, {
     message: 'Task created successfully!',

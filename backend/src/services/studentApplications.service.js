@@ -59,10 +59,10 @@ const buildStudentIdPrefix = (/** @type {{code?: string, name?: string} | null} 
   return `${code}-${date.getFullYear()}`
 }
 
-const generateStudentId = async (/** @type {{code?: string, name?: string} | null} */ department) => {
+const generateStudentId = async (/** @type {{code?: string, name?: string} | null} */ department, /** @type {import('@prisma/client').Prisma.TransactionClient} */ client = prisma) => {
   const prefix = buildStudentIdPrefix(department)
   const prefixWithSeparator = `${prefix}-`
-  const existingStudents = await prisma.student.findMany({
+  const existingStudents = await client.student.findMany({
     where: {
       rollNumber: {
         startsWith: prefixWithSeparator
@@ -249,23 +249,25 @@ const updateStudentApplicationStatus = async (context, result = createServiceRes
     return result.withStatus(409, { message: 'A converted application cannot be moved back to review' })
   }
 
-  // The department and state are checked again by the write itself.
-  const claim = await prisma.studentApplication.updateMany({
-    where: { id, status: { not: 'CONVERTED' }, ...applicationScopeWhere(coordinatorDepartments) },
-    data: {
-      status,
-      reviewedAt: new Date(),
-      reviewedBy: context.user.id
+  // The department and state are checked again by the write itself, and the
+  // response is the row that write returned, not a later read.
+  let application
+  try {
+    application = await prisma.studentApplication.update({
+      where: { id, status: { not: 'CONVERTED' }, ...applicationScopeWhere(coordinatorDepartments) },
+      data: {
+        status,
+        reviewedAt: new Date(),
+        reviewedBy: context.user.id
+      },
+      omit: APPLICATION_RESPONSE_OMIT
+    })
+  } catch (error) {
+    if (errorInfo(error).code === 'P2025') {
+      return result.withStatus(409, { message: 'This application changed while it was being updated. Reload it and try again.' })
     }
-  })
-  if (claim.count !== 1) {
-    return result.withStatus(409, { message: 'This application changed while it was being updated. Reload it and try again.' })
+    throw error
   }
-
-  const application = await prisma.studentApplication.findUnique({
-    where: { id },
-    omit: APPLICATION_RESPONSE_OMIT
-  })
 
   result.ok({
     message: 'Application status updated successfully!',
@@ -443,7 +445,11 @@ const createStudentFromApplication = async (context, result = createServiceRespo
   // The account, the application's link to it and the subject enrollments are
   // stored together. If any step fails nothing is kept, so the conversion can
   // simply be tried again instead of being blocked by a half-made account.
-  const convert = (/** @type {string} */ normalizedStudentId) => prisma.$transaction(async (tx) => {
+  const convert = () => prisma.$transaction(async (tx) => {
+    // Conversions into the same department and year take this lock in turn
+    // until they commit, so each one reads the roll numbers the last one saved.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${buildStudentIdPrefix(validDepartment)}))`
+    const normalizedStudentId = await generateStudentId(validDepartment, tx)
     const createdUser = await tx.user.create({
       data: {
         name: sanitizePlainText(application.fullName),
@@ -518,11 +524,12 @@ const createStudentFromApplication = async (context, result = createServiceRespo
 
   /** @type {Awaited<ReturnType<typeof convert>> | null} */
   let user = null
-  // Two conversions in one department can pick the same next roll number. The
-  // unique index stops the second; it then takes the next free number.
+  // The lock above keeps conversions apart. A roll number taken some other way
+  // (a student added by hand) is still refused by the unique index, and the
+  // conversion then takes the next free number.
   for (let attempt = 1; !user; attempt += 1) {
     try {
-      user = await convert(await generateStudentId(validDepartment))
+      user = await convert()
     } catch (error) {
       if (error instanceof ApplicationChangedError) {
         return result.withStatus(409, { message: 'This application changed while the account was being created. Reload it and try again.' })

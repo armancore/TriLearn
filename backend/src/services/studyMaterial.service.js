@@ -68,20 +68,25 @@ const createMaterial = async (context, result = createServiceResponder()) => {
   const sanitizedTitle = sanitizePlainText(title)
   const sanitizedDescription = sanitizePlainText(description)
 
-  const material = await prisma.studyMaterial.create({
-    data: {
-      title: sanitizedTitle,
-      description: sanitizedDescription,
-      fileUrl: finalFileUrl,
-      subjectId,
-      instructorId: access.instructorId
-    },
-    include: {
-      subject: { select: { name: true, code: true } },
-      instructor: { include: { user: { select: { name: true } } } }
-    }
+  // The record and its file's link to it are stored together, so a failed
+  // link cannot leave a record pointing at an upload that gets removed.
+  const material = await prisma.$transaction(async (tx) => {
+    const saved = await tx.studyMaterial.create({
+      data: {
+        title: sanitizedTitle,
+        description: sanitizedDescription,
+        fileUrl: finalFileUrl,
+        subjectId,
+        instructorId: access.instructorId
+      },
+      include: {
+        subject: { select: { name: true, code: true } },
+        instructor: { include: { user: { select: { name: true } } } }
+      }
+    })
+    await attachUploadedFileToEntity(context.file, 'STUDY_MATERIAL', saved.id, tx)
+    return saved
   })
-  await attachUploadedFileToEntity(context.file, 'STUDY_MATERIAL', material.id)
 
   result.withStatus(201, {
     message: 'Study material uploaded successfully!',

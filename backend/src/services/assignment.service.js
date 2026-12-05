@@ -185,23 +185,28 @@ const createAssignment = async (context, result = createServiceResponder()) => {
   const sanitizedTitle = sanitizePlainText(title)
   const sanitizedDescription = sanitizePlainText(description)
 
-  const assignment = await prisma.assignment.create({
-    data: {
-      title: sanitizedTitle,
-      description: sanitizedDescription,
-      questionPdfUrl,
-      subjectId,
-      instructorId: access.instructorId,
-      dueDate: parsedDueDate,
-      extendedDueDate: parsedExtendedDueDate,
-      totalMarks: parsedTotalMarks
-    },
-    include: {
-      subject: { select: { name: true, code: true, department: true } },
-      instructor: { include: { user: { select: { name: true } } } }
-    }
+  // The record and its file's link to it are stored together, so a failed
+  // link cannot leave a record pointing at an upload that gets removed.
+  const assignment = await prisma.$transaction(async (tx) => {
+    const saved = await tx.assignment.create({
+      data: {
+        title: sanitizedTitle,
+        description: sanitizedDescription,
+        questionPdfUrl,
+        subjectId,
+        instructorId: access.instructorId,
+        dueDate: parsedDueDate,
+        extendedDueDate: parsedExtendedDueDate,
+        totalMarks: parsedTotalMarks
+      },
+      include: {
+        subject: { select: { name: true, code: true, department: true } },
+        instructor: { include: { user: { select: { name: true } } } }
+      }
+    })
+    await attachUploadedFileToEntity(context.file, 'ASSIGNMENT', saved.id, tx)
+    return saved
   })
-  await attachUploadedFileToEntity(context.file, 'ASSIGNMENT', assignment.id)
 
   result.withStatus(201, {
     message: 'Assignment created successfully!',

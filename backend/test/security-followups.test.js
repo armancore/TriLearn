@@ -405,7 +405,7 @@ test('a converted application cannot be moved back to review', async () => {
     '../utils/prisma': {
       studentApplication: {
         findUnique: async () => ({ id: 'application-1', status: 'CONVERTED', preferredDepartment: 'BCA' }),
-        updateMany: async (payload) => { writes.push(payload); return { count: 1 } }
+        update: async (payload) => { writes.push(payload); return {} }
       }
     }
   })
@@ -424,7 +424,10 @@ test('a coordinator cannot update an application that moved out of their departm
       studentApplication: {
         findUnique: async () => ({ id: 'application-1', status: 'PENDING', preferredDepartment: 'BCA' }),
         // The write sees the application after it moved to another department.
-        updateMany: async (payload) => { writes.push(payload); return { count: 0 } }
+        update: async (payload) => {
+          writes.push(payload)
+          throw Object.assign(new Error('No record was found for an update.'), { code: 'P2025' })
+        }
       }
     }
   })
@@ -459,6 +462,7 @@ const loadConversionService = ({ applicationWrites = 1, failFirstCreateWithDupli
   const createdRollNumbers = []
   const sentMail = []
   const takenRollNumbers = []
+  const locks = []
   const prisma = {
     studentApplication: {
       findUnique: async () => ({
@@ -486,7 +490,8 @@ const loadConversionService = ({ applicationWrites = 1, failFirstCreateWithDupli
         return { id: 'student-user', name: 'Applicant', email: data.email, role: 'STUDENT', student: { id: 'student-1', rollNumber, semester: 1, department: 'BCA' } }
       }
     },
-    student: { findMany: async () => takenRollNumbers.map((rollNumber) => ({ rollNumber })) }
+    student: { findMany: async () => takenRollNumbers.map((rollNumber) => ({ rollNumber })) },
+    $executeRaw: async (strings, ...values) => { locks.push({ sql: strings.join('?'), values }); return 1 }
   }
   prisma.$transaction = async (fn) => fn(prisma)
   const service = loadWithMocks(src('services', 'studentApplications.service.js'), {
@@ -501,7 +506,7 @@ const loadConversionService = ({ applicationWrites = 1, failFirstCreateWithDupli
     '../utils/audit': { recordAuditLog: async () => {} },
     '../utils/mailer': { sendMail: async (mail) => { sentMail.push(mail) } }
   })
-  return { ...service, createdRollNumbers, sentMail }
+  return { ...service, createdRollNumbers, sentMail, locks }
 }
 
 const conversionContext = {
@@ -509,6 +514,17 @@ const conversionContext = {
   params: { id: 'application-1' },
   body: { department: 'BCA', semester: 1, section: 'A' }
 }
+
+test('conversions into one department take a lock before reading the next roll number', async () => {
+  const { createStudentFromApplication, locks } = loadConversionService()
+  const responder = createResponder()
+
+  await createStudentFromApplication(conversionContext, responder)
+
+  assert.equal(responder.result.statusCode, 201)
+  assert.match(locks[0].sql, /pg_advisory_xact_lock\(hashtext\(\?\)\)/)
+  assert.match(locks[0].values[0], /^BCA-\d{4}$/)
+})
 
 test('a conversion that loses a roll number to another conversion takes the next one', async () => {
   const { createStudentFromApplication, createdRollNumbers } = loadConversionService({ failFirstCreateWithDuplicateRollNumber: true })
@@ -529,4 +545,23 @@ test('a conversion is abandoned when the application changed after it was read',
 
   assert.equal(responder.result.statusCode, 409)
   assert.equal(sentMail.length, 0)
+})
+
+test('a status change returns the application as written, without its pending revision', async () => {
+  const { updateStudentApplicationStatus } = loadWithMocks(src('services', 'studentApplications.service.js'), {
+    '../utils/prisma': {
+      studentApplication: {
+        findUnique: async () => ({ id: 'application-1', status: 'PENDING', preferredDepartment: 'BCA' }),
+        update: async ({ omit }) => ({ id: 'application-1', status: 'REVIEWED', omitted: omit }),
+        findFirst: async () => { throw new Error('the response must not come from a second read') }
+      }
+    }
+  })
+  const responder = createResponder()
+
+  await updateStudentApplicationStatus({ user: { id: 'admin', role: 'ADMIN' }, params: { id: 'application-1' }, body: { status: 'REVIEWED' } }, responder)
+
+  assert.equal(responder.result.statusCode, 200)
+  assert.equal(responder.result.body.application.status, 'REVIEWED')
+  assert.deepEqual(responder.result.body.application.omitted, { pendingRevision: true, pendingRevisionTokenHash: true, pendingRevisionExpiresAt: true })
 })

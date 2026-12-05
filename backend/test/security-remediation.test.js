@@ -73,7 +73,7 @@ test('material create/delete and both list routes use the parent subject departm
   let department = 'Foreign'
   let writes = 0
   const queries = []
-  const svc = load('studyMaterial.service', {
+  const materialPrisma = {
     subject: { findUnique: async () => ({ department, instructorId: 'teacher' }) },
     studyMaterial: {
       findUnique: async () => ({ id: 'material', subject: { department } }),
@@ -81,7 +81,9 @@ test('material create/delete and both list routes use the parent subject departm
       delete: async () => { writes++ },
       findMany: async ({ where }) => { queries.push(where); return [] }, count: async () => 0
     }
-  })
+  }
+  materialPrisma.$transaction = async (fn) => fn(materialPrisma)
+  const svc = load('studyMaterial.service', materialPrisma)
   const context = { ...coordinator, body: { subjectId: 'subject', title: 'Title', description: 'Description' }, params: { id: 'material', subjectId: 'subject' } }
   assert.equal((await call(svc.createMaterial, context)).statusCode, 403)
   assert.equal((await call(svc.deleteMaterial, context)).statusCode, 403)

@@ -198,12 +198,17 @@ const uploadAvatar = async (context, result = createServiceResponder()) => {
       select: { avatar: true }
     })
 
-    const user = await prisma.user.update({
-      where: { id: context.user.id },
-      data: { avatar: nextAvatarUrl },
-      select: getProfileSelect()
+    // The record and its file's link to it are stored together, so a failed
+    // link cannot leave a record pointing at an upload that gets removed.
+    const user = await prisma.$transaction(async (tx) => {
+      const saved = await tx.user.update({
+        where: { id: context.user.id },
+        data: { avatar: nextAvatarUrl },
+        select: getProfileSelect()
+      })
+      await attachUploadedFileToEntity(context.file, 'USER_AVATAR', saved.id, tx)
+      return saved
     })
-    await attachUploadedFileToEntity(context.file, 'USER_AVATAR', user.id)
 
     if (existingUser?.avatar && existingUser.avatar !== nextAvatarUrl) {
       await removeUploadedFile(existingUser.avatar)

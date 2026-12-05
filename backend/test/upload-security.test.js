@@ -1671,3 +1671,23 @@ test('the PDF checker returns the sanitized document from its worker', async () 
   assert.ok(Buffer.isBuffer(sanitized))
   assert.doesNotMatch(sanitized.toString('latin1'), /\/JavaScript/)
 })
+
+test('a PDF that decompresses past the decoded-byte limit is refused', async () => {
+  const previous = process.env.PDF_MAX_DECODED_BYTES
+  process.env.PDF_MAX_DECODED_BYTES = String(5 * 1024 * 1024)
+  try {
+    const { PDFString } = require('pdf-lib')
+    const sourcePdf = await PDFDocument.create()
+    sourcePdf.addPage()
+    // 20 MB of text in an object stream compresses to about 20 KB.
+    sourcePdf.catalog.set(PDFName.of('Filler'), sourcePdf.context.register(PDFString.of('A'.repeat(20 * 1024 * 1024))))
+    const bomb = Buffer.from(await sourcePdf.save({ useObjectStreams: true }))
+    assert.ok(bomb.length < 100 * 1024)
+
+    const { sanitizePdfInIsolation } = require(resolveFromTest('src', 'utils', 'pdfSanitizerRunner.js'))
+    await assert.rejects(sanitizePdfInIsolation(bomb), /expands to more data/)
+  } finally {
+    if (previous === undefined) delete process.env.PDF_MAX_DECODED_BYTES
+    else process.env.PDF_MAX_DECODED_BYTES = previous
+  }
+})
