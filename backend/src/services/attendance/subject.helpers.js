@@ -69,7 +69,14 @@ const getSubjectStudents = async (subject, filters = {}) => {
         }
       }
     },
-    include: {
+    // Teaching fields only: these lists never carry private profile details.
+    select: {
+      id: true,
+      userId: true,
+      rollNumber: true,
+      semester: true,
+      section: true,
+      department: true,
       user: {
         select: {
           name: true,

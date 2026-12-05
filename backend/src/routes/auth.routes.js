@@ -4,6 +4,7 @@ const authController = require('../controllers/auth.controller')
 const {
   register,
   submitStudentIntake,
+  confirmStudentIntake,
   login,
   refresh,
   refreshMobile,
@@ -47,6 +48,7 @@ router.get('/csrf', (req, res) => {
 })
 router.post('/register', authLimiter, validate(schemas.auth.register), register)
 router.post('/student-intake', authLimiter, validate(schemas.auth.studentIntake), submitStudentIntake)
+router.post('/student-intake/confirm', authLimiter, validate(schemas.auth.confirmStudentIntake), confirmStudentIntake)
 /**
  * @openapi
  * /api/v1/auth/login:

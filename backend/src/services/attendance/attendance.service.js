@@ -1,4 +1,5 @@
 const { createServiceResponder } = require('../../utils/serviceResult')
+const { teachingStudentSelect } = require('../../utils/studentSelect')
 const { getPagination } = require('../../utils/pagination')
 const PDFDocument = require('pdfkit')
 const {
@@ -121,7 +122,7 @@ const getAttendanceBySubject = async (context, result = createServiceResponder()
     prisma.attendance.findMany({
       where: filters,
       include: {
-        student: { include: { user: { select: { name: true, email: true } } } },
+        student: { select: teachingStudentSelect },
         subject: { select: { name: true, code: true } }
       },
       orderBy: [{ date: 'desc' }, { student: { rollNumber: 'asc' } }],
@@ -479,7 +480,7 @@ const getMonthlyAttendanceReport = async (context, result = createServiceRespond
     getSubjectStudents(access.subject),
     prisma.attendance.findMany({
       where: { subjectId, date: { gte: monthRange.start, lt: monthRange.end } },
-      include: { student: { include: { user: { select: { name: true, email: true } } } } },
+      include: { student: { select: teachingStudentSelect } },
       orderBy: [{ date: 'asc' }, { student: { rollNumber: 'asc' } }]
     })
   ])

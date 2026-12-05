@@ -146,7 +146,8 @@ const authControllerMocks = (overrides = {}) => ({
     }
   },
   '../utils/emailTemplates': {
-    passwordResetTemplate: () => ({ subject: 'Reset', html: '<p>Reset</p>', text: 'Reset' })
+    passwordResetTemplate: () => ({ subject: 'Reset', html: '<p>Reset</p>', text: 'Reset' }),
+    applicationRevisionTemplate: ({ confirmUrl }) => ({ subject: 'Confirm', html: confirmUrl, text: confirmUrl })
   },
   'qrcode': {
     toDataURL: async () => 'data:image/png;base64,qr'
@@ -1430,7 +1431,7 @@ test('submitStudentIntake creates an application when the matching user is soft 
     '../utils/prisma': {
       studentApplication: {
         findUnique: async () => null,
-        upsert: async (payload) => {
+        create: async (payload) => {
           upsertCalls.push(payload)
           return payload
         }
@@ -1468,8 +1469,8 @@ test('submitStudentIntake creates an application when the matching user is soft 
 
   assert.equal(res.statusCode, 200)
   assert.equal(upsertCalls.length, 1)
-  assert.equal(upsertCalls[0].create.email, 'student@example.com')
-  assert.equal(upsertCalls[0].create.preferredDepartment, 'BCA')
+  assert.equal(upsertCalls[0].data.email, 'student@example.com')
+  assert.equal(upsertCalls[0].data.preferredDepartment, 'BCA')
 })
 
 test('logout does not run token revocation when no refresh token is provided', async () => {
@@ -1800,6 +1801,8 @@ test('refresh revokes all active sessions when a rotated refresh token is replay
           id: 'session-1',
           userId: 'user-1',
           revokedAt: new Date('2026-04-14T09:00:00.000Z'),
+          rotatedAt: new Date('2026-04-14T09:00:00.000Z'),
+          reuseDetectedAt: null,
           expiresAt: new Date('2026-04-20T09:00:00.000Z'),
           user: {
             id: 'user-1',
@@ -1810,7 +1813,7 @@ test('refresh revokes all active sessions when a rotated refresh token is replay
         findMany: async () => [{ id: 'session-2', familyId: 'family-2' }, { id: 'session-3', familyId: null }],
         updateMany: async (payload) => {
           updateManyCalls.push(payload)
-          return { count: 2 }
+          return { count: payload.where.reuseDetectedAt === null ? 1 : 2 }
         }
       }
     },
@@ -1859,8 +1862,10 @@ test('refresh revokes all active sessions when a rotated refresh token is replay
 
   assert.equal(res.statusCode, 401)
   assert.deepEqual(res.body, { message: 'Refresh token is invalid or expired' })
-  assert.equal(updateManyCalls.length, 1)
-  assert.deepEqual(updateManyCalls[0].where, {
+  assert.equal(updateManyCalls.length, 2)
+  // The replay is claimed once, then every active session is revoked.
+  assert.deepEqual(updateManyCalls[0].where, { id: 'session-1', reuseDetectedAt: null })
+  assert.deepEqual(updateManyCalls[1].where, {
     userId: 'user-1',
     revokedAt: null
   })
@@ -1885,6 +1890,81 @@ test('refresh revokes all active sessions when a rotated refresh token is replay
   ])
   assert.equal(res.cookies[0][0], 'clearCookie')
   assert.equal(res.cookies[0][1], 'refreshToken')
+})
+
+const loadRefreshWithStoredToken = (storedToken, { claimCount = 1 } = {}) => {
+  const calls = { userUpdates: [], updateMany: [], revocations: [] }
+  const { refresh } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+    '../utils/prisma': {
+      user: {
+        update: async (payload) => { calls.userUpdates.push(payload); return {} }
+      },
+      refreshToken: {
+        findUnique: async () => ({
+          id: 'session-1',
+          userId: 'user-1',
+          expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+          user: { id: 'user-1', role: 'STUDENT', isActive: true },
+          ...storedToken
+        }),
+        findMany: async () => [{ id: 'session-2', familyId: 'family-2' }],
+        updateMany: async (payload) => {
+          calls.updateMany.push(payload)
+          return { count: payload.where.reuseDetectedAt === null ? claimCount : 1 }
+        }
+      }
+    },
+    '../utils/accessTokenRevocation': {
+      revokeAccessTokenFromRequest: async () => true,
+      revokeAllAccessTokensForUser: async (userId) => { calls.revocations.push(['user', userId]); return 1 },
+      revokeSessions: async (ids) => { calls.revocations.push(['sessions', ids]); return ids.length },
+      getRequestSessionId: () => null,
+      trackAccessToken: async () => true
+    },
+    '../utils/audit': { recordAuditLog: async () => {} },
+    '../utils/token': {
+      signAccessToken: () => 'access-token',
+      signRefreshToken: () => 'new-refresh-token',
+      verifyRefreshToken: () => ({ id: 'user-1', role: 'STUDENT' }),
+      hashToken: () => 'replayed-hash',
+      getRefreshTokenExpiry: () => new Date(),
+      getCookieSecurity: () => false,
+      getRefreshCookieOptions: () => ({ path: '/api/v1/auth', httpOnly: true }),
+      getAccessCookieOptions: () => ({ path: '/api/v1', httpOnly: true }),
+      ACCESS_TOKEN_COOKIE_NAME: 'accessToken'
+    }
+  }))
+  return { refresh, calls }
+}
+
+test('refresh contains a replayed rotated token only once', async () => {
+  // The replay was already contained: presenting the token again must not end
+  // the sessions the user started since.
+  const { refresh, calls } = loadRefreshWithStoredToken({
+    revokedAt: new Date(),
+    rotatedAt: new Date(),
+    reuseDetectedAt: new Date()
+  }, { claimCount: 0 })
+  const res = createResponse()
+
+  await refresh({ cookies: { refreshToken: 'stolen-refresh-token' }, ip: '203.0.113.10', get: () => undefined }, res)
+
+  assert.equal(res.statusCode, 401)
+  assert.equal(calls.updateMany.length, 1)
+  assert.equal(calls.userUpdates.length, 0)
+  assert.deepEqual(calls.revocations, [])
+})
+
+test('refresh refuses a token revoked by logout without ending other sessions', async () => {
+  const { refresh, calls } = loadRefreshWithStoredToken({ revokedAt: new Date(), rotatedAt: null, reuseDetectedAt: null })
+  const res = createResponse()
+
+  await refresh({ cookies: { refreshToken: 'old-refresh-token' }, ip: '203.0.113.10', get: () => undefined }, res)
+
+  assert.equal(res.statusCode, 401)
+  assert.equal(calls.updateMany.length, 0)
+  assert.equal(calls.userUpdates.length, 0)
+  assert.deepEqual(calls.revocations, [])
 })
 
 test('refresh rejects mobile-marked requests on the web cookie endpoint', async () => {
@@ -4293,7 +4373,7 @@ test('submitStudentIntake upserts the application payload and returns success', 
     '../utils/prisma': {
       studentApplication: {
         findUnique: async () => null,
-        upsert: async (payload) => {
+        create: async (payload) => {
           upsertCalls.push(payload)
           return payload
         }
@@ -4330,19 +4410,21 @@ test('submitStudentIntake upserts the application payload and returns success', 
   assert.equal(res.statusCode, 200)
   assert.equal(res.body.message, 'If this email is eligible, you will receive further instructions.')
   assert.equal(upsertCalls.length, 1)
-  assert.equal(upsertCalls[0].where.email, 'arman@example.com')
-  assert.equal(upsertCalls[0].create.preferredDepartment, 'BCA')
+  assert.equal(upsertCalls[0].data.email, 'arman@example.com')
+  assert.equal(upsertCalls[0].data.preferredDepartment, 'BCA')
 })
 
-test('submitStudentIntake allows resubmission when a prior application was reviewed', async () => {
+test('submitStudentIntake holds a resubmission over a reviewed application until the email owner confirms it', async () => {
   process.env.QR_SIGNING_SECRET = 'test-qr-secret'
+  process.env.FRONTEND_URL = 'https://app.example.com'
 
   const upsertCalls = []
+  const sentMail = []
   const { submitStudentIntake } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
     '../utils/prisma': {
       studentApplication: {
-        findUnique: async () => ({ id: 'application-1', status: 'REVIEWED' }),
-        upsert: async (payload) => {
+        findUnique: async () => ({ id: 'application-1', status: 'REVIEWED', fullName: 'Original Name' }),
+        update: async (payload) => {
           upsertCalls.push(payload)
           return payload
         }
@@ -4350,6 +4432,9 @@ test('submitStudentIntake allows resubmission when a prior application was revie
       user: {
         findUnique: async () => null
       }
+    },
+    '../utils/mailer': {
+      sendMail: async (message) => { sentMail.push(message) }
     }
   }))
 
@@ -4377,10 +4462,15 @@ test('submitStudentIntake allows resubmission when a prior application was revie
   await submitStudentIntake(req, res)
 
   assert.equal(res.statusCode, 200)
+  assert.equal(res.body.message, 'If this email is eligible, you will receive further instructions.')
   assert.equal(upsertCalls.length, 1)
-  assert.equal(upsertCalls[0].update.status, 'PENDING')
-  assert.equal(upsertCalls[0].update.reviewedAt, null)
-  assert.equal(upsertCalls[0].update.reviewedBy, null)
+  // Only the pending revision is stored: the reviewed record, its status and
+  // its reviewer stay as they are.
+  assert.deepEqual(Object.keys(upsertCalls[0].data).sort(), ['pendingRevision', 'pendingRevisionExpiresAt', 'pendingRevisionTokenHash'])
+  assert.equal(upsertCalls[0].data.pendingRevision.fullName, 'Arman Dev')
+  assert.equal(sentMail.length, 1)
+  assert.equal(sentMail[0].to, 'arman@example.com')
+  assert.match(sentMail[0].text, /^https:\/\/app\.example\.com\/student-intake\/confirm\?token=[0-9a-f]{64}$/)
 })
 
 test('submitStudentIntake returns a generic response for duplicate pending applications', async () => {
@@ -6542,7 +6632,7 @@ test('submitStudentIntake sanitizes profile fields before persisting the applica
     '../utils/prisma': {
       studentApplication: {
         findUnique: async () => null,
-        upsert: async (payload) => {
+        create: async (payload) => {
           upsertCalls.push(payload)
           return payload
         }
@@ -6578,7 +6668,7 @@ test('submitStudentIntake sanitizes profile fields before persisting the applica
 
   assert.equal(res.statusCode, 200)
   assert.equal(upsertCalls.length, 1)
-  const { dateOfBirth, ...createPayload } = upsertCalls[0].create
+  const { dateOfBirth, ...createPayload } = upsertCalls[0].data
   assert.ok(dateOfBirth instanceof Date)
   assert.equal(dateOfBirth.toISOString(), '2005-01-01T00:00:00.000Z')
   assert.deepEqual(createPayload, {

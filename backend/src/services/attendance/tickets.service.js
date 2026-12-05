@@ -1,4 +1,5 @@
 const { createServiceResponder } = require('../../utils/serviceResult')
+const { teachingStudentSelect } = require('../../utils/studentSelect')
 const {
   prisma,
   hasAbsenceTicketDelegate,
@@ -117,7 +118,9 @@ const getAbsenceTicketsForStaff = async (context, result = createServiceResponde
   const where = {}
   if (context.user.role === 'INSTRUCTOR') {
     if (!context.instructor) return result.withStatus(403, { message: 'Instructor profile not found' })
-    where.attendance = { instructorId: context.instructor.id }
+    // The subject's current instructor reviews its tickets, not whoever
+    // recorded the attendance before the subject was reassigned.
+    where.attendance = { subject: { instructorId: context.instructor.id } }
   }
 
   if (context.user.role === 'COORDINATOR') {
@@ -129,7 +132,7 @@ const getAbsenceTicketsForStaff = async (context, result = createServiceResponde
     prisma.absenceTicket.findMany({
       where,
       include: {
-        student: { include: { user: { select: { name: true, email: true } } } },
+        student: { select: teachingStudentSelect },
         attendance: { include: { subject: { select: { id: true, name: true, code: true } } } }
       },
       orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
@@ -157,12 +160,12 @@ const reviewAbsenceTicket = async (context, result = createServiceResponder()) =
   const existing = await prisma.absenceTicket.findUnique({
     where: { id },
     include: {
-      attendance: { include: { student: true } }
+      attendance: { include: { student: true, subject: { select: { instructorId: true } } } }
     }
   })
 
   if (!existing) return result.withStatus(404, { message: 'Absence ticket not found' })
-  if (context.user.role === 'INSTRUCTOR' && existing.attendance.instructorId !== context.instructor?.id) {
+  if (context.user.role === 'INSTRUCTOR' && (!context.instructor?.id || existing.attendance.subject?.instructorId !== context.instructor.id)) {
     return result.withStatus(403, { message: 'You can only review tickets for your own classes' })
   }
   if (context.user.role === 'COORDINATOR' && existing.attendance.student.department !== context.coordinator?.department) {

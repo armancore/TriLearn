@@ -104,6 +104,19 @@ describe('openAuthenticatedUpload', () => {
 
     expect(mockDownloadAsync.mock.calls[0]?.[1]).toMatch(/^file:\/\/cache\/trilearn-downloads\/\d+_week-1\.pdf$/);
   });
+
+  it('discards a download that finishes after its session ended', async () => {
+    mockDownloadAsync.mockImplementationOnce(async (_url, fileUri) => {
+      // The user signs out while the file is still downloading.
+      useAuthStore.getState().logout();
+      return { status: 200, uri: fileUri };
+    });
+
+    await expect(openAuthenticatedUpload('/api/v1/uploads/report.pdf')).rejects.toThrow('signed out');
+
+    expect(mockShareAsync).not.toHaveBeenCalled();
+    expect(mockDeleteAsync).toHaveBeenCalledWith(mockDownloadAsync.mock.calls[0]?.[1], { idempotent: true });
+  });
 });
 
 describe('clearDownloadedFiles', () => {

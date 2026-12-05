@@ -605,6 +605,18 @@ api.interceptors.request.use(async (config) => {
   return config
 })
 
+/**
+ * True when a failed refresh means the session is over: the server refused it,
+ * or this tab signed out meanwhile. A network error, a timeout, a busy server
+ * (429) or a server error says nothing about the session, so the signed-in
+ * state, which every tab shares, is kept and the next request tries again.
+ */
+export const isSessionRejectedError = (error) => (
+  error?.code === 'SIGNED_OUT' ||
+  error?.response?.status === 401 ||
+  error?.response?.status === 403
+)
+
 export const refreshSession = async () => {
   if (refreshCooldownUntil > Date.now()) {
     throw buildRefreshRateLimitError()
@@ -629,7 +641,9 @@ export const refreshSession = async () => {
         if (error?.response?.status === 429) {
           setRefreshCooldown(Date.now() + getRetryAfterMs(error))
         }
-        clearAuthState()
+        if (isSessionRejectedError(error)) {
+          clearAuthState()
+        }
         throw error
       } finally {
         refreshPromise = null
@@ -702,7 +716,9 @@ api.interceptors.response.use(
         }
         return api(originalRequest)
       } catch (refreshError) {
-        handleUnauthorizedRedirect()
+        if (isSessionRejectedError(refreshError)) {
+          handleUnauthorizedRedirect()
+        }
         return Promise.reject(refreshError)
       }
     }

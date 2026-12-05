@@ -148,6 +148,7 @@ test('journey: student signs in and loads their profile', async () => {
     '../controllers/auth.controller': {
       register: async (_req, res) => res.status(501).json({ message: 'unused' }),
       submitStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
+      confirmStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
       login: async (req, res) => res.status(200).json({
         message: 'Login successful!',
         token: 'student-token',

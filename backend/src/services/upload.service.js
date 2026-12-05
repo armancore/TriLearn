@@ -288,8 +288,12 @@ const canAccessUploadedFileRecord = (user, uploadedFile) => {
     return false
   }
 
+  // The uploader keeps access only while the file is not attached to anything
+  // (or is their own avatar). Once a file belongs to an assignment, task or
+  // material, access follows that record, so an instructor who no longer
+  // teaches the subject loses it like everyone else.
   return (uploadedFile.uploadedById === user.id &&
-    (user.role !== 'COORDINATOR' || !uploadedFile.entityType || uploadedFile.entityType === 'USER_AVATAR')) ||
+    (!uploadedFile.entityType || uploadedFile.entityType === 'USER_AVATAR')) ||
     // Only USER_AVATAR records store a user id in entityId. Scope the match to
     // that entity type so a future entity storing an attacker-influenced id that
     // collides with a user id cannot become an authorization bypass.

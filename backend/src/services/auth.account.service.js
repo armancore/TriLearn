@@ -4,6 +4,7 @@ const bcrypt = require('bcryptjs')
 const prisma = require('../utils/prisma')
 const { schemas } = require('../validators/schemas')
 const { ZodError } = require('zod')
+const { Prisma } = require('@prisma/client')
 const { hashPassword } = require('../utils/security')
 const { sanitizePlainText } = require('../utils/sanitize')
 const { normalizeEmail, sanitizeOptionalPlainText } = require('../utils/adminHelpers')
@@ -11,9 +12,40 @@ const { hashToken } = require('../utils/token')
 const { revokeAccessTokenFromRequest } = require('../utils/accessTokenRevocation')
 const { buildAuthUser } = require('./session.service')
 const { waitForMinimumDuration } = require('./auth.shared.service')
+const { ensureDepartmentExists } = require('./department.service')
+const { createEmailVerificationToken, hashEmailVerificationToken } = require('../utils/emailVerification')
+const { sendMail } = require('../utils/mailer')
+const { applicationRevisionTemplate } = require('../utils/emailTemplates')
+const logger = require('../utils/logger')
+const { errorInfo } = require('../utils/errorInfo')
 
 const STUDENT_INTAKE_MIN_RESPONSE_MS = 75
 const GENERIC_ELIGIBILITY_MESSAGE = 'If this email is eligible, you will receive further instructions.'
+
+const INVALID_REVISION_LINK_MESSAGE = 'This confirmation link is invalid or has expired. Please submit the application form again.'
+
+const buildApplicationRevisionUrl = (/** @type {string} */ token) => {
+  const frontendUrl = String(process.env.FRONTEND_URL || '').replace(/\/$/, '')
+  return `${frontendUrl}/student-intake/confirm?token=${encodeURIComponent(token)}`
+}
+
+/** @param {{email: string, name: string, token: string, applicationId: string}} options */
+const sendApplicationRevisionEmail = async ({ email, name, token, applicationId }) => {
+  const { subject, html, text } = applicationRevisionTemplate({ name, confirmUrl: buildApplicationRevisionUrl(token) })
+  try {
+    await sendMail({ to: email, subject, html, text })
+  } catch (error) {
+    logger.error('Application revision email failed', { applicationId, message: errorInfo(error).message })
+  }
+}
+
+const hasActiveAccount = async (/** @type {string} */ email, /** @type {import('@prisma/client').Prisma.TransactionClient} */ client = prisma) => {
+  const user = await client.user.findUnique({
+    where: { email },
+    select: { deletedAt: true }
+  })
+  return Boolean(user && !user.deletedAt)
+}
 
 const respondGenericEligibility = async (/** @type {import("../utils/serviceResult").ServiceResponder} */ result, /** @type {number} */ startedAt) => {
   await waitForMinimumDuration(startedAt, STUDENT_INTAKE_MIN_RESPONSE_MS)
@@ -75,40 +107,59 @@ const submitStudentIntake = async (context, result = createServiceResponder()) =
       preferredDepartment: sanitizePlainText(preferredDepartment)
     }
 
+    // Applications are linked to a department, so the name must be one that exists.
+    const department = await ensureDepartmentExists(sanitizedApplication.preferredDepartment)
+    if (!department) {
+      return result.withStatus(400, { message: 'Please select a valid department' })
+    }
+    sanitizedApplication.preferredDepartment = department.name
+
     const existingApplication = await prisma.studentApplication.findUnique({ where: { email: normalizedEmail } })
 
     if (existingApplication && !['CONVERTED', 'REVIEWED'].includes(existingApplication.status)) {
       return respondGenericEligibility(result, startedAt)
     }
 
-    const existingUser = await prisma.user.findUnique({
-      where: { email: normalizedEmail },
-      select: { deletedAt: true }
-    })
-
-    if (existingUser && !existingUser.deletedAt) {
+    if (await hasActiveAccount(normalizedEmail)) {
       return respondGenericEligibility(result, startedAt)
     }
 
-    await prisma.studentApplication.upsert({
-      where: { email: normalizedEmail },
-      update: {
-        ...sanitizedApplication,
-        dateOfBirth,
-        preferredSemester: 1,
-        preferredSection: null,
-        status: 'PENDING',
-        reviewedAt: null,
-        reviewedBy: null,
-        linkedUserId: null
-      },
-      create: {
-        ...sanitizedApplication,
-        email: normalizedEmail,
-        dateOfBirth,
-        preferredSemester: 1,
-        preferredSection: null
+    if (!existingApplication) {
+      await prisma.studentApplication.create({
+        data: {
+          ...sanitizedApplication,
+          email: normalizedEmail,
+          dateOfBirth,
+          preferredSemester: 1,
+          preferredSection: null
+        }
+      }).catch((/** @type {unknown} */ error) => {
+        // A concurrent submission for the same email created it first.
+        if (errorInfo(error).code !== 'P2002') throw error
+      })
+      return respondGenericEligibility(result, startedAt)
+    }
+
+    // Anyone can type an email address, so new details never replace a
+    // reviewed application directly. They wait until the owner of the
+    // application email confirms them from the link sent there.
+    const revisionToken = createEmailVerificationToken()
+    await prisma.studentApplication.update({
+      where: { id: existingApplication.id },
+      data: {
+        pendingRevision: {
+          ...sanitizedApplication,
+          dateOfBirth: dateOfBirth instanceof Date ? dateOfBirth.toISOString() : String(dateOfBirth)
+        },
+        pendingRevisionTokenHash: revisionToken.tokenHash,
+        pendingRevisionExpiresAt: revisionToken.expiresAt
       }
+    })
+    await sendApplicationRevisionEmail({
+      email: normalizedEmail,
+      name: existingApplication.fullName,
+      token: revisionToken.token,
+      applicationId: existingApplication.id
     })
 
     return respondGenericEligibility(result, startedAt)
@@ -124,6 +175,74 @@ const submitStudentIntake = async (context, result = createServiceResponder()) =
   }
 }
 
+/**
+ * Applies a resubmitted application once its owner confirms it from the link
+ * sent to the application email.
+ * @param {any} context - Service context.
+ * @returns {Promise<any>} Service result.
+ */
+const confirmStudentIntake = async (context, result = createServiceResponder()) => {
+  const { token } = schemas.auth.confirmStudentIntake.body.parse(context.body)
+  const tokenHash = hashEmailVerificationToken(token)
+
+  const outcome = await prisma.$transaction(async (tx) => {
+    const application = await tx.studentApplication.findUnique({ where: { pendingRevisionTokenHash: tokenHash } })
+    if (!application || !application.pendingRevision || !application.pendingRevisionExpiresAt ||
+      application.pendingRevisionExpiresAt <= new Date()) {
+      return 'invalid'
+    }
+
+    const clearRevision = { pendingRevision: Prisma.DbNull, pendingRevisionTokenHash: null, pendingRevisionExpiresAt: null }
+    // An account may have been created from the application since the link was sent.
+    if (!['CONVERTED', 'REVIEWED'].includes(application.status) || await hasActiveAccount(application.email, tx)) {
+      await tx.studentApplication.update({ where: { id: application.id }, data: clearRevision })
+      return 'invalid'
+    }
+
+    const revision = /** @type {Record<string, unknown>} */ (application.pendingRevision)
+    const department = revision.preferredDepartment
+      ? await tx.department.findUnique({ where: { name: String(revision.preferredDepartment) }, select: { name: true } })
+      : null
+    if (!department) {
+      await tx.studentApplication.update({ where: { id: application.id }, data: clearRevision })
+      return 'invalid'
+    }
+
+    const claimed = await tx.studentApplication.updateMany({
+      where: { id: application.id, pendingRevisionTokenHash: tokenHash },
+      data: {
+        fullName: String(revision.fullName),
+        phone: String(revision.phone),
+        fatherName: String(revision.fatherName),
+        motherName: String(revision.motherName),
+        fatherPhone: String(revision.fatherPhone),
+        motherPhone: String(revision.motherPhone),
+        bloodGroup: revision.bloodGroup == null ? null : String(revision.bloodGroup),
+        localGuardianName: String(revision.localGuardianName),
+        localGuardianAddress: String(revision.localGuardianAddress),
+        localGuardianPhone: String(revision.localGuardianPhone),
+        permanentAddress: String(revision.permanentAddress),
+        temporaryAddress: String(revision.temporaryAddress),
+        preferredDepartment: department.name,
+        dateOfBirth: new Date(String(revision.dateOfBirth)),
+        preferredSemester: 1,
+        preferredSection: null,
+        status: 'PENDING',
+        reviewedAt: null,
+        reviewedBy: null,
+        linkedUserId: null,
+        ...clearRevision
+      }
+    })
+    return claimed.count === 1 ? 'applied' : 'invalid'
+  })
+
+  if (outcome !== 'applied') {
+    return result.withStatus(400, { message: INVALID_REVISION_LINK_MESSAGE })
+  }
+
+  return result.ok({ message: 'Your application has been updated and will be reviewed again.' })
+}
 
 // ================================
 // CHANGE PASSWORD
@@ -287,6 +406,7 @@ const getActivity = async (context, result = createServiceResponder()) => {
 module.exports = {
   register,
   submitStudentIntake,
+  confirmStudentIntake,
   changePassword,
   getActivity
 }

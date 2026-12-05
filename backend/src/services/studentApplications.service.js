@@ -184,7 +184,7 @@ const getStudentApplication = async (context, result = createServiceResponder())
   const coordinatorDepartments = getCoordinatorDepartments(context)
   if (
     coordinatorDepartments.length > 0 &&
-    !coordinatorDepartments.includes(application.preferredDepartment)
+    !coordinatorDepartments.includes(application.preferredDepartment ?? '')
   ) {
     return result.withStatus(403, { message: 'You can only manage applications in your own department' })
   }
@@ -218,7 +218,7 @@ const updateStudentApplicationStatus = async (context, result = createServiceRes
   const coordinatorDepartments = getCoordinatorDepartments(context)
   if (
     coordinatorDepartments.length > 0 &&
-    !coordinatorDepartments.includes(existingApplication.preferredDepartment)
+    !coordinatorDepartments.includes(existingApplication.preferredDepartment ?? '')
   ) {
     return result.withStatus(403, { message: 'You can only manage applications in your own department' })
   }
@@ -276,7 +276,7 @@ const createStudentFromApplication = async (context, result = createServiceRespo
   const coordinatorDepartments = getCoordinatorDepartments(context)
   if (
     coordinatorDepartments.length > 0 &&
-    !coordinatorDepartments.includes(application.preferredDepartment)
+    !coordinatorDepartments.includes(application.preferredDepartment ?? '')
   ) {
     return result.withStatus(403, { message: 'You can only manage applications in your own department' })
   }
@@ -324,62 +324,71 @@ const createStudentFromApplication = async (context, result = createServiceRespo
   const emailVerification = createEmailVerificationToken()
   const normalizedStudentId = await generateStudentId(validDepartment)
 
-  const user = await prisma.user.create({
-    data: {
-      name: sanitizePlainText(application.fullName),
-      email: normalizedApplicationEmail,
-      password: hashedPassword,
-      role: 'STUDENT',
-      phone: sanitizeOptionalPlainText(application.phone),
-      address: sanitizeOptionalPlainText(application.temporaryAddress),
-      mustChangePassword: true,
-      profileCompleted: true,
-      emailVerified: false,
-      emailVerificationToken: emailVerification.tokenHash,
-      emailVerificationExpiry: emailVerification.expiresAt,
-      student: {
-        create: {
-          rollNumber: normalizedStudentId,
-          semester,
-          section: sectionToAssign,
-          department: normalizedDepartment,
-          fatherName: sanitizeOptionalPlainText(application.fatherName),
-          motherName: sanitizeOptionalPlainText(application.motherName),
-          fatherPhone: sanitizeOptionalPlainText(application.fatherPhone),
-          motherPhone: sanitizeOptionalPlainText(application.motherPhone),
-          bloodGroup: sanitizeOptionalPlainText(application.bloodGroup),
-          localGuardianName: sanitizeOptionalPlainText(application.localGuardianName),
-          localGuardianAddress: sanitizeOptionalPlainText(application.localGuardianAddress),
-          localGuardianPhone: sanitizeOptionalPlainText(application.localGuardianPhone),
-          permanentAddress: sanitizeOptionalPlainText(application.permanentAddress),
-          temporaryAddress: sanitizeOptionalPlainText(application.temporaryAddress),
-          dateOfBirth: application.dateOfBirth
+  // The account, the application's link to it and the subject enrollments are
+  // stored together. If any step fails nothing is kept, so the conversion can
+  // simply be tried again instead of being blocked by a half-made account.
+  const user = await prisma.$transaction(async (tx) => {
+    const createdUser = await tx.user.create({
+      data: {
+        name: sanitizePlainText(application.fullName),
+        email: normalizedApplicationEmail,
+        password: hashedPassword,
+        role: 'STUDENT',
+        phone: sanitizeOptionalPlainText(application.phone),
+        address: sanitizeOptionalPlainText(application.temporaryAddress),
+        mustChangePassword: true,
+        profileCompleted: true,
+        emailVerified: false,
+        emailVerificationToken: emailVerification.tokenHash,
+        emailVerificationExpiry: emailVerification.expiresAt,
+        student: {
+          create: {
+            rollNumber: normalizedStudentId,
+            semester,
+            section: sectionToAssign,
+            department: normalizedDepartment,
+            fatherName: sanitizeOptionalPlainText(application.fatherName),
+            motherName: sanitizeOptionalPlainText(application.motherName),
+            fatherPhone: sanitizeOptionalPlainText(application.fatherPhone),
+            motherPhone: sanitizeOptionalPlainText(application.motherPhone),
+            bloodGroup: sanitizeOptionalPlainText(application.bloodGroup),
+            localGuardianName: sanitizeOptionalPlainText(application.localGuardianName),
+            localGuardianAddress: sanitizeOptionalPlainText(application.localGuardianAddress),
+            localGuardianPhone: sanitizeOptionalPlainText(application.localGuardianPhone),
+            permanentAddress: sanitizeOptionalPlainText(application.permanentAddress),
+            temporaryAddress: sanitizeOptionalPlainText(application.temporaryAddress),
+            dateOfBirth: application.dateOfBirth
+          }
         }
+      },
+      include: { student: true }
+    })
+
+    if (!createdUser.student) throw new Error("Created user is missing student profile")
+
+    await tx.studentApplication.update({
+      where: { id },
+      data: {
+        status: 'CONVERTED',
+        reviewedAt: new Date(),
+        reviewedBy: context.user.id,
+        linkedUserId: createdUser.id,
+        preferredDepartment: normalizedDepartment,
+        preferredSemester: semester,
+        preferredSection: sectionToAssign
       }
-    },
-    include: { student: true }
+    })
+
+    await enrollStudentInMatchingSubjects({
+      studentId: createdUser.student.id,
+      semester: createdUser.student.semester,
+      department: createdUser.student.department
+    }, tx)
+
+    return createdUser
   })
 
   if (!user.student) throw new Error("Created user is missing student profile")
-
-  await prisma.studentApplication.update({
-    where: { id },
-    data: {
-      status: 'CONVERTED',
-      reviewedAt: new Date(),
-      reviewedBy: context.user.id,
-      linkedUserId: user.id,
-      preferredDepartment: normalizedDepartment,
-      preferredSemester: semester,
-      preferredSection: sectionToAssign
-    }
-  })
-
-  await enrollStudentInMatchingSubjects({
-    studentId: user.student.id,
-    semester: user.student.semester,
-    department: user.student.department
-  })
 
   const welcomeEmailSent = await sendStudentWelcomeEmail({
     name: user.name,
@@ -438,7 +447,7 @@ const deleteStudentApplication = async (context, result = createServiceResponder
   const coordinatorDepartments = getCoordinatorDepartments(context)
   if (
     coordinatorDepartments.length > 0 &&
-    !coordinatorDepartments.includes(application.preferredDepartment)
+    !coordinatorDepartments.includes(application.preferredDepartment ?? '')
   ) {
     return result.withStatus(403, { message: 'You can only manage applications in your own department' })
   }

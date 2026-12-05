@@ -636,6 +636,7 @@ model Department {
   sections    DepartmentSection[]
   notices     Notice[] @relation("NoticeDepartment")
   routines    Routine[] @relation("RoutineDepartment")
+  applications StudentApplication[] @relation("ApplicationDepartment")
 }
 
 model DepartmentSection {
@@ -668,13 +669,21 @@ model StudentApplication {
   permanentAddress    String
   temporaryAddress    String
   dateOfBirth         DateTime
-  preferredDepartment String
+  // Linked to the department by name, like students, so a rename carries
+  // over and a new department reusing an old name cannot claim these records.
+  preferredDepartment String?
+  department          Department?       @relation("ApplicationDepartment", fields: [preferredDepartment], references: [name], onDelete: SetNull, onUpdate: Cascade)
   preferredSemester   Int
   preferredSection    String?
   status              ApplicationStatus @default(PENDING)
   reviewedAt          DateTime?
   reviewedBy          String?
   linkedUserId        String?
+  // A public resubmission over a reviewed application waits here until the
+  // applicant confirms it from a link sent to the application email.
+  pendingRevision          Json?
+  pendingRevisionTokenHash String?   @unique
+  pendingRevisionExpiresAt DateTime?
   createdAt           DateTime          @default(now())
   updatedAt           DateTime          @updatedAt
 
@@ -713,6 +722,13 @@ model RefreshToken {
   lastUsedAt DateTime?
   expiresAt DateTime
   revokedAt DateTime?
+  // Set when the token was exchanged for a successor. Presenting a rotated
+  // token again is a replay; other revocations (logout, password change) are
+  // not. Kept until the token expires so a late replay is still recognised.
+  rotatedAt DateTime?
+  // Set the first time a replay of this token is contained, so presenting it
+  // again does not end sessions started after the containment.
+  reuseDetectedAt DateTime?
   createdAt DateTime @default(now())
 
   @@index([userId])

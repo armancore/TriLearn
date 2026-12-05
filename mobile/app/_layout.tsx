@@ -1,4 +1,5 @@
 import { Component, useEffect, useState, type ReactNode } from 'react';
+import NetInfo from '@react-native-community/netinfo';
 import { Redirect, Stack, useSegments } from 'expo-router';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -162,6 +163,18 @@ function AppLayout() {
     void restoreSession().finally(() => { if (active) setSessionRestored(true); });
     return () => { active = false; };
   }, [isHydrated]);
+
+  // A launch without a connection keeps the saved session but cannot renew
+  // it. Try again whenever the device comes back online; restoreSession does
+  // nothing once the session has an access token or has been cleared.
+  useEffect(() => {
+    if (!sessionRestored) return undefined;
+    return NetInfo.addEventListener((state) => {
+      if (state.isConnected && state.isInternetReachable !== false) {
+        void restoreSession();
+      }
+    });
+  }, [sessionRestored]);
   const activeGroup = segments[0];
 
   // Downloads are only kept while they are being viewed; sweep any left over

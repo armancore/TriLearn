@@ -83,7 +83,7 @@ const issueAuthSession = async (user, res, req, previousRefreshToken, { setRefre
           revokedAt: null,
           expiresAt: { gt: new Date() }
         },
-        data: { revokedAt: new Date() }
+        data: { revokedAt: new Date(), rotatedAt: new Date() }
       })
       if (consumed.count !== 1) throw createServiceError(401, 'Session is no longer valid')
 

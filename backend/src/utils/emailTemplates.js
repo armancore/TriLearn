@@ -126,6 +126,27 @@ const emailVerificationTemplate = ({ name, verificationUrl }) => ({
   text: `Hi ${name},\n\nVerify your email: ${verificationUrl}\n\nExpires in 24 hours.`
 })
 
+/** @param {{name: string, confirmUrl: string}} options */
+const applicationRevisionTemplate = ({ name, confirmUrl }) => ({
+  subject: 'Confirm the changes to your TriLearn application',
+  html: base({
+    eyebrow: 'Student application',
+    title: 'Confirm your application changes',
+    preview: 'Someone submitted new details for your TriLearn application.',
+    content: `
+      <p style="margin:0 0 14px">Hi ${escapeHtml(name)},</p>
+      <p style="margin:0 0 14px">New details were submitted for the TriLearn application registered to this email address. They replace your application only if you confirm them. This link expires in <strong>24 hours</strong>.</p>
+      <p style="margin:0 0 14px">If you did not submit them, ignore this email and your application stays as it is.</p>
+      ${button(confirmUrl, 'Confirm changes')}`
+  }),
+  text: `Hi ${name},
+
+New details were submitted for the TriLearn application registered to this email address. They replace your application only if you confirm them:
+${confirmUrl}
+
+The link expires in 24 hours. If you did not submit them, ignore this email.`
+})
+
 /** @param {{title: string, content: string, audience: string, type: string}} options */
 const noticeTemplate = ({ title, content, audience, type }) => ({
   subject: `[TriLearn Notice] ${title}`,
@@ -142,6 +163,7 @@ const noticeTemplate = ({ title, content, audience, type }) => ({
 module.exports = {
   passwordResetTemplate,
   emailVerificationTemplate,
+  applicationRevisionTemplate,
   welcomeTemplate,
   noticeTemplate,
   escapeHtml

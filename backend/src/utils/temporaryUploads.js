@@ -20,11 +20,12 @@ const SWEEP_BATCH_SIZE = 200
  * Deletes a temporary upload from whichever storage holds it (local disk or
  * S3) and removes its registry row. Safe to call more than once.
  * @param {{ path?: string | null, filename?: string | null } | null | undefined} file
+ * @returns {Promise<boolean>} Whether the file is gone; false when deleting it failed.
  */
 const disposeTemporaryUpload = async (file) => {
-  if (!file) return
+  if (!file) return true
   const fileName = file.filename || (file.path ? path.basename(String(file.path)) : '')
-  if (!fileName) return
+  if (!fileName) return true
 
   try {
     await deleteFile(fileName)
@@ -36,8 +37,10 @@ const disposeTemporaryUpload = async (file) => {
     if (prisma.uploadedFile?.deleteMany) {
       await prisma.uploadedFile.deleteMany({ where: { fileName, entityType: null } })
     }
+    return true
   } catch (error) {
     logger.warn('Failed to dispose of a temporary upload', { fileName, message: errorInfo(error).message })
+    return false
   }
 }
 
@@ -60,14 +63,20 @@ const sweepStaleTemporaryUploads = async ({ staleAfterMs = DEFAULT_STALE_AFTER_M
     take: SWEEP_BATCH_SIZE
   })
 
+  // Count only what was actually removed. A file whose deletion failed is
+  // still on disk or in storage, and is reported so it is not missed.
+  let removed = 0
   for (const { fileName } of stale) {
-    await disposeTemporaryUpload({ filename: fileName })
+    if (await disposeTemporaryUpload({ filename: fileName })) removed += 1
   }
 
-  if (stale.length > 0) {
-    logger.info('Removed stale temporary spreadsheet uploads', { count: stale.length })
+  if (removed > 0) {
+    logger.info('Removed stale temporary spreadsheet uploads', { count: removed })
   }
-  return stale.length
+  if (removed < stale.length) {
+    logger.error('Some stale temporary spreadsheet uploads could not be removed', { failed: stale.length - removed })
+  }
+  return removed
 }
 
 module.exports = {

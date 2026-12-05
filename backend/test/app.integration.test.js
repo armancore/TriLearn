@@ -740,6 +740,7 @@ test('POST /api/v1/auth/login returns the controller response through the real r
     '../controllers/auth.controller': {
       register: async (_req, res) => res.status(501).json({ message: 'unused' }),
       submitStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
+      confirmStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
       login,
       refresh: async (_req, res) => res.status(501).json({ message: 'unused' }),
       refreshMobile: async (_req, res) => res.status(501).json({ message: 'unused' }),
@@ -801,6 +802,7 @@ test('POST /api/v1/auth/login runs the auth router limiter before the login limi
     '../controllers/auth.controller': {
       register: async (_req, res) => res.status(501).json({ message: 'unused' }),
       submitStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
+      confirmStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
       login: async (_req, res) => {
         calls.push('controller')
         res.status(200).json({ message: 'ok' })
@@ -873,6 +875,7 @@ test('POST /api/v1/auth/login returns 401 for a wrong password through the real 
     '../controllers/auth.controller': {
       register: async (_req, res) => res.status(501).json({ message: 'unused' }),
       submitStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
+      confirmStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
       login: async (_req, res) => res.status(401).json({ message: 'Invalid credentials' }),
       refresh: async (_req, res) => res.status(501).json({ message: 'unused' }),
       refreshMobile: async (_req, res) => res.status(501).json({ message: 'unused' }),
@@ -987,6 +990,7 @@ test('POST /api/v1/auth/refresh returns a new token when the refresh cookie is v
     '../controllers/auth.controller': {
       register: async (_req, res) => res.status(501).json({ message: 'unused' }),
       submitStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
+      confirmStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
       login: async (_req, res) => res.status(501).json({ message: 'unused' }),
       refresh: async (_req, res) => res.status(200).json({
         message: 'Token refreshed successfully',
@@ -1049,6 +1053,7 @@ test('POST /api/v1/auth/refresh returns 401 when the refresh cookie is missing',
     '../controllers/auth.controller': {
       register: async (_req, res) => res.status(501).json({ message: 'unused' }),
       submitStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
+      confirmStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
       login: async (_req, res) => res.status(501).json({ message: 'unused' }),
       refresh: async (_req, res) => res.status(401).json({ message: 'Refresh token is required' }),
       refreshMobile: async (_req, res) => res.status(501).json({ message: 'unused' }),
@@ -1152,6 +1157,7 @@ test('POST /api/v1/auth/logout runs the logout limiter before the controller', a
     '../controllers/auth.controller': {
       register: async (_req, res) => res.status(501).json({ message: 'unused' }),
       submitStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
+      confirmStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
       login: async (_req, res) => res.status(501).json({ message: 'unused' }),
       refresh: async (_req, res) => res.status(501).json({ message: 'unused' }),
       refreshMobile: async (_req, res) => res.status(501).json({ message: 'unused' }),
@@ -1213,6 +1219,7 @@ test('POST /api/v1/auth/forgot-password runs the dedicated forgot-password limit
     '../controllers/auth.controller': {
       register: async (_req, res) => res.status(501).json({ message: 'unused' }),
       submitStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
+      confirmStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
       login: async (_req, res) => res.status(501).json({ message: 'unused' }),
       refresh: async (_req, res) => res.status(501).json({ message: 'unused' }),
       refreshMobile: async (_req, res) => res.status(501).json({ message: 'unused' }),
@@ -1274,6 +1281,7 @@ test('PATCH /api/v1/auth/complete-profile rejects invalid dateOfBirth values bef
     '../controllers/auth.controller': {
       register: async (_req, res) => res.status(501).json({ message: 'unused' }),
       submitStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
+      confirmStudentIntake: async (_req, res) => res.status(501).json({ message: 'unused' }),
       login: async (_req, res) => res.status(501).json({ message: 'unused' }),
       refresh: async (_req, res) => res.status(501).json({ message: 'unused' }),
       refreshMobile: async (_req, res) => res.status(501).json({ message: 'unused' }),

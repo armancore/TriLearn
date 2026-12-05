@@ -1,4 +1,5 @@
 const { errorInfo } = require('../utils/errorInfo')
+const { teachingStudentSelect } = require('../utils/studentSelect')
 const { createServiceResponder } = require('../utils/serviceResult')
 const prisma = require('../utils/prisma')
 const { Prisma } = require('@prisma/client')
@@ -605,7 +606,7 @@ const addMarks = async (context, result = createServiceResponder()) => {
         remarks
       }),
       include: {
-        student: { include: { user: { select: { name: true } } } },
+        student: { select: teachingStudentSelect },
         subject: { select: { name: true, code: true } }
       }
     })
@@ -791,7 +792,7 @@ const addMarksBulk = async (context, result = createServiceResponder()) => {
           remarks: entry.remarks
         }),
         include: {
-          student: { include: { user: { select: { name: true } } } },
+          student: { select: teachingStudentSelect },
           subject: { select: { name: true, code: true } }
         }
       })
@@ -920,7 +921,7 @@ const getMarksBySubject = async (context, result = createServiceResponder()) => 
     prisma.mark.findMany({
       where: filters,
       include: {
-        student: { include: { user: { select: { name: true } } } },
+        student: { select: teachingStudentSelect },
         subject: { select: { name: true, code: true } }
       },
       orderBy: [
@@ -983,7 +984,7 @@ const getMarksReview = async (context, result = createServiceResponder()) => {
     prisma.mark.findMany({
       where,
       include: {
-        student: { include: { user: { select: { name: true, email: true } } } },
+        student: { select: teachingStudentSelect },
         subject: { select: { id: true, name: true, code: true, semester: true, department: true } }
       },
       orderBy: [

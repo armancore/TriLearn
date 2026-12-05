@@ -90,6 +90,39 @@ describe('api auth persistence', () => {
     expect(window.localStorage.getItem('trilearn.auth.session')).toBe('1')
   })
 
+  it('keeps the shared sign-in when a refresh fails only for a temporary reason', async () => {
+    const apiClient = createAxiosClient()
+    const refreshClient = createAxiosClient()
+    const csrfClient = createAxiosClient()
+    csrfClient.get.mockResolvedValue({ data: { csrfToken: 'csrf-token-1' } })
+    refreshClient.post
+      .mockRejectedValueOnce(Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK' }))
+      .mockRejectedValueOnce(Object.assign(new Error('Server error'), { response: { status: 503 } }))
+      .mockRejectedValueOnce(Object.assign(new Error('Unauthorized'), { response: { status: 401 } }))
+
+    vi.doMock('axios', () => ({
+      default: {
+        create: vi.fn()
+          .mockReturnValueOnce(apiClient)
+          .mockReturnValueOnce(refreshClient)
+          .mockReturnValueOnce(csrfClient)
+      }
+    }))
+
+    const { getAuthState, refreshSession, setAuthState } = await import('../src/utils/api')
+    setAuthState({ user: { id: 'user-7', role: 'ADMIN' } })
+
+    // Signing out here would sign out every other tab through shared storage.
+    await expect(refreshSession()).rejects.toThrow('Network Error')
+    expect(getAuthState().user).toMatchObject({ id: 'user-7' })
+    await expect(refreshSession()).rejects.toThrow('Server error')
+    expect(getAuthState().user).toMatchObject({ id: 'user-7' })
+
+    // A refused session does sign out.
+    await expect(refreshSession()).rejects.toThrow('Unauthorized')
+    expect(getAuthState().user).toBeNull()
+  })
+
   it('hydrates the full user from the refresh response without an extra /auth/me request', async () => {
     const apiClient = createAxiosClient()
     const refreshClient = createAxiosClient()

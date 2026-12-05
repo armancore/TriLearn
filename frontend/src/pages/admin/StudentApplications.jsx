@@ -203,7 +203,7 @@ const StudentApplications = () => {
                         </td>
                         <td className="px-6 py-4 text-sm text-[var(--color-text-muted)]">{application.email}</td>
                         <td className="px-6 py-4 text-sm text-[var(--color-text-muted)]">
-                          {application.preferredDepartment} · First Semester Intake
+                          {application.preferredDepartment || 'No department'} · First Semester Intake
                         </td>
                         <td className="px-6 py-4 text-sm text-[var(--color-text-muted)]">{new Date(application.createdAt).toLocaleDateString()}</td>
                         <td className="px-6 py-4">
@@ -258,7 +258,7 @@ const StudentApplications = () => {
               <p><span className="font-medium text-[var(--color-heading)]">Permanent Address:</span> {selectedApplication.permanentAddress}</p>
               <p><span className="font-medium text-[var(--color-heading)]">Temporary Address:</span> {selectedApplication.temporaryAddress}</p>
               <p><span className="font-medium text-[var(--color-heading)]">Date of Birth:</span> {new Date(selectedApplication.dateOfBirth).toLocaleDateString()}</p>
-              <p><span className="font-medium text-[var(--color-heading)]">Requested Class:</span> {selectedApplication.preferredDepartment} · First Semester Intake</p>
+              <p><span className="font-medium text-[var(--color-heading)]">Requested Class:</span> {selectedApplication.preferredDepartment || 'No department'} · First Semester Intake</p>
             </div>
 
             {selectedApplication.status !== 'CONVERTED' ? (

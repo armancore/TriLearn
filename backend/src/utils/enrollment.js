@@ -9,8 +9,8 @@ const getMatchingSubjectFilter = (/** @type {number} */ semester, /** @type {str
   ]
 })
 
-const enrollStudentInMatchingSubjects = async (/** @type {{studentId: string, semester: number, department?: string | null}} */ { studentId, semester, department }) => {
-  const matchingSubjects = await prisma.subject.findMany({
+const enrollStudentInMatchingSubjects = async (/** @type {{studentId: string, semester: number, department?: string | null}} */ { studentId, semester, department }, /** @type {import('@prisma/client').Prisma.TransactionClient} */ client = prisma) => {
+  const matchingSubjects = await client.subject.findMany({
     where: getMatchingSubjectFilter(/** @type {number} */ semester, /** @type {string | null | undefined} */ department),
     select: { id: true }
   })
@@ -19,7 +19,7 @@ const enrollStudentInMatchingSubjects = async (/** @type {{studentId: string, se
     return { enrolledCount: 0, subjectIds: [] }
   }
 
-  await prisma.subjectEnrollment.createMany({
+  await client.subjectEnrollment.createMany({
     data: matchingSubjects.map((subject) => ({
       subjectId: subject.id,
       studentId

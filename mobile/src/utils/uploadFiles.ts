@@ -83,11 +83,20 @@ export const getMimeType = (filename: string): string => {
   return extension ? mimeTypes[extension] ?? 'application/octet-stream' : 'application/octet-stream';
 };
 
+// A download can outlive the session that started it. Before a file is handed
+// to the share sheet, the same session must still be signed in, so a shared
+// device never shows the next user a document fetched for the previous one.
+const isSameSession = (sessionVersion: number, accessTokenRequired: boolean) => {
+  const state = useAuthStore.getState();
+  return state.sessionVersion === sessionVersion && (!accessTokenRequired || Boolean(state.user && state.accessToken));
+};
+
 export const downloadFile = async (
   url: string,
   filename: string,
   accessToken?: string
 ): Promise<void> => {
+  const sessionVersion = useAuthStore.getState().sessionVersion;
   const downloadsDirectory = getDownloadsDirectory();
   if (!downloadsDirectory) {
     throw new Error('Temporary file storage is not available on this device.');
@@ -114,6 +123,10 @@ export const downloadFile = async (
 
     if (result.status < 200 || result.status >= 300) {
       throw new Error(`Could not download file. Server returned ${result.status}.`);
+    }
+
+    if (!isSameSession(sessionVersion, Boolean(accessToken))) {
+      throw new Error('You signed out while this file was downloading.');
     }
 
     if (await Sharing.isAvailableAsync()) {

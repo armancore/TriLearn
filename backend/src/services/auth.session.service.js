@@ -249,7 +249,30 @@ const refreshSession = async (/** @type {ReturnType<typeof import('../utils/cont
       }
     })
 
-    if (storedRefreshToken && storedRefreshToken.userId === decoded.id && storedRefreshToken.revokedAt) {
+    // Only a token that was exchanged for a successor signals a replay. A token
+    // revoked by logout or a password change is simply refused, and a replay
+    // is contained once: presenting the same token again must not end the
+    // sessions started after the containment.
+    const isReplay = Boolean(storedRefreshToken && storedRefreshToken.userId === decoded.id &&
+      storedRefreshToken.revokedAt && storedRefreshToken.rotatedAt)
+    const firstReplay = isReplay && storedRefreshToken
+      ? (await prisma.refreshToken.updateMany({
+          where: { id: storedRefreshToken.id, reuseDetectedAt: null },
+          data: { reuseDetectedAt: now }
+        })).count === 1
+      : false
+
+    if (isReplay && !firstReplay) {
+      result.expireCookie('refreshToken', {
+        ...getRefreshCookieOptions(context),
+        expires: new Date(0)
+      })
+      clearAccessCookie(result, context)
+      clearCsrfCookie(result, context)
+      return result.withStatus(401, { message: 'Refresh token is invalid or expired' })
+    }
+
+    if (storedRefreshToken && firstReplay) {
       // Contain the replay like "sign out everywhere": refuse the access tokens
       // already issued and every sign-in session, not only the refresh tokens.
       // The database cutoff holds even if the Redis records below are lost.

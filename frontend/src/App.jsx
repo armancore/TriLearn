@@ -7,6 +7,7 @@ import ForgotPassword from './pages/auth/ForgotPassword'
 import ResetPassword from './pages/auth/ResetPassword'
 import ChangePassword from './pages/auth/ChangePassword'
 import StudentIntakeForm from './pages/auth/StudentIntakeForm'
+import StudentIntakeConfirm from './pages/auth/StudentIntakeConfirm'
 import VerifyEmail from './pages/auth/VerifyEmail'
 import HomePage from './pages/shared/HomePage'
 
@@ -81,6 +82,7 @@ const AppRoutes = () => {
       <Route path="/" element={user ? <Navigate to={homeRoute} /> : withRouteBoundary(<HomePage />)} />
       <Route path="/login" element={!user ? withRouteBoundary(<Login />) : <Navigate to={homeRoute} />} />
       <Route path="/student-intake" element={withRouteBoundary(<StudentIntakeForm />)} />
+      <Route path="/student-intake/confirm" element={withRouteBoundary(<StudentIntakeConfirm />)} />
       <Route path="/forgot-password" element={!user ? withRouteBoundary(<ForgotPassword />) : <Navigate to={homeRoute} />} />
       <Route path="/reset-password" element={!user ? withRouteBoundary(<ResetPassword />) : <Navigate to={homeRoute} />} />
       <Route path="/verify-email" element={withRouteBoundary(<VerifyEmail />)} />

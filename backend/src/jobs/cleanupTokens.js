@@ -2,13 +2,11 @@ const { errorInfo } = require('../utils/errorInfo')
 const logger = require('../utils/logger')
 
 const cleanupExpiredTokens = async (/** @type {import('@prisma/client').Prisma.TransactionClient} */ prisma) => {
+  // Revoked tokens are kept until they expire: a rotated token presented
+  // again must still be recognised as a replay. Once expired, a token is
+  // refused by its own signature, so its record is no longer needed.
   const result = await prisma.refreshToken.deleteMany({
-    where: {
-      OR: [
-        { expiresAt: { lt: new Date() } },
-        { revokedAt: { not: null } }
-      ]
-    }
+    where: { expiresAt: { lt: new Date() } }
   })
 
   if (result.count > 0) {

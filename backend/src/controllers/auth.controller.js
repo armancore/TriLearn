@@ -2,6 +2,7 @@ const { createController } = require('../utils/controllerAdapter')
 const {
   register: registerService,
   submitStudentIntake: submitStudentIntakeService,
+  confirmStudentIntake: confirmStudentIntakeService,
   changePassword: changePasswordService,
   getActivity: getActivityService
 } = require('../services/auth.account.service')
@@ -28,6 +29,7 @@ const {
 
 const register = createController(registerService)
 const submitStudentIntake = createController(submitStudentIntakeService)
+const confirmStudentIntake = createController(confirmStudentIntakeService)
 const login = createController(loginService)
 const getStudentIdQr = createController(getStudentIdQrService)
 const getMe = createController(getMeService)
@@ -48,6 +50,7 @@ const logoutAll = createController(logoutAllService)
 module.exports = {
   register: register,
   submitStudentIntake: submitStudentIntake,
+  confirmStudentIntake: confirmStudentIntake,
   login: login,
   getStudentIdQr: getStudentIdQr,
   getMe: getMe,

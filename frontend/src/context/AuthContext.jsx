@@ -5,6 +5,7 @@ import {
   getAuthState,
   hasSessionHint,
   refreshSession,
+  isSessionRejectedError,
   registerUnauthorizedHandler,
   setAuthState,
   subscribeToAccountChanges,
@@ -12,7 +13,7 @@ import {
 } from '../utils/api'
 
 const AuthContext = createContext()
-const PUBLIC_AUTH_ROUTES = new Set(['/login', '/forgot-password', '/reset-password', '/student-intake', '/verify-email'])
+const PUBLIC_AUTH_ROUTES = new Set(['/login', '/forgot-password', '/reset-password', '/student-intake', '/student-intake/confirm', '/verify-email'])
 const clearClientSession = () => {
   setAuthState({ token: null, user: null })
 }
@@ -44,8 +45,10 @@ export const AuthProvider = ({ children }) => {
     if (isPublicAuthRoute) {
       if (isLoginRoute && !currentAuthState.token && hasSessionHint()) {
         refreshSession()
-          .catch(() => {
-            clearClientSession()
+          .catch((error) => {
+            if (isSessionRejectedError(error)) {
+              clearClientSession()
+            }
           })
           .finally(() => {
             if (isMounted) {
@@ -95,8 +98,12 @@ export const AuthProvider = ({ children }) => {
     }
 
     refreshSession()
-      .catch(() => {
-        clearClientSession()
+      .catch((error) => {
+        // Only a refused session signs out; a temporary failure keeps the
+        // shared signed-in state so other tabs are not signed out with it.
+        if (isSessionRejectedError(error)) {
+          clearClientSession()
+        }
       })
       .finally(() => {
         if (isMounted) {

@@ -451,6 +451,12 @@ test('queued notice notifications are checked and inserted in one transaction th
 
   const result = await createNotificationRecords([record])
   assert.equal(result.count, 1)
-  assert.deepEqual(steps.map(([step]) => step), ['begin', 'lock', 'check', 'insert', 'commit'])
-  assert.match(steps[1][1], /FOR SHARE/)
+  assert.deepEqual(steps.map(([step]) => step), ['begin', 'lock', 'lock', 'lock', 'lock', 'lock', 'lock', 'check', 'insert', 'commit'])
+  const locks = steps.filter(([step]) => step === 'lock').map(([, sql]) => sql)
+  locks.forEach((sql) => assert.match(sql, /FOR SHARE/))
+  // The notice and every table its recipients' eligibility is read from are
+  // held, so neither the notice nor a recipient can change before the insert.
+  for (const table of ['"Notice"', '"User"', '"Student"', '"Coordinator"', '"Instructor"', '"InstructorDepartmentMembership"']) {
+    assert.ok(locks.some((sql) => sql.includes(`FROM ${table}`)), `expected a lock on ${table}`)
+  }
 })

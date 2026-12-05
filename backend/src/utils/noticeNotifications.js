@@ -184,6 +184,17 @@ const keepCurrentNoticeRecords = async (records, { client = prisma, lock = false
 
   if (lock) {
     await client.$queryRaw`SELECT "id" FROM "Notice" WHERE "id" IN (${Prisma.join(noticeIds)}) FOR SHARE`
+    // Hold the recipients too: a change of role, status, department or
+    // semester waits for the insert, and the next check sees it.
+    const recipientIds = uniqueUserIds(records.filter((record) => noticeMeta(record)).map((record) => record.userId))
+    if (recipientIds.length) {
+      const ids = Prisma.join(recipientIds)
+      await client.$queryRaw`SELECT "id" FROM "User" WHERE "id" IN (${ids}) FOR SHARE`
+      await client.$queryRaw`SELECT "id" FROM "Student" WHERE "userId" IN (${ids}) FOR SHARE`
+      await client.$queryRaw`SELECT "id" FROM "Coordinator" WHERE "userId" IN (${ids}) FOR SHARE`
+      await client.$queryRaw`SELECT "id" FROM "Instructor" WHERE "userId" IN (${ids}) FOR SHARE`
+      await client.$queryRaw`SELECT "id" FROM "InstructorDepartmentMembership" WHERE "instructorId" IN (SELECT "id" FROM "Instructor" WHERE "userId" IN (${ids})) FOR SHARE`
+    }
   }
 
   /** @type {Map<string, {revision: string, eligible: Set<string>}>} */

@@ -485,6 +485,11 @@ const schemas = {
     studentIntake: {
       body: studentApplicationBody
     },
+    confirmStudentIntake: {
+      body: z.object({
+        token: z.string().trim().min(10).max(200)
+      })
+    },
     resetPassword: {
       body: z.object({
         token: z.string().trim().min(10),

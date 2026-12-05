@@ -280,6 +280,7 @@ const routeGroups = {
   Auth: [
     ['post', '/auth/register', 'Register a user', schemas.auth.register, { 201: jsonResponse('Created', UserResponse) }, []],
     ['post', '/auth/student-intake', 'Submit student intake application', { body: StudentApplicationRequest }, { 200: jsonResponse('Application received') }, []],
+    ['post', '/auth/student-intake/confirm', 'Confirm a resubmitted student application', schemas.auth.confirmStudentIntake, { 200: jsonResponse('Application updated') }, []],
     ['post', '/auth/login', 'Sign in and receive JWT tokens', { body: LoginRequest }, { 200: jsonResponse('Authenticated', LoginResponse) }, []],
     ['post', '/auth/forgot-password', 'Request password reset email', schemas.auth.forgotPassword, {}, []],
     ['post', '/auth/resend-verification', 'Request a new email verification link', schemas.auth.resendVerification, {}, []],
