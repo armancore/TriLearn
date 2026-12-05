@@ -95,11 +95,9 @@ jobs:
         run: npm ci
         working-directory: mobile
 
-      # Non-blocking until the Expo SDK upgrade clears the existing high findings.
       - name: Audit mobile dependencies
         run: npm audit --audit-level=high
         working-directory: mobile
-        continue-on-error: true
 
       - name: Typecheck mobile
         run: npx tsc --noEmit
