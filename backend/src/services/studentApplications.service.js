@@ -1,5 +1,6 @@
 const { errorInfo } = require('../utils/errorInfo')
 const { createServiceResponder } = require('../utils/serviceResult')
+const { Prisma } = require('@prisma/client')
 const prisma = require('../utils/prisma')
 const { enrollStudentInMatchingSubjects } = require('../utils/enrollment')
 const { getPagination } = require('../utils/pagination')
@@ -134,6 +135,25 @@ const getCoordinatorDepartments = (/** @type {ReturnType<typeof import('../utils
     context.coordinator?.department
   ])
 }
+// A pending revision is unconfirmed applicant input, and its token is a secret.
+// Neither belongs in what staff are shown.
+const APPLICATION_RESPONSE_OMIT = /** @type {const} */ ({
+  pendingRevision: true,
+  pendingRevisionTokenHash: true,
+  pendingRevisionExpiresAt: true
+})
+
+/**
+ * Limits a write to applications in the coordinator's departments, so a scope
+ * check made on an earlier read cannot be outrun by a department change.
+ * @param {string[]} coordinatorDepartments
+ */
+const applicationScopeWhere = (coordinatorDepartments) => (
+  coordinatorDepartments.length > 0 ? { preferredDepartment: { in: coordinatorDepartments } } : {}
+)
+
+class ApplicationChangedError extends Error {}
+
 /**
  * Handles get student applications business logic.
  * @param {any} context - Service context.
@@ -158,7 +178,8 @@ const getStudentApplications = async (context, result = createServiceResponder()
       where: filters,
       orderBy: { createdAt: 'desc' },
       skip,
-      take: limit
+      take: limit,
+      omit: APPLICATION_RESPONSE_OMIT
     }),
     prisma.studentApplication.count({ where: filters })
   ])
@@ -174,7 +195,8 @@ const getStudentApplications = async (context, result = createServiceResponder()
 const getStudentApplication = async (context, result = createServiceResponder()) => {
     const { id } = context.params
   const application = await prisma.studentApplication.findUnique({
-    where: { id }
+    where: { id },
+    omit: APPLICATION_RESPONSE_OMIT
   })
 
   if (!application) {
@@ -223,13 +245,26 @@ const updateStudentApplicationStatus = async (context, result = createServiceRes
     return result.withStatus(403, { message: 'You can only manage applications in your own department' })
   }
 
-  const application = await prisma.studentApplication.update({
-    where: { id },
+  if (existingApplication.status === 'CONVERTED') {
+    return result.withStatus(409, { message: 'A converted application cannot be moved back to review' })
+  }
+
+  // The department and state are checked again by the write itself.
+  const claim = await prisma.studentApplication.updateMany({
+    where: { id, status: { not: 'CONVERTED' }, ...applicationScopeWhere(coordinatorDepartments) },
     data: {
       status,
       reviewedAt: new Date(),
       reviewedBy: context.user.id
     }
+  })
+  if (claim.count !== 1) {
+    return result.withStatus(409, { message: 'This application changed while it was being updated. Reload it and try again.' })
+  }
+
+  const application = await prisma.studentApplication.findUnique({
+    where: { id },
+    omit: APPLICATION_RESPONSE_OMIT
   })
 
   result.ok({
@@ -245,16 +280,26 @@ const updateStudentApplicationStatus = async (context, result = createServiceRes
  * @param {import('../utils/serviceResult').ServiceResponder} result
  * @param {{id: string, name: string, email: string}} user
  * @param {string} applicationId
+ * @param {string[]} coordinatorDepartments - Departments a coordinator manages; empty for an admin.
  */
-const resendStudentCredentials = async (context, result, user, applicationId) => {
+const resendStudentCredentials = async (context, result, user, applicationId, coordinatorDepartments) => {
   const temporaryPassword = generateTemporaryPassword()
   const hashedPassword = await hashPassword(temporaryPassword)
   const emailVerification = createEmailVerificationToken()
 
   const updated = await prisma.$transaction(async (tx) => {
     // Only while the student still has to change the issued password.
+    // A coordinator acts on the student's current department, not the one the
+    // application was made for: after a transfer only the new one may.
     const claimed = await tx.user.updateMany({
-      where: { id: user.id, mustChangePassword: true, deletedAt: null },
+      where: {
+        id: user.id,
+        mustChangePassword: true,
+        deletedAt: null,
+        ...(coordinatorDepartments.length > 0
+          ? { student: { is: { department: { in: coordinatorDepartments } } } }
+          : {})
+      },
       data: {
         password: hashedPassword,
         passwordChangedAt: new Date(),
@@ -270,7 +315,11 @@ const resendStudentCredentials = async (context, result, user, applicationId) =>
     return true
   })
   if (!updated) {
-    return result.withStatus(400, { message: 'A student account has already been created from this application' })
+    return result.withStatus(400, {
+      message: coordinatorDepartments.length > 0
+        ? 'New sign-in details can only be sent while the student is in your department and has not set a password'
+        : 'A student account has already been created from this application'
+    })
   }
 
   const welcomeEmailSent = await sendStudentWelcomeEmail({
@@ -346,7 +395,7 @@ const createStudentFromApplication = async (context, result = createServiceRespo
       if (!linkedActiveUser.mustChangePassword) {
         return result.withStatus(400, { message: 'A student account has already been created from this application' })
       }
-      return resendStudentCredentials(context, result, linkedActiveUser, id)
+      return resendStudentCredentials(context, result, linkedActiveUser, id, coordinatorDepartments)
     }
   }
 
@@ -391,12 +440,10 @@ const createStudentFromApplication = async (context, result = createServiceRespo
   const temporaryPassword = generateTemporaryPassword()
   const hashedPassword = await hashPassword(temporaryPassword)
   const emailVerification = createEmailVerificationToken()
-  const normalizedStudentId = await generateStudentId(validDepartment)
-
   // The account, the application's link to it and the subject enrollments are
   // stored together. If any step fails nothing is kept, so the conversion can
   // simply be tried again instead of being blocked by a half-made account.
-  const user = await prisma.$transaction(async (tx) => {
+  const convert = (/** @type {string} */ normalizedStudentId) => prisma.$transaction(async (tx) => {
     const createdUser = await tx.user.create({
       data: {
         name: sanitizePlainText(application.fullName),
@@ -435,8 +482,16 @@ const createStudentFromApplication = async (context, result = createServiceRespo
 
     if (!createdUser.student) throw new Error("Created user is missing student profile")
 
-    await tx.studentApplication.update({
-      where: { id },
+    // Only the application as it was read is converted. A confirmed revision
+    // or a department change since then aborts the conversion, and any
+    // unconfirmed revision is dropped so it can no longer be applied.
+    const linked = await tx.studentApplication.updateMany({
+      where: {
+        id,
+        updatedAt: application.updatedAt,
+        status: { not: 'CONVERTED' },
+        ...applicationScopeWhere(coordinatorDepartments)
+      },
       data: {
         status: 'CONVERTED',
         reviewedAt: new Date(),
@@ -444,9 +499,13 @@ const createStudentFromApplication = async (context, result = createServiceRespo
         linkedUserId: createdUser.id,
         preferredDepartment: normalizedDepartment,
         preferredSemester: semester,
-        preferredSection: sectionToAssign
+        preferredSection: sectionToAssign,
+        pendingRevision: Prisma.DbNull,
+        pendingRevisionTokenHash: null,
+        pendingRevisionExpiresAt: null
       }
     })
+    if (linked.count !== 1) throw new ApplicationChangedError()
 
     await enrollStudentInMatchingSubjects({
       studentId: createdUser.student.id,
@@ -456,6 +515,24 @@ const createStudentFromApplication = async (context, result = createServiceRespo
 
     return createdUser
   })
+
+  /** @type {Awaited<ReturnType<typeof convert>> | null} */
+  let user = null
+  // Two conversions in one department can pick the same next roll number. The
+  // unique index stops the second; it then takes the next free number.
+  for (let attempt = 1; !user; attempt += 1) {
+    try {
+      user = await convert(await generateStudentId(validDepartment))
+    } catch (error) {
+      if (error instanceof ApplicationChangedError) {
+        return result.withStatus(409, { message: 'This application changed while the account was being created. Reload it and try again.' })
+      }
+      if (errorInfo(error).code !== 'P2002' || attempt >= 3) throw error
+      if (await prisma.user.findUnique({ where: { email: normalizedApplicationEmail }, select: { id: true } })) {
+        return result.withStatus(400, { message: 'An account already exists with the application email address' })
+      }
+    }
+  }
 
   if (!user.student) throw new Error("Created user is missing student profile")
 
@@ -521,9 +598,12 @@ const deleteStudentApplication = async (context, result = createServiceResponder
     return result.withStatus(403, { message: 'You can only manage applications in your own department' })
   }
 
-  await prisma.studentApplication.delete({
-    where: { id }
+  const removed = await prisma.studentApplication.deleteMany({
+    where: { id, ...applicationScopeWhere(coordinatorDepartments) }
   })
+  if (removed.count !== 1) {
+    return result.withStatus(409, { message: 'This application changed while it was being deleted. Reload it and try again.' })
+  }
 
   result.ok({ message: 'Student application deleted successfully!' })
 
@@ -581,7 +661,7 @@ const resendStudentApplicationCredentials = async (context, result = createServi
     return result.withStatus(400, { message: 'The student has already signed in and set their own password' })
   }
 
-  return resendStudentCredentials(context, result, linkedUser, application.id)
+  return resendStudentCredentials(context, result, linkedUser, application.id, coordinatorDepartments)
 }
 
 const reviewStudentApplication = updateStudentApplicationStatus

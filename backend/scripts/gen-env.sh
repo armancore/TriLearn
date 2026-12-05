@@ -27,7 +27,14 @@ QR_SIGNING_SECRET=$(rand_hex)
 DB_PASSWORD=${DB_PASSWORD:-$(rand_hex)}
 REDIS_PASSWORD=${REDIS_PASSWORD:-$(rand_hex)}
 
-cat > "$ENV_FILE" <<EOF
+# The secrets are written to a file only its owner can read, which then
+# replaces the target in one step. Nobody else can open it part-way through,
+# and an interrupted run leaves no readable copy behind.
+umask 077
+TMP_FILE=$(mktemp "$(dirname -- "$ENV_FILE")/.env.XXXXXX")
+trap 'rm -f "$TMP_FILE"' EXIT INT TERM
+
+cat > "$TMP_FILE" <<EOF
 # Runtime environment.
 NODE_ENV=development
 PORT=5000
@@ -103,5 +110,7 @@ TEST_DATABASE_URL=
 # DEFAULT_STUDENT_PASSWORD has been removed. A unique random password is generated for each new student account.
 EOF
 
-chmod 600 "$ENV_FILE"
+chmod 600 "$TMP_FILE"
+mv -f "$TMP_FILE" "$ENV_FILE"
+trap - EXIT INT TERM
 echo "Generated $ENV_FILE"

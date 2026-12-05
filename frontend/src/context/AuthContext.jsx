@@ -64,11 +64,13 @@ export const AuthProvider = ({ children }) => {
       }
 
       // Public auth pages should not silently refresh in the background.
-      // If we only have a cached user and no live access token, clear the
-      // stale client session so React dev effect replays do not bounce into
-      // protected screens or spam refresh attempts.
+      // With a cached user and no live access token, this tab treats itself as
+      // signed out so it does not bounce into protected screens. The shared
+      // session is left alone: it may be a valid cookie session that other
+      // tabs are using.
       if (!currentAuthState.token && currentAuthState.user) {
-        clearClientSession()
+        setUser(null)
+        setToken(null)
       }
 
       setLoading(false)

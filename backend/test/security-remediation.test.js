@@ -714,10 +714,13 @@ test('only admins rename or delete departments, and assigned staff block deletio
 
 test('coursework follows the subject current instructor after reassignment', async () => {
   const graded = []
-  const submission = { id: 'sub', assignment: { instructorId: 'former', totalMarks: 10, subject: { department: 'CS', instructorId: 'current' } } }
-  const svc = load('assignment.service', {
-    submission: { findUnique: async () => submission, update: async (args) => { graded.push(args); return {} } }
-  })
+  const submission = { id: 'sub', assignment: { instructorId: 'former', subjectId: 's', totalMarks: 10, subject: { department: 'CS', instructorId: 'current' } } }
+  const gradingPrisma = {
+    submission: { findUnique: async () => submission, update: async (args) => { graded.push(args); return {} } },
+    $queryRaw: async () => [{ instructorId: 'current', department: 'CS' }]
+  }
+  gradingPrisma.$transaction = async (fn) => fn(gradingPrisma)
+  const svc = load('assignment.service', gradingPrisma)
   const grade = (instructorId) => call(svc.gradeSubmission, { user: { id: 'u', role: 'INSTRUCTOR' }, instructor: { id: instructorId }, params: { submissionId: 'sub' }, body: { obtainedMarks: 5, feedback: 'ok' } })
   assert.equal((await grade('former')).statusCode, 403)
   assert.equal(graded.length, 0)
@@ -797,14 +800,16 @@ test('verification resend replies without waiting for the mail server', async ()
 })
 
 test('a second overlapping assignment submission is refused by the unique index', async () => {
-  const svc = load('assignment.service', {
+  const submissionPrisma = {
     assignment: { findUnique: async () => ({ id: 'a', subjectId: 's', dueDate: new Date(Date.now() + 86400000), extendedDueDate: null }) },
     subjectEnrollment: { findUnique: async () => ({ id: 'e' }) },
     submission: {
       findFirst: async () => null,
       create: async () => { throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' }) }
     }
-  })
+  }
+  submissionPrisma.$transaction = async (fn) => fn(submissionPrisma)
+  const svc = load('assignment.service', submissionPrisma)
   const result = await call(svc.submitAssignment, { user: { role: 'STUDENT' }, student: { id: 'st' }, params: { id: 'a' }, body: {}, file: { path: 'x.pdf', filename: 'x.pdf' } })
   assert.equal(result.statusCode, 400)
   assert.equal(result.body.message, 'You have already submitted this assignment')

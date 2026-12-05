@@ -428,10 +428,8 @@ test('validateUploadedPdf writes a valid PDF to disk only after in-memory valida
         unlink: async () => {}
       }
     },
-    'pdf-lib': {
-      PDFDocument: {
-        load: async () => ({})
-      }
+    '../utils/pdfSanitizerRunner': {
+      sanitizePdfInIsolation: async () => null
     },
     sharp: () => ({
       rotate: () => ({
@@ -507,15 +505,7 @@ test('validateUploadedPdf strips active PDF content and stores the sanitized buf
     createPdfDict('safeAnnotation', {})
   ]
 
-  const { validateUploadedPdf } = loadWithMocks(resolveFromTest('src', 'middleware', 'upload.middleware.js'), {
-    fs: {
-      promises: {
-        writeFile: async (filePath, buffer) => {
-          writeCalls.push({ filePath, buffer: Buffer.from(buffer) })
-        },
-        unlink: async () => {}
-      }
-    },
+  const { sanitizePdfBuffer } = loadWithMocks(resolveFromTest('src', 'utils', 'pdfSanitizer.js'), {
     'pdf-lib': {
       PDFName: {
         of: (name) => name
@@ -556,6 +546,20 @@ test('validateUploadedPdf strips active PDF content and stores the sanitized buf
           save: async () => sanitizedPdfBuffer
         })
       }
+    }
+  })
+
+  const { validateUploadedPdf } = loadWithMocks(resolveFromTest('src', 'middleware', 'upload.middleware.js'), {
+    fs: {
+      promises: {
+        writeFile: async (filePath, buffer) => {
+          writeCalls.push({ filePath, buffer: Buffer.from(buffer) })
+        },
+        unlink: async () => {}
+      }
+    },
+    '../utils/pdfSanitizerRunner': {
+      sanitizePdfInIsolation: (buffer) => sanitizePdfBuffer(buffer)
     },
     sharp: () => ({
       rotate: () => ({
@@ -726,10 +730,8 @@ test('validateUploadedPdf records uploaded file ownership after storage', async 
         unlink: async () => {}
       }
     },
-    'pdf-lib': {
-      PDFDocument: {
-        load: async () => ({})
-      }
+    '../utils/pdfSanitizerRunner': {
+      sanitizePdfInIsolation: async () => null
     },
     sharp: () => ({
       rotate: () => ({
@@ -778,10 +780,8 @@ test('validateUploadedPdf sanitizes the uploaded original filename before it pro
         unlink: async () => {}
       }
     },
-    'pdf-lib': {
-      PDFDocument: {
-        load: async () => ({})
-      }
+    '../utils/pdfSanitizerRunner': {
+      sanitizePdfInIsolation: async () => null
     },
     sharp: () => ({
       rotate: () => ({
@@ -1646,4 +1646,28 @@ test('uploadImage rejects files with image-looking filenames when the MIME type 
 
   assert.equal(response.status, 400)
   assert.deepEqual(response.body, { message: 'Only image files are allowed' })
+})
+
+test('a PDF that needs more memory than the checker allows is refused without affecting the server', async () => {
+  const previous = process.env.PDF_SANITIZE_MAX_HEAP_MB
+  process.env.PDF_SANITIZE_MAX_HEAP_MB = '32'
+  try {
+    const { sanitizePdfInIsolation } = require(resolveFromTest('src', 'utils', 'pdfSanitizerRunner.js'))
+    // A stand-in worker that keeps allocating, as a decoding bomb would.
+    const workerPath = resolveFromTest('test', 'fixtures', 'allocating.worker.js')
+    await assert.rejects(sanitizePdfInIsolation(Buffer.from('%PDF-'), { workerPath }), /ERR_WORKER_OUT_OF_MEMORY|memory/i)
+  } finally {
+    if (previous === undefined) delete process.env.PDF_SANITIZE_MAX_HEAP_MB
+    else process.env.PDF_SANITIZE_MAX_HEAP_MB = previous
+  }
+})
+
+test('the PDF checker returns the sanitized document from its worker', async () => {
+  const { sanitizePdfInIsolation } = require(resolveFromTest('src', 'utils', 'pdfSanitizerRunner.js'))
+  const sourcePdf = await PDFDocument.create()
+  sourcePdf.addPage()
+  sourcePdf.addJavaScript('evil', 'app.alert("owned")')
+  const sanitized = await sanitizePdfInIsolation(Buffer.from(await sourcePdf.save({ useObjectStreams: false })))
+  assert.ok(Buffer.isBuffer(sanitized))
+  assert.doesNotMatch(sanitized.toString('latin1'), /\/JavaScript/)
 })

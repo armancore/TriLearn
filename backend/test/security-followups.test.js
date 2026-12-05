@@ -267,6 +267,9 @@ test('a confirmed resubmission replaces the reviewed application and sends it ba
   assert.equal(updates[0].data.status, 'PENDING')
   assert.equal(updates[0].data.reviewedBy, null)
   assert.equal(updates[0].data.pendingRevisionTokenHash, null)
+  // A conversion committed in the meantime changes these, so it is not undone.
+  assert.equal(updates[0].where.status, 'REVIEWED')
+  assert.equal(updates[0].where.linkedUserId, null)
 })
 
 test('an expired confirmation link changes nothing', async () => {
@@ -340,5 +343,190 @@ test('sign-in details are not resent once the student has set a password', async
 
   assert.equal(responder.result.statusCode, 400)
   assert.equal(userUpdates.length, 0)
+  assert.equal(sentMail.length, 0)
+})
+
+test('a grade is refused when the subject is reassigned before the grade is written', async () => {
+  const graded = []
+  const prisma = {
+    submission: {
+      findUnique: async () => ({ id: 'sub', assignment: { subjectId: 'subject-1', totalMarks: 10, subject: { department: 'CS', instructorId: 'former' } } }),
+      update: async (args) => { graded.push(args); return {} }
+    },
+    $queryRaw: async (strings) => {
+      assert.match(strings.join('?'), /FOR SHARE/)
+      return [{ instructorId: 'current', department: 'CS' }]
+    }
+  }
+  prisma.$transaction = async (fn) => fn(prisma)
+  const { gradeSubmission } = loadWithMocks(src('services', 'assignment.service.js'), { '../utils/prisma': prisma })
+  const responder = createResponder()
+
+  await gradeSubmission({ user: { id: 'u', role: 'INSTRUCTOR' }, instructor: { id: 'former' }, params: { submissionId: 'sub' }, body: { obtainedMarks: 5, feedback: 'ok' } }, responder)
+
+  assert.equal(responder.result.statusCode, 403)
+  assert.equal(graded.length, 0)
+})
+
+test('a submission is not kept when its file cannot be linked to it', async () => {
+  let committed = false
+  const prisma = {
+    assignment: { findUnique: async () => ({ id: 'a', subjectId: 's', dueDate: new Date(Date.now() + 86400000), extendedDueDate: null }) },
+    subjectEnrollment: { findUnique: async () => ({ id: 'e' }) },
+    submission: { findFirst: async () => null, create: async () => ({ id: 'sub' }) },
+    uploadedFile: { updateMany: async () => { throw new Error('link failed') } }
+  }
+  prisma.$transaction = async (fn) => { const value = await fn(prisma); committed = true; return value }
+  const { submitAssignment } = loadWithMocks(src('services', 'assignment.service.js'), { '../utils/prisma': prisma })
+
+  await assert.rejects(
+    submitAssignment({ user: { role: 'STUDENT' }, student: { id: 'st' }, params: { id: 'a' }, body: {}, file: { path: 'x.pdf', filename: 'x.pdf' } }, createResponder()),
+    /link failed/
+  )
+  assert.equal(committed, false)
+})
+
+test('admissions lists leave out unconfirmed revisions', async () => {
+  const queries = []
+  const { getStudentApplications } = loadWithMocks(src('services', 'studentApplications.service.js'), {
+    '../utils/prisma': {
+      studentApplication: { findMany: async (query) => { queries.push(query); return [] }, count: async () => 0 }
+    }
+  })
+
+  await getStudentApplications({ user: { role: 'ADMIN' }, query: {} }, createResponder())
+
+  assert.deepEqual(queries[0].omit, { pendingRevision: true, pendingRevisionTokenHash: true, pendingRevisionExpiresAt: true })
+})
+
+test('a converted application cannot be moved back to review', async () => {
+  const writes = []
+  const { updateStudentApplicationStatus } = loadWithMocks(src('services', 'studentApplications.service.js'), {
+    '../utils/prisma': {
+      studentApplication: {
+        findUnique: async () => ({ id: 'application-1', status: 'CONVERTED', preferredDepartment: 'BCA' }),
+        updateMany: async (payload) => { writes.push(payload); return { count: 1 } }
+      }
+    }
+  })
+  const responder = createResponder()
+
+  await updateStudentApplicationStatus({ user: { id: 'admin', role: 'ADMIN' }, params: { id: 'application-1' }, body: { status: 'REVIEWED' } }, responder)
+
+  assert.equal(responder.result.statusCode, 409)
+  assert.equal(writes.length, 0)
+})
+
+test('a coordinator cannot update an application that moved out of their department', async () => {
+  const writes = []
+  const { updateStudentApplicationStatus } = loadWithMocks(src('services', 'studentApplications.service.js'), {
+    '../utils/prisma': {
+      studentApplication: {
+        findUnique: async () => ({ id: 'application-1', status: 'PENDING', preferredDepartment: 'BCA' }),
+        // The write sees the application after it moved to another department.
+        updateMany: async (payload) => { writes.push(payload); return { count: 0 } }
+      }
+    }
+  })
+  const responder = createResponder()
+
+  await updateStudentApplicationStatus({
+    user: { id: 'coordinator', role: 'COORDINATOR' },
+    coordinator: { department: 'BCA' },
+    params: { id: 'application-1' },
+    body: { status: 'REVIEWED' }
+  }, responder)
+
+  assert.equal(responder.result.statusCode, 409)
+  assert.deepEqual(writes[0].where, { id: 'application-1', status: { not: 'CONVERTED' }, preferredDepartment: { in: ['BCA'] } })
+})
+
+test('a coordinator can only resend sign-in details to a student still in their department', async () => {
+  const { resendStudentApplicationCredentials, userUpdates } = loadResendService({
+    user: { id: 'student-user', name: 'Student', email: 'student@example.com', mustChangePassword: true }
+  })
+
+  await resendStudentApplicationCredentials({
+    user: { id: 'coordinator', role: 'COORDINATOR' },
+    coordinator: { department: 'BCA' },
+    params: { id: 'application-1' }
+  }, createResponder())
+
+  assert.deepEqual(userUpdates[0].where.student, { is: { department: { in: ['BCA'] } } })
+})
+
+const loadConversionService = ({ applicationWrites = 1, failFirstCreateWithDuplicateRollNumber = false } = {}) => {
+  const createdRollNumbers = []
+  const sentMail = []
+  const takenRollNumbers = []
+  const prisma = {
+    studentApplication: {
+      findUnique: async () => ({
+        id: 'application-1',
+        email: 'applicant@example.com',
+        fullName: 'Applicant',
+        status: 'REVIEWED',
+        preferredDepartment: 'BCA',
+        linkedUserId: null,
+        updatedAt: new Date('2026-12-01T00:00:00Z'),
+        dateOfBirth: new Date('2005-01-01T00:00:00Z')
+      }),
+      updateMany: async () => ({ count: applicationWrites })
+    },
+    user: {
+      findUnique: async () => null,
+      create: async ({ data }) => {
+        const rollNumber = data.student.create.rollNumber
+        createdRollNumbers.push(rollNumber)
+        if (failFirstCreateWithDuplicateRollNumber && createdRollNumbers.length === 1) {
+          // Another conversion took this number first.
+          takenRollNumbers.push(rollNumber)
+          throw Object.assign(new Error('Unique constraint failed on rollNumber'), { code: 'P2002' })
+        }
+        return { id: 'student-user', name: 'Applicant', email: data.email, role: 'STUDENT', student: { id: 'student-1', rollNumber, semester: 1, department: 'BCA' } }
+      }
+    },
+    student: { findMany: async () => takenRollNumbers.map((rollNumber) => ({ rollNumber })) }
+  }
+  prisma.$transaction = async (fn) => fn(prisma)
+  const service = loadWithMocks(src('services', 'studentApplications.service.js'), {
+    '../utils/prisma': prisma,
+    './department.service': { ensureDepartmentExists: async () => ({ id: 'dept-bca', name: 'BCA', code: 'BCA' }) },
+    '../utils/adminHelpers': {
+      normalizeEmail: (email) => email,
+      sanitizeOptionalPlainText: (value) => value ?? null,
+      releaseArchivedStudentIdentifiers: async () => {}
+    },
+    '../utils/enrollment': { enrollStudentInMatchingSubjects: async () => {} },
+    '../utils/audit': { recordAuditLog: async () => {} },
+    '../utils/mailer': { sendMail: async (mail) => { sentMail.push(mail) } }
+  })
+  return { ...service, createdRollNumbers, sentMail }
+}
+
+const conversionContext = {
+  user: { id: 'admin', role: 'ADMIN' },
+  params: { id: 'application-1' },
+  body: { department: 'BCA', semester: 1, section: 'A' }
+}
+
+test('a conversion that loses a roll number to another conversion takes the next one', async () => {
+  const { createStudentFromApplication, createdRollNumbers } = loadConversionService({ failFirstCreateWithDuplicateRollNumber: true })
+  const responder = createResponder()
+
+  await createStudentFromApplication(conversionContext, responder)
+
+  assert.equal(responder.result.statusCode, 201)
+  assert.equal(createdRollNumbers.length, 2)
+  assert.notEqual(createdRollNumbers[0], createdRollNumbers[1])
+})
+
+test('a conversion is abandoned when the application changed after it was read', async () => {
+  const { createStudentFromApplication, sentMail } = loadConversionService({ applicationWrites: 0 })
+  const responder = createResponder()
+
+  await createStudentFromApplication(conversionContext, responder)
+
+  assert.equal(responder.result.statusCode, 409)
   assert.equal(sentMail.length, 0)
 })

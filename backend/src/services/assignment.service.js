@@ -3,6 +3,7 @@ const prisma = require('../utils/prisma')
 const { errorInfo } = require('../utils/errorInfo')
 const { buildUploadedFileUrl } = require('../utils/fileStorage')
 const { attachUploadedFileToEntity } = require('../utils/uploadRecords')
+const { lockSubjectAuthority } = require('../utils/subjectLock')
 const { getPagination } = require('../utils/pagination')
 const ExcelJS = require('exceljs')
 const PDFDocument = require('pdfkit')
@@ -472,9 +473,12 @@ const submitAssignment = async (context, result = createServiceResponder()) => {
 
   // The unique (assignment, student) index settles two overlapping requests:
   // the second one is refused like any repeat submission.
+  // The submission and its file's link to it are stored together: if the link
+  // fails, no submission is left to block a retry with a file that is gone.
   let submission
   try {
-    submission = await prisma.submission.create({
+    submission = await prisma.$transaction(async (tx) => {
+      const created = await tx.submission.create({
       data: {
         assignmentId: id,
         studentId: student.id,
@@ -487,6 +491,9 @@ const submitAssignment = async (context, result = createServiceResponder()) => {
         assignment: { select: { title: true, dueDate: true } },
         student: { select: { id: true, rollNumber: true, semester: true, section: true, department: true, user: { select: { name: true } } } }
       }
+      })
+      await attachUploadedFileToEntity(context.file, 'SUBMISSION', created.id, tx)
+      return created
     })
   } catch (error) {
     if (errorInfo(error).code === 'P2002') {
@@ -494,7 +501,6 @@ const submitAssignment = async (context, result = createServiceResponder()) => {
     }
     throw error
   }
-  await attachUploadedFileToEntity(context.file, 'SUBMISSION', submission.id)
 
   result.withStatus(201, {
     message: submissionStatus.status === 'EXTENDED' ? 'Assignment submitted during the extended window!' : 'Assignment submitted successfully!',
@@ -587,14 +593,24 @@ const gradeSubmission = async (context, result = createServiceResponder()) => {
 
   const sanitizedFeedback = sanitizePlainText(feedback)
 
-  const updated = await prisma.submission.update({
-    where: { id: submissionId },
-    data: {
-      obtainedMarks,
-      feedback: sanitizedFeedback,
-      status: 'GRADED'
-    }
+  // Authority is checked again against the subject as it stands when the grade
+  // is written, so a reassignment in between cannot be outrun.
+  const updated = await prisma.$transaction(async (tx) => {
+    const subject = await lockSubjectAuthority(tx, submission.assignment.subjectId)
+    if (context.user.role === 'INSTRUCTOR' && subject?.instructorId !== context.instructor?.id) return null
+    if (context.user.role === 'COORDINATOR' && subject?.department !== context.coordinator?.department) return null
+    return tx.submission.update({
+      where: { id: submissionId },
+      data: {
+        obtainedMarks,
+        feedback: sanitizedFeedback,
+        status: 'GRADED'
+      }
+    })
   })
+  if (!updated) {
+    return result.withStatus(403, { message: 'You can no longer grade submissions for this assignment' })
+  }
 
   result.ok({ message: 'Submission graded successfully!', submission: updated })
 }

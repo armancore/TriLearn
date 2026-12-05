@@ -4,6 +4,8 @@ const { buildUploadedFileUrl } = require('../utils/fileStorage')
 const { attachUploadedFileToEntity } = require('../utils/uploadRecords')
 const { getPagination } = require('../utils/pagination')
 const { sanitizePlainText } = require('../utils/sanitize')
+const { errorInfo } = require('../utils/errorInfo')
+const { lockSubjectAuthority } = require('../utils/subjectLock')
 
 const resolveInstructorTaskSubject = async (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, /** @type {string} */ subjectId) => {
   const { user, instructor } = context
@@ -296,21 +298,33 @@ const submitTask = async (/** @type {ReturnType<typeof import('../utils/controll
   }
 
   const isLate = new Date() > new Date(task.dueDate)
-  const submission = await prisma.taskSubmission.create({
-    data: {
-      taskId: id,
-      studentId: student.id,
-      note: sanitizePlainText(note),
-      fileUrl,
-      status: isLate ? 'LATE' : 'SUBMITTED'
-    },
-    include: {
-      task: { select: { title: true, dueDate: true } },
-      student: { select: { id: true, rollNumber: true, semester: true, section: true, department: true, user: { select: { name: true } } } }
+  // The submission and its file's link to it are stored together: if the link
+  // fails, no submission is left to block a retry with a file that is gone.
+  let submission
+  try {
+    submission = await prisma.$transaction(async (tx) => {
+      const created = await tx.taskSubmission.create({
+        data: {
+          taskId: id,
+          studentId: student.id,
+          note: sanitizePlainText(note),
+          fileUrl,
+          status: isLate ? 'LATE' : 'SUBMITTED'
+        },
+        include: {
+          task: { select: { title: true, dueDate: true } },
+          student: { select: { id: true, rollNumber: true, semester: true, section: true, department: true, user: { select: { name: true } } } }
+        }
+      })
+      await attachUploadedFileToEntity(context.file, 'TASK_SUBMISSION', created.id, tx)
+      return created
+    })
+  } catch (error) {
+    if (errorInfo(error).code === 'P2002') {
+      return result.withStatus(400, { message: 'You have already submitted this task' })
     }
-  })
-
-  await attachUploadedFileToEntity(context.file, 'TASK_SUBMISSION', submission.id)
+    throw error
+  }
 
   result.withStatus(201, {
     message: isLate ? 'Task submitted late!' : 'Task submitted successfully!',
@@ -361,14 +375,22 @@ const reviewTaskSubmission = async (/** @type {ReturnType<typeof import('../util
     return result.withStatus(403, { message: 'You can only review submissions for your own tasks' })
   }
 
-  const updated = await prisma.taskSubmission.update({
-    where: { id: submissionId },
-    data: {
-      feedback: sanitizePlainText(feedback),
-      status: 'REVIEWED',
-      reviewedAt: new Date()
-    }
+  // Checked again against the subject as it stands when the feedback is saved.
+  const updated = await prisma.$transaction(async (tx) => {
+    const subject = await lockSubjectAuthority(tx, submission.task.subjectId)
+    if (subject?.instructorId !== context.instructor?.id) return null
+    return tx.taskSubmission.update({
+      where: { id: submissionId },
+      data: {
+        feedback: sanitizePlainText(feedback),
+        status: 'REVIEWED',
+        reviewedAt: new Date()
+      }
+    })
   })
+  if (!updated) {
+    return result.withStatus(403, { message: 'You can only review submissions for your own tasks' })
+  }
 
   result.ok({ message: 'Feedback saved successfully!', submission: updated })
 }

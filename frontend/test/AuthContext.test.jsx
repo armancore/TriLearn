@@ -77,7 +77,7 @@ describe('AuthContext', () => {
     })
   })
 
-  it('skips refresh and clears stale cached users on non-login public auth routes', async () => {
+  it('skips refresh and signs only this tab out on non-login public auth routes', async () => {
     getAuthStateMock
       .mockReturnValueOnce({ user: { name: 'Cached', role: 'ADMIN' }, token: null })
       .mockReturnValue({ user: { name: 'Cached', role: 'ADMIN' }, token: null })
@@ -92,7 +92,25 @@ describe('AuthContext', () => {
 
     await waitFor(() => {
       expect(refreshSessionMock).not.toHaveBeenCalled()
-      expect(setAuthStateMock).toHaveBeenCalledWith({ token: null, user: null })
+      expect(screen.getByTestId('name')).toHaveTextContent('anonymous')
+      expect(screen.getByTestId('loading')).toHaveTextContent('false')
+    })
+    // The shared session, which other tabs may be using, is left alone.
+    expect(setAuthStateMock).not.toHaveBeenCalled()
+  })
+
+  it('opening the intake page leaves other tabs signed in', async () => {
+    getAuthStateMock.mockReturnValue({ user: { name: 'Cached', role: 'ADMIN' }, token: null })
+
+    render(
+      <MemoryRouter initialEntries={['/student-intake']}>
+        <AuthProvider>
+          <Consumer />
+        </AuthProvider>
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
       expect(screen.getByTestId('loading')).toHaveTextContent('false')
     })
   })

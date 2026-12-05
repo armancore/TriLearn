@@ -214,8 +214,15 @@ const confirmStudentIntake = async (context, result = createServiceResponder()) 
       return 'invalid'
     }
 
+    // The application must still be as it was checked: a conversion that
+    // committed meanwhile changes its status and link (and drops the token).
     const claimed = await tx.studentApplication.updateMany({
-      where: { id: application.id, pendingRevisionTokenHash: tokenHash },
+      where: {
+        id: application.id,
+        pendingRevisionTokenHash: tokenHash,
+        status: application.status,
+        linkedUserId: application.linkedUserId ?? null
+      },
       data: {
         fullName: String(revision.fullName),
         phone: String(revision.phone),

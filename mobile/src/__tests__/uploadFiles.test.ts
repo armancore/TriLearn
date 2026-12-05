@@ -34,6 +34,12 @@ jest.mock('expo-sharing', () => ({
   shareAsync: (uri: string, options?: ShareOptions) => mockShareAsync(uri, options),
 }));
 
+const mockOpenBrowserAsync = jest.fn(async (_url: string) => ({ type: 'opened' }));
+
+jest.mock('expo-web-browser', () => ({
+  openBrowserAsync: (url: string) => mockOpenBrowserAsync(url),
+}));
+
 jest.mock('expo-secure-store', () => ({
   getItemAsync: jest.fn(async () => null),
   setItemAsync: jest.fn(async () => undefined),
@@ -75,14 +81,11 @@ describe('openAuthenticatedUpload', () => {
     jest.useRealTimers();
   });
 
-  it('does not send the bearer token to external material URLs', async () => {
+  it('opens external material in the browser instead of downloading it', async () => {
     await openAuthenticatedUpload('https://cdn.example.com/materials/week-1.pdf');
 
-    expect(mockDownloadAsync).toHaveBeenCalledWith(
-      'https://cdn.example.com/materials/week-1.pdf',
-      expect.any(String),
-      undefined
-    );
+    expect(mockOpenBrowserAsync).toHaveBeenCalledWith('https://cdn.example.com/materials/week-1.pdf');
+    expect(mockDownloadAsync).not.toHaveBeenCalled();
   });
 
   it('sends the bearer token only for protected backend upload URLs', async () => {
@@ -100,7 +103,7 @@ describe('openAuthenticatedUpload', () => {
   });
 
   it('downloads into the cache folder rather than backed-up documents', async () => {
-    await openAuthenticatedUpload('https://cdn.example.com/materials/week-1.pdf');
+    await openAuthenticatedUpload('/api/v1/uploads/week-1.pdf');
 
     expect(mockDownloadAsync.mock.calls[0]?.[1]).toMatch(/^file:\/\/cache\/trilearn-downloads\/\d+_week-1\.pdf$/);
   });

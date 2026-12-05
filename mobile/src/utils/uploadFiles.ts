@@ -1,5 +1,6 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
+import * as WebBrowser from 'expo-web-browser';
 
 import { BACKEND_ORIGIN } from '@/src/constants/config';
 import { useAuthStore } from '@/src/store/auth.store';
@@ -154,7 +155,9 @@ export const openAuthenticatedUpload = async (fileUrl: string) => {
   const targetUrl = getUploadUrl(fileUrl);
 
   if (!isProtectedBackendUploadUrl(targetUrl)) {
-    await downloadFile(targetUrl, getSafeFileName(fileUrl));
+    // Material hosted elsewhere has no size the app can vouch for, so the
+    // browser opens it instead of the app downloading it to the device.
+    await WebBrowser.openBrowserAsync(targetUrl);
     return;
   }
 

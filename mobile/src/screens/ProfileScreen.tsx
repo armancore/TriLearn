@@ -60,7 +60,7 @@ const DetailRow = ({ label, value, last = false }: { label: string; value?: stri
 
 export default function ProfileScreen() {
   const { colors } = useTheme();
-  const { logout, updateUser } = useAuth();
+  const { logout } = useAuth();
   const toast = useToast();
   const [profileForm, setProfileForm] = useState({ name: '', phone: '', address: '' });
   const [passwordForm, setPasswordForm] = useState({ currentPassword: '', newPassword: '', confirm: '' });
@@ -103,12 +103,10 @@ export default function ProfileScreen() {
         throw new Error('Password confirmation does not match.');
       }
 
-      const response = await api.post<{ user?: ProfileResponse['user'] }>('/auth/change-password', {
+      await api.post('/auth/change-password', {
         currentPassword: passwordForm.currentPassword,
         newPassword: passwordForm.newPassword,
       });
-
-      return response.data.user;
     },
     onMutate: () => setPasswordError(''),
     onError: (error) => {
@@ -116,23 +114,13 @@ export default function ProfileScreen() {
       setPasswordError(message);
       toast.error(error, message);
     },
-    onSuccess: (updatedUser) => {
-      if (updatedUser) {
-        updateUser({
-          id: updatedUser.id,
-          name: updatedUser.name,
-          email: updatedUser.email,
-          role: updatedUser.role,
-          mustChangePassword: Boolean(updatedUser.mustChangePassword),
-          profileCompleted: updatedUser.profileCompleted,
-          emailVerified: updatedUser.emailVerified,
-          ...(updatedUser.student ? { student: updatedUser.student } : {}),
-        });
-      }
-
+    onSuccess: () => {
+      // The server ends every session when the password changes, this one
+      // included, so the app signs out too instead of showing cached screens.
       setPasswordForm({ currentPassword: '', newPassword: '', confirm: '' });
-      toast.success('Password changed.');
-      announce('Password changed');
+      toast.success('Password changed. Sign in with your new password.');
+      announce('Password changed. Sign in with your new password.');
+      logout();
     },
   });
 
