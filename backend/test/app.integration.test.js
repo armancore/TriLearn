@@ -1367,6 +1367,7 @@ test('GET /api/v1/admin/stats denies instructors through the real admin route', 
       getStudentApplications: async (_req, res) => res.json({ applications: [] }),
       updateStudentApplicationStatus: async (_req, res) => res.json({}),
       createStudentFromApplication: async (_req, res) => res.json({}),
+      resendStudentApplicationCredentials: async (_req, res) => res.json({}),
       deleteStudentApplication: async (_req, res) => res.json({}),
       createCoordinator: async (_req, res) => res.json({}),
       createGatekeeper: async (_req, res) => res.json({}),
@@ -1431,6 +1432,7 @@ test('POST /api/v1/admin/users/coordinator denies coordinators through the real 
       getStudentApplications: async (_req, res) => res.json({ applications: [] }),
       updateStudentApplicationStatus: async (_req, res) => res.json({}),
       createStudentFromApplication: async (_req, res) => res.json({}),
+      resendStudentApplicationCredentials: async (_req, res) => res.json({}),
       deleteStudentApplication: async (_req, res) => res.json({}),
       createCoordinator: async (_req, res) => {
         createCoordinatorCalled = true

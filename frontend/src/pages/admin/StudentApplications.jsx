@@ -30,6 +30,7 @@ const StudentApplications = () => {
   const [error, setError] = useState('')
   const [creatingAccount, setCreatingAccount] = useState(false)
   const [deletingApplication, setDeletingApplication] = useState(false)
+  const [resendingCredentials, setResendingCredentials] = useState(false)
   const { departments, loadDepartments } = useReferenceData()
   const [applicationToDelete, setApplicationToDelete] = useState(null)
   const [accountForm, setAccountForm] = useState({
@@ -119,6 +120,25 @@ const StudentApplications = () => {
       setError(getFriendlyErrorMessage(requestError, 'Unable to create the student account right now.'))
     } finally {
       setCreatingAccount(false)
+    }
+  }
+
+  const resendCredentials = async () => {
+    if (!selectedApplication) return
+    try {
+      setResendingCredentials(true)
+      setError('')
+      const res = await api.post(`/admin/student-applications/${selectedApplication.id}/resend-credentials`)
+      if (res.data.welcomeEmailSent) {
+        setSuccess(res.data.message)
+        setSelectedApplication(null)
+      } else {
+        setError(res.data.message)
+      }
+    } catch (requestError) {
+      setError(getFriendlyErrorMessage(requestError, 'Unable to resend the sign-in details right now.'))
+    } finally {
+      setResendingCredentials(false)
     }
   }
 
@@ -293,6 +313,13 @@ const StudentApplications = () => {
                 <div className="status-present rounded-xl border p-4 text-sm">
                   This application has already been converted into a student account.
                 </div>
+                {error ? <Alert type="error" message={error} /> : null}
+                <p className="text-sm text-[var(--color-text-muted)]">
+                  If the student never received their welcome email, send new sign-in details. This works until they set their own password.
+                </p>
+                <button type="button" disabled={resendingCredentials} onClick={resendCredentials} className="ui-role-fill w-full rounded-lg py-2 font-medium disabled:opacity-50">
+                  {resendingCredentials ? 'Sending...' : 'Resend Sign-in Details'}
+                </button>
                 <button type="button" onClick={() => setApplicationToDelete(selectedApplication)} className="status-absent w-full rounded-lg border py-2 font-medium">
                   Delete Application Record
                 </button>

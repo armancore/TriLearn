@@ -203,9 +203,12 @@ const confirmStudentIntake = async (context, result = createServiceResponder()) 
     }
 
     const revision = /** @type {Record<string, unknown>} */ (application.pendingRevision)
-    const department = typeof revision.departmentId === 'string'
-      ? await tx.department.findUnique({ where: { id: revision.departmentId }, select: { name: true } })
-      : null
+    // The department row stays locked until the application is written, so it
+    // cannot be renamed (and its old name reused) in between.
+    const departmentRows = typeof revision.departmentId === 'string'
+      ? /** @type {{ name: string }[]} */ (await tx.$queryRaw`SELECT "name" FROM "Department" WHERE "id" = ${revision.departmentId} FOR SHARE`)
+      : []
+    const department = departmentRows[0] || null
     if (!department) {
       await tx.studentApplication.update({ where: { id: application.id }, data: clearRevision })
       return 'invalid'

@@ -305,6 +305,7 @@ const routeGroups = {
     ['get', '/admin/student-applications', 'List student applications', schemas.admin.getStudentApplications],
     ['patch', '/admin/student-applications/{id}/status', 'Update student application status', schemas.admin.updateStudentApplicationStatus],
     ['post', '/admin/student-applications/{id}/create-account', 'Create account from student application', schemas.admin.createStudentFromApplication, { 201: jsonResponse('Student created', UserResponse) }],
+    ['post', '/admin/student-applications/{id}/resend-credentials', 'Resend sign-in details for the account created from an application', schemas.admin.studentApplicationId],
     ['delete', '/admin/student-applications/{id}', 'Delete student application', schemas.admin.studentApplicationId]
   ],
   Instructors: [

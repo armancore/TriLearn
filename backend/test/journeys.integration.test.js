@@ -345,6 +345,7 @@ test('journey: admin views dashboard stats and creates a student account', async
       getStudentApplications: async (_req, res) => res.status(501).json({ message: 'unused' }),
       updateStudentApplicationStatus: async (_req, res) => res.status(501).json({ message: 'unused' }),
       createStudentFromApplication: async (_req, res) => res.status(501).json({ message: 'unused' }),
+      resendStudentApplicationCredentials: async (_req, res) => res.status(501).json({ message: 'unused' }),
       deleteStudentApplication: async (_req, res) => res.status(501).json({ message: 'unused' })
     },
     '../controllers/staff.controller': {

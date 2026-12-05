@@ -238,7 +238,7 @@ test('a confirmed resubmission replaces the reviewed application and sends it ba
     pendingRevision: { ...intakeBody, departmentId: 'dept-bca', fullName: 'New Name', dateOfBirth: '2005-01-01T00:00:00.000Z' },
     pendingRevisionExpiresAt: new Date(Date.now() + 60_000)
   }
-  const departmentQueries = []
+  const departmentLocks = []
   const tx = {
     studentApplication: {
       findUnique: async () => application,
@@ -246,8 +246,12 @@ test('a confirmed resubmission replaces the reviewed application and sends it ba
       updateMany: async (payload) => { updates.push(payload); return { count: 1 } }
     },
     user: { findUnique: async () => null },
-    // The department was renamed after the resubmission: it is found by id.
-    department: { findUnique: async (query) => { departmentQueries.push(query); return { name: 'BCA Renamed' } } }
+    // The department was renamed after the resubmission: it is found by id,
+    // and its row stays locked until the application is written.
+    $queryRaw: async (strings, ...values) => {
+      departmentLocks.push({ sql: strings.join('?'), values })
+      return [{ name: 'BCA Renamed' }]
+    }
   }
   const { confirmStudentIntake } = loadAccountService({ $transaction: async (fn) => fn(tx) })
   const responder = createResponder()
@@ -255,7 +259,8 @@ test('a confirmed resubmission replaces the reviewed application and sends it ba
   await confirmStudentIntake({ body: { token: 'a'.repeat(64) } }, responder)
 
   assert.equal(responder.result.statusCode, 200)
-  assert.deepEqual(departmentQueries[0].where, { id: 'dept-bca' })
+  assert.match(departmentLocks[0].sql, /FROM "Department" WHERE "id" = \? FOR SHARE/)
+  assert.deepEqual(departmentLocks[0].values, ['dept-bca'])
   assert.equal(updates[0].data.preferredDepartment, 'BCA Renamed')
   assert.equal(updates.length, 1)
   assert.equal(updates[0].data.fullName, 'New Name')
@@ -285,4 +290,55 @@ test('an expired confirmation link changes nothing', async () => {
 
   assert.equal(responder.result.statusCode, 400)
   assert.equal(updates.length, 0)
+})
+
+const loadResendService = ({ user }) => {
+  const userUpdates = []
+  const sentMail = []
+  const prisma = {
+    studentApplication: {
+      findUnique: async () => ({ id: 'application-1', preferredDepartment: 'BCA', linkedUserId: 'student-user' })
+    },
+    user: {
+      findFirst: async () => user,
+      updateMany: async (payload) => { userUpdates.push(payload); return { count: 1 } }
+    },
+    refreshToken: { updateMany: async () => ({ count: 0 }) }
+  }
+  prisma.$transaction = async (fn) => fn(prisma)
+  const service = loadWithMocks(src('services', 'studentApplications.service.js'), {
+    '../utils/prisma': prisma,
+    '../utils/audit': { recordAuditLog: async () => {} },
+    '../utils/mailer': { sendMail: async (mail) => { sentMail.push(mail) } }
+  })
+  return { ...service, userUpdates, sentMail }
+}
+
+const resendContext = { user: { id: 'admin', role: 'ADMIN' }, params: { id: 'application-1' } }
+
+test('staff can resend sign-in details until the student sets a password', async () => {
+  const { resendStudentApplicationCredentials, userUpdates, sentMail } = loadResendService({
+    user: { id: 'student-user', name: 'Student', email: 'student@example.com', mustChangePassword: true }
+  })
+  const responder = createResponder()
+
+  await resendStudentApplicationCredentials(resendContext, responder)
+
+  assert.equal(responder.result.statusCode, 200)
+  assert.equal(responder.result.body.credentialsReissued, true)
+  assert.deepEqual(userUpdates[0].where, { id: 'student-user', mustChangePassword: true, deletedAt: null })
+  assert.equal(sentMail.length, 1)
+})
+
+test('sign-in details are not resent once the student has set a password', async () => {
+  const { resendStudentApplicationCredentials, userUpdates, sentMail } = loadResendService({
+    user: { id: 'student-user', name: 'Student', email: 'student@example.com', mustChangePassword: false }
+  })
+  const responder = createResponder()
+
+  await resendStudentApplicationCredentials(resendContext, responder)
+
+  assert.equal(responder.result.statusCode, 400)
+  assert.equal(userUpdates.length, 0)
+  assert.equal(sentMail.length, 0)
 })

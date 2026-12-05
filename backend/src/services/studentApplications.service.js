@@ -541,6 +541,49 @@ const deleteStudentApplication = async (context, result = createServiceResponder
   })
 }
 
+/**
+ * Sends new sign-in details for the account created from an application, while
+ * the student has still not set their own password. Staff use it when the
+ * welcome email never arrived.
+ * @param {any} context - Service context.
+ * @returns {Promise<any>} Service result.
+ */
+const resendStudentApplicationCredentials = async (context, result = createServiceResponder()) => {
+  const { id } = context.params
+  const application = await prisma.studentApplication.findUnique({
+    where: { id },
+    select: { id: true, preferredDepartment: true, linkedUserId: true }
+  })
+
+  if (!application) {
+    return result.withStatus(404, { message: 'Student application not found' })
+  }
+
+  const coordinatorDepartments = getCoordinatorDepartments(context)
+  if (
+    coordinatorDepartments.length > 0 &&
+    !coordinatorDepartments.includes(application.preferredDepartment ?? '')
+  ) {
+    return result.withStatus(403, { message: 'You can only manage applications in your own department' })
+  }
+
+  const linkedUser = application.linkedUserId
+    ? await prisma.user.findFirst({
+        where: { id: application.linkedUserId, deletedAt: null },
+        select: { id: true, name: true, email: true, mustChangePassword: true }
+      })
+    : null
+
+  if (!linkedUser) {
+    return result.withStatus(400, { message: 'No active student account was created from this application' })
+  }
+  if (!linkedUser.mustChangePassword) {
+    return result.withStatus(400, { message: 'The student has already signed in and set their own password' })
+  }
+
+  return resendStudentCredentials(context, result, linkedUser, application.id)
+}
+
 const reviewStudentApplication = updateStudentApplicationStatus
 const convertStudentApplication = createStudentFromApplication
 
@@ -551,6 +594,7 @@ module.exports = {
   updateStudentApplicationStatus,
   convertStudentApplication,
   createStudentFromApplication,
+  resendStudentApplicationCredentials,
   deleteStudentApplication,
   buildStudentIdPrefix,
   generateStudentId
