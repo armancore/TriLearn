@@ -267,6 +267,9 @@ if (typeof jest === 'undefined') {
       id: 'session-1',
       userId: 'user-1',
       revokedAt: new Date('2026-01-01T00:00:00.000Z'),
+      // Exchanged for a successor, so presenting it again is a replay.
+      rotatedAt: new Date('2026-01-01T00:00:00.000Z'),
+      reuseDetectedAt: null,
       user: baseUser()
     })
 
@@ -276,6 +279,11 @@ if (typeof jest === 'undefined') {
 
     expect(statusCodeOf(result)).toBe(401)
     expect(result.body).toEqual({ message: 'Refresh token is invalid or expired' })
+    // The replay is claimed once before every active session is revoked.
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({
+      where: { id: 'session-1', reuseDetectedAt: null },
+      data: { reuseDetectedAt: expect.any(Date) }
+    })
     expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({
       where: {
         userId: 'user-1',
