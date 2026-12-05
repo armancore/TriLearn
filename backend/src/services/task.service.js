@@ -215,17 +215,20 @@ const updateTask = async (/** @type {ReturnType<typeof import('../utils/controll
     return result.withStatus(access.error.status, { message: access.error.message })
   }
 
-  const updated = await prisma.task.update({
-    where: { id },
-    data: {
-      title: sanitizePlainText(title),
-      description: sanitizePlainText(description),
-      questionPdfUrl: questionPdfUrl || task.questionPdfUrl,
-      dueDate: new Date(dueDate)
-    }
+  // The task, the retired question paper and the new one change together.
+  const updated = await prisma.$transaction(async (tx) => {
+    const saved = await tx.task.update({
+      where: { id },
+      data: {
+        title: sanitizePlainText(title),
+        description: sanitizePlainText(description),
+        questionPdfUrl: questionPdfUrl || task.questionPdfUrl,
+        dueDate: new Date(dueDate)
+      }
+    })
+    await attachUploadedFileToEntity(context.file, 'TASK', saved.id, tx)
+    return saved
   })
-
-  await attachUploadedFileToEntity(context.file, 'TASK', updated.id)
 
   result.ok({ message: 'Task updated successfully!', task: updated })
 }

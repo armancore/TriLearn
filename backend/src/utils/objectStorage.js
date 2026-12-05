@@ -158,7 +158,11 @@ const deleteFile = async (/** @type {string | null | undefined} */ fileUrl) => {
     return
   }
 
-  await fs.promises.unlink(path.join(uploadPath, fileName)).catch(() => {})
+  // A file that is already gone is fine; any other failure (permissions, a
+  // busy disk) means the file is still there and the caller must know.
+  await fs.promises.unlink(path.join(uploadPath, fileName)).catch((/** @type {NodeJS.ErrnoException} */ error) => {
+    if (error?.code !== 'ENOENT') throw error
+  })
 }
 
 const getSafeResponseHeaderValue = (/** @type {unknown} */ value) => String(value || '')

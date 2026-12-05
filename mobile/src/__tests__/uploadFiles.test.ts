@@ -105,6 +105,18 @@ describe('openAuthenticatedUpload', () => {
     expect(mockDownloadAsync.mock.calls[0]?.[1]).toMatch(/^file:\/\/cache\/trilearn-downloads\/\d+_week-1\.pdf$/);
   });
 
+  it('discards a download when the session ends while the share sheet is being prepared', async () => {
+    const Sharing = jest.requireMock('expo-sharing') as { isAvailableAsync: jest.Mock<() => Promise<boolean>> };
+    Sharing.isAvailableAsync.mockImplementationOnce(async () => {
+      useAuthStore.getState().logout();
+      return true;
+    });
+
+    await expect(openAuthenticatedUpload('/api/v1/uploads/report.pdf')).rejects.toThrow('signed out');
+
+    expect(mockShareAsync).not.toHaveBeenCalled();
+  });
+
   it('discards a download that finishes after its session ended', async () => {
     mockDownloadAsync.mockImplementationOnce(async (_url, fileUri) => {
       // The user signs out while the file is still downloading.

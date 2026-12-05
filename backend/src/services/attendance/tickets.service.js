@@ -176,11 +176,26 @@ const reviewAbsenceTicket = async (context, result = createServiceResponder()) =
   // Apply the review only if the ticket is still in the state this reviewer
   // saw. A concurrent review that committed first wins; this one gets 409 and
   // sends no notification, so an approval can never be silently reversed.
-  const claim = await prisma.absenceTicket.updateMany({
-    where: { id, status: existing.status },
-    data: { status, response: reviewResponse, reviewedBy: context.user.id, reviewedAt: new Date() }
+  // For an instructor, the subject is held while the decision is written and
+  // its current instructor checked again, so a reassignment cannot commit
+  // between the permission check above and this write.
+  const outcome = await prisma.$transaction(async (tx) => {
+    if (context.user.role === 'INSTRUCTOR') {
+      const subjectId = existing.attendance.subjectId
+      const rows = /** @type {{instructorId: string | null}[]} */ (await tx.$queryRaw`SELECT "instructorId" FROM "Subject" WHERE "id" = ${subjectId} FOR SHARE`)
+      const subject = rows[0]
+      if (!subject || subject.instructorId !== context.instructor?.id) return 'forbidden'
+    }
+    const claim = await tx.absenceTicket.updateMany({
+      where: { id, status: existing.status },
+      data: { status, response: reviewResponse, reviewedBy: context.user.id, reviewedAt: new Date() }
+    })
+    return claim.count === 1 ? 'reviewed' : 'conflict'
   })
-  if (claim.count !== 1) {
+  if (outcome === 'forbidden') {
+    return result.withStatus(403, { message: 'You can only review tickets for your own classes' })
+  }
+  if (outcome !== 'reviewed') {
     return result.withStatus(409, { message: 'This request was reviewed by someone else. Please refresh and try again.' })
   }
 

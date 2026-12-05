@@ -1793,6 +1793,7 @@ test('refresh revokes all active sessions when a rotated refresh token is replay
 
   const { refresh } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
     '../utils/prisma': {
+      async $transaction (fn) { return fn(this) },
       user: {
         update: async (payload) => { userUpdates.push(payload); return {} }
       },
@@ -1896,6 +1897,7 @@ const loadRefreshWithStoredToken = (storedToken, { claimCount = 1 } = {}) => {
   const calls = { userUpdates: [], updateMany: [], revocations: [] }
   const { refresh } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
     '../utils/prisma': {
+      async $transaction (fn) { return fn(this) },
       user: {
         update: async (payload) => { calls.userUpdates.push(payload); return {} }
       },
@@ -4281,16 +4283,18 @@ test('getAbsenceTicketsForStaff returns paginated metadata', async () => {
 const loadTicketReview = ({ claimCount = 1 } = {}) => {
   const updates = [], notifications = []
   let stored = { id: 'ticket-1', attendanceId: 'attendance-1', status: 'PENDING', attendance: { instructorId: 'teacher', student: { userId: 'student', department: 'CS' } } }
+  const prisma = { absenceTicket: {
+    findUnique: async () => stored,
+    updateMany: async input => {
+      updates.push(input)
+      if (claimCount === 1) stored = { ...stored, ...input.data }
+      return { count: claimCount }
+    }
+  } }
+  prisma.$transaction = async (fn) => fn(prisma)
   const { reviewAbsenceTicket } = loadWithMocks(resolveFromTest('src', 'controllers', 'attendance', 'tickets.controller.js'), {
     './shared': {
-      prisma: { absenceTicket: {
-        findUnique: async () => stored,
-        updateMany: async input => {
-          updates.push(input)
-          if (claimCount === 1) stored = { ...stored, ...input.data }
-          return { count: claimCount }
-        }
-      } },
+      prisma,
       hasAbsenceTicketDelegate: () => true,
       respondAttendanceTicketUnavailable() {}
     },

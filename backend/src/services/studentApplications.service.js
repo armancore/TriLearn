@@ -239,6 +239,68 @@ const updateStudentApplicationStatus = async (context, result = createServiceRes
 }
 
 /**
+ * Issues a new temporary password for a converted student who has not yet set
+ * their own, and sends the welcome email again.
+ * @param {any} context
+ * @param {import('../utils/serviceResult').ServiceResponder} result
+ * @param {{id: string, name: string, email: string}} user
+ * @param {string} applicationId
+ */
+const resendStudentCredentials = async (context, result, user, applicationId) => {
+  const temporaryPassword = generateTemporaryPassword()
+  const hashedPassword = await hashPassword(temporaryPassword)
+  const emailVerification = createEmailVerificationToken()
+
+  const updated = await prisma.$transaction(async (tx) => {
+    // Only while the student still has to change the issued password.
+    const claimed = await tx.user.updateMany({
+      where: { id: user.id, mustChangePassword: true, deletedAt: null },
+      data: {
+        password: hashedPassword,
+        passwordChangedAt: new Date(),
+        emailVerificationToken: emailVerification.tokenHash,
+        emailVerificationExpiry: emailVerification.expiresAt
+      }
+    })
+    if (claimed.count !== 1) return false
+    await tx.refreshToken.updateMany({
+      where: { userId: user.id, revokedAt: null },
+      data: { revokedAt: new Date() }
+    })
+    return true
+  })
+  if (!updated) {
+    return result.withStatus(400, { message: 'A student account has already been created from this application' })
+  }
+
+  const welcomeEmailSent = await sendStudentWelcomeEmail({
+    name: user.name,
+    email: user.email,
+    temporaryPassword,
+    userId: user.id,
+    emailVerificationToken: emailVerification.token
+  })
+
+  result.ok({
+    message: welcomeEmailSent
+      ? 'This application already has a student account. New sign-in details have been emailed to the student.'
+      : 'This application already has a student account, but the email with new sign-in details could not be delivered.',
+    user: { id: user.id, name: user.name, email: user.email },
+    welcomeEmailSent,
+    credentialsReissued: true
+  })
+
+  await recordAuditLog({
+    actorId: context.user.id,
+    actorRole: context.user.role,
+    action: 'STUDENT_CREDENTIALS_REISSUED_FROM_APPLICATION',
+    entityType: 'StudentApplication',
+    entityId: applicationId,
+    metadata: { linkedUserId: user.id, welcomeEmailSent }
+  })
+}
+
+/**
  * Handles create student from application business logic.
  * @param {any} context - Service context.
  * @returns {Promise<any>} Service result.
@@ -257,6 +319,14 @@ const createStudentFromApplication = async (context, result = createServiceRespo
     return result.withStatus(404, { message: 'Student application not found' })
   }
 
+  const coordinatorDepartments = getCoordinatorDepartments(context)
+  if (
+    coordinatorDepartments.length > 0 &&
+    !coordinatorDepartments.includes(application.preferredDepartment ?? '')
+  ) {
+    return result.withStatus(403, { message: 'You can only manage applications in your own department' })
+  }
+
   if (application.linkedUserId || application.status === 'CONVERTED') {
     const linkedActiveUser = application.linkedUserId
       ? await prisma.user.findFirst({
@@ -264,21 +334,20 @@ const createStudentFromApplication = async (context, result = createServiceRespo
             id: application.linkedUserId,
             deletedAt: null
           },
-          select: { id: true }
+          select: { id: true, name: true, email: true, mustChangePassword: true }
         })
       : null
 
     if (linkedActiveUser) {
-      return result.withStatus(400, { message: 'A student account has already been created from this application' })
+      // The account exists, but its credentials may never have arrived (the
+      // email failed, or the request stopped after the account was saved).
+      // Until the student sets their own password, converting again issues
+      // new credentials and sends them, instead of leaving no way back in.
+      if (!linkedActiveUser.mustChangePassword) {
+        return result.withStatus(400, { message: 'A student account has already been created from this application' })
+      }
+      return resendStudentCredentials(context, result, linkedActiveUser, id)
     }
-  }
-
-  const coordinatorDepartments = getCoordinatorDepartments(context)
-  if (
-    coordinatorDepartments.length > 0 &&
-    !coordinatorDepartments.includes(application.preferredDepartment ?? '')
-  ) {
-    return result.withStatus(403, { message: 'You can only manage applications in your own department' })
   }
 
   // The destination department must be in scope too, not just the one applied for.

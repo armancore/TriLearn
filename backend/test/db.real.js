@@ -23,6 +23,20 @@ process.env.DISABLE_RATE_LIMITS = 'true'
 const trustedOrigin = process.env.FRONTEND_URL
 const { app } = require('../src/index')
 const prisma = require('../src/utils/prisma')
+const { hashEmailVerificationToken } = require('../src/utils/emailVerification')
+
+// Applications are linked to an existing department, so the departments these
+// tests apply to must exist. Only the ones created here are removed after.
+const createdDepartmentIds = []
+const ensureTestDepartment = async (name) => {
+  const existing = await prisma.department.findUnique({ where: { name } })
+  if (existing) return existing
+  const created = await prisma.department.create({
+    data: { name, code: `DBT-${crypto.randomUUID().slice(0, 8)}` }
+  })
+  createdDepartmentIds.push(created.id)
+  return created
+}
 
 const buildStudentIntakePayload = (email) => ({
   fullName: 'DB Test Student',
@@ -58,7 +72,15 @@ const createCsrfAgent = async () => {
   }
 }
 
+test.before(async () => {
+  await ensureTestDepartment('BCA')
+  await ensureTestDepartment('BIM')
+})
+
 test.after(async () => {
+  if (createdDepartmentIds.length) {
+    await prisma.department.deleteMany({ where: { id: { in: createdDepartmentIds } } })
+  }
   await prisma.$disconnect()
 })
 
@@ -92,7 +114,7 @@ test('POST /api/v1/auth/student-intake persists an application in the real datab
   }
 })
 
-test('POST /api/v1/auth/student-intake resets a reviewed application back to pending in the real database', async () => {
+test('a resubmission over a reviewed application waits for email confirmation in the real database', async () => {
   const email = `db-reviewed-${crypto.randomUUID()}@example.com`
 
   await cleanupStudentIntakeRecords(email)
@@ -133,6 +155,35 @@ test('POST /api/v1/auth/student-intake resets a reviewed application back to pen
     assert.equal(response.status, 200)
     assert.equal(response.body.message, 'If this email is eligible, you will receive further instructions.')
 
+    // The reviewed record is untouched until the email owner confirms.
+    const held = await prisma.studentApplication.findUnique({
+      where: { email }
+    })
+
+    assert.ok(held)
+    assert.equal(held.status, 'REVIEWED')
+    assert.equal(held.reviewedBy, 'reviewer-1')
+    assert.equal(held.fullName, 'Old Student')
+    assert.equal(held.preferredDepartment, 'BIM')
+    assert.equal(held.pendingRevision.fullName, 'DB Test Student')
+    assert.ok(held.pendingRevisionTokenHash)
+
+    // The emailed token is random; stand in a known one to confirm with.
+    const token = crypto.randomBytes(32).toString('hex')
+    await prisma.studentApplication.update({
+      where: { email },
+      data: { pendingRevisionTokenHash: hashEmailVerificationToken(token) }
+    })
+
+    const confirmation = await agent
+      .post('/api/v1/auth/student-intake/confirm')
+      .set('Origin', trustedOrigin)
+      .set('Cookie', [`csrfToken=${csrfToken}`])
+      .set('X-CSRF-Token', csrfToken)
+      .send({ token })
+
+    assert.equal(confirmation.status, 200)
+
     const updated = await prisma.studentApplication.findUnique({
       where: { email }
     })
@@ -143,6 +194,17 @@ test('POST /api/v1/auth/student-intake resets a reviewed application back to pen
     assert.equal(updated.reviewedBy, null)
     assert.equal(updated.preferredDepartment, 'BCA')
     assert.equal(updated.fullName, 'DB Test Student')
+    assert.equal(updated.pendingRevision, null)
+    assert.equal(updated.pendingRevisionTokenHash, null)
+
+    // The link works once.
+    const reuse = await agent
+      .post('/api/v1/auth/student-intake/confirm')
+      .set('Origin', trustedOrigin)
+      .set('Cookie', [`csrfToken=${csrfToken}`])
+      .set('X-CSRF-Token', csrfToken)
+      .send({ token })
+    assert.equal(reuse.status, 400)
   } finally {
     await cleanupStudentIntakeRecords(email)
   }

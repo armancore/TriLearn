@@ -120,7 +120,6 @@ app.use(cors({
   },
   credentials: true
 }))
-// codeql[js/missing-token-validation] Signed double-submit CSRF tokens are enforced by csrfProtection before API routes.
 app.use(cookieParser())
 app.use(express.json({ limit: '1mb' }))
 app.use((/** @type {unknown} */ error, /** @type {import("express").Request} */ _req, /** @type {import("express").Response} */ res, /** @type {import('express').NextFunction} */ next) => {
@@ -133,6 +132,9 @@ app.use((/** @type {unknown} */ error, /** @type {import("express").Request} */ 
 
   next(error)
 })
+// Signed double-submit CSRF tokens are checked as soon as the cookies and body
+// are parsed, before any handler can act on a cookie-authenticated request.
+app.use(csrfProtection)
 app.use((req, res, next) => {
   req.logger = logger.child({
     requestId: req.id,
@@ -154,7 +156,6 @@ app.use((req, res, next) => {
 
   next()
 })
-app.use(csrfProtection)
 uploadPublicPaths.forEach((publicPath) => {
   app.get(`${publicPath}/:filename`, apiLimiter, protect, fileServeLimiter, serveUploadedFile)
 })

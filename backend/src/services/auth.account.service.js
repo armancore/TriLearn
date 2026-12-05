@@ -149,6 +149,9 @@ const submitStudentIntake = async (context, result = createServiceResponder()) =
       data: {
         pendingRevision: {
           ...sanitizedApplication,
+          // The department is kept by id: a rename, or a new department taking
+          // the old name before confirmation, cannot redirect the application.
+          departmentId: 'id' in department ? department.id : null,
           dateOfBirth: dateOfBirth instanceof Date ? dateOfBirth.toISOString() : String(dateOfBirth)
         },
         pendingRevisionTokenHash: revisionToken.tokenHash,
@@ -200,8 +203,8 @@ const confirmStudentIntake = async (context, result = createServiceResponder()) 
     }
 
     const revision = /** @type {Record<string, unknown>} */ (application.pendingRevision)
-    const department = revision.preferredDepartment
-      ? await tx.department.findUnique({ where: { name: String(revision.preferredDepartment) }, select: { name: true } })
+    const department = typeof revision.departmentId === 'string'
+      ? await tx.department.findUnique({ where: { id: revision.departmentId }, select: { name: true } })
       : null
     if (!department) {
       await tx.studentApplication.update({ where: { id: application.id }, data: clearRevision })

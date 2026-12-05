@@ -15,6 +15,7 @@ import useProtectedObjectUrl, { isSafeImageBlob } from '../../hooks/useProtected
 import useUnsavedChangesGuard from '../../hooks/useUnsavedChangesGuard'
 import api from '../../utils/api'
 import { getFriendlyErrorMessage } from '../../utils/errors'
+import { renderImagePreviewBlob } from '../../utils/imagePreview'
 import { isRequestCanceled } from '../../utils/http'
 import { ROLES } from '../../constants/roles'
 
@@ -100,13 +101,8 @@ const ProfilePage = () => {
   const [initialForm, setInitialForm] = useState(buildFormState({}))
 
   const protectedAvatarUrl = useProtectedObjectUrl(profile?.avatar || user?.avatar)
-  const avatarPreviewUrl = useMemo(() => {
-    if (selectedAvatarFile && isSafeImageBlob(selectedAvatarFile)) {
-      return URL.createObjectURL(selectedAvatarFile)
-    }
-
-    return protectedAvatarUrl
-  }, [protectedAvatarUrl, selectedAvatarFile])
+  const [selectedAvatarPreviewUrl, setSelectedAvatarPreviewUrl] = useState('')
+  const avatarPreviewUrl = selectedAvatarFile ? selectedAvatarPreviewUrl : protectedAvatarUrl
   const hasUnsavedChanges = useMemo(() => (
     selectedAvatarFile !== null || JSON.stringify(form) !== JSON.stringify(initialForm)
   ), [form, initialForm, selectedAvatarFile])
@@ -121,12 +117,28 @@ const ProfilePage = () => {
   }, [])
 
   useEffect(() => {
-    return () => {
-      if (selectedAvatarFile) {
-        window.URL.revokeObjectURL(avatarPreviewUrl)
-      }
+    if (!selectedAvatarFile || !isSafeImageBlob(selectedAvatarFile)) {
+      setSelectedAvatarPreviewUrl('')
+      return undefined
     }
-  }, [avatarPreviewUrl, selectedAvatarFile])
+
+    let cancelled = false
+    let objectUrl = ''
+    renderImagePreviewBlob(selectedAvatarFile)
+      .then((previewBlob) => {
+        if (cancelled) return
+        objectUrl = window.URL.createObjectURL(previewBlob)
+        setSelectedAvatarPreviewUrl(objectUrl)
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedAvatarPreviewUrl('')
+      })
+
+    return () => {
+      cancelled = true
+      if (objectUrl) window.URL.revokeObjectURL(objectUrl)
+    }
+  }, [selectedAvatarFile])
 
   const fetchProfile = async (signal) => {
     try {

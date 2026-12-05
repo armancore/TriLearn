@@ -69,7 +69,7 @@ test('absence tickets are listed for the subject\'s current instructor', async (
   assert.deepEqual(queries[0].include.student, { select: require(src('utils', 'studentSelect.js')).teachingStudentSelect })
 })
 
-test('a former instructor cannot review an absence ticket after the subject is reassigned', async () => {
+const loadTicketReviewService = ({ readInstructorId, lockedInstructorId }) => {
   const updates = []
   const prisma = {
     absenceTicket: {
@@ -78,23 +78,47 @@ test('a former instructor cannot review an absence ticket after the subject is r
         status: 'PENDING',
         attendance: {
           instructorId: 'former',
+          subjectId: 'subject-1',
           student: { userId: 'student-user', department: 'BCA' },
-          subject: { instructorId: 'current' }
+          subject: { instructorId: readInstructorId }
         }
       }),
       updateMany: async (payload) => { updates.push(payload); return { count: 1 } }
+    },
+    // The subject row as seen under the lock taken right before the write.
+    $queryRaw: async (strings) => {
+      assert.match(strings.join('?'), /FOR SHARE/)
+      return [{ instructorId: lockedInstructorId }]
     }
   }
+  prisma.$transaction = async (fn) => fn(prisma)
   const { reviewAbsenceTicket } = loadWithMocks(src('services', 'attendance', 'tickets.service.js'), {
     './shared.service': { prisma, hasAbsenceTicketDelegate: () => true, respondAttendanceTicketUnavailable: () => null },
     '../../utils/notifications': { createNotification: async () => {} }
   })
-  const context = (instructorId) => ({
-    user: { id: 'u', role: 'INSTRUCTOR' },
-    instructor: { id: instructorId },
-    params: { id: 'ticket-1' },
-    body: { status: 'APPROVED', response: 'ok' }
-  })
+  return { reviewAbsenceTicket, updates }
+}
+
+const ticketReviewContext = (instructorId) => ({
+  user: { id: 'u', role: 'INSTRUCTOR' },
+  instructor: { id: instructorId },
+  params: { id: 'ticket-1' },
+  body: { status: 'APPROVED', response: 'ok' }
+})
+
+test('a review is refused when the subject is reassigned between the check and the write', async () => {
+  const { reviewAbsenceTicket, updates } = loadTicketReviewService({ readInstructorId: 'former', lockedInstructorId: 'current' })
+  const responder = createResponder()
+
+  await reviewAbsenceTicket(ticketReviewContext('former'), responder)
+
+  assert.equal(responder.result.statusCode, 403)
+  assert.equal(updates.length, 0)
+})
+
+test('a former instructor cannot review an absence ticket after the subject is reassigned', async () => {
+  const { reviewAbsenceTicket, updates } = loadTicketReviewService({ readInstructorId: 'current', lockedInstructorId: 'current' })
+  const context = ticketReviewContext
 
   const former = createResponder()
   await reviewAbsenceTicket(context('former'), former)
@@ -189,7 +213,7 @@ const intakeBody = {
 const loadAccountService = (prisma) => loadWithMocks(src('services', 'auth.account.service.js'), {
   '../utils/prisma': prisma,
   './department.service': {
-    ensureDepartmentExists: async (name) => (name === 'BCA' ? { name: 'BCA' } : null)
+    ensureDepartmentExists: async (name) => (name === 'BCA' ? { id: 'dept-bca', name: 'BCA' } : null)
   },
   '../utils/mailer': { sendMail: async () => {} }
 })
@@ -211,9 +235,10 @@ test('a confirmed resubmission replaces the reviewed application and sends it ba
     id: 'application-1',
     email: 'applicant@example.com',
     status: 'REVIEWED',
-    pendingRevision: { ...intakeBody, fullName: 'New Name', dateOfBirth: '2005-01-01T00:00:00.000Z' },
+    pendingRevision: { ...intakeBody, departmentId: 'dept-bca', fullName: 'New Name', dateOfBirth: '2005-01-01T00:00:00.000Z' },
     pendingRevisionExpiresAt: new Date(Date.now() + 60_000)
   }
+  const departmentQueries = []
   const tx = {
     studentApplication: {
       findUnique: async () => application,
@@ -221,7 +246,8 @@ test('a confirmed resubmission replaces the reviewed application and sends it ba
       updateMany: async (payload) => { updates.push(payload); return { count: 1 } }
     },
     user: { findUnique: async () => null },
-    department: { findUnique: async () => ({ name: 'BCA' }) }
+    // The department was renamed after the resubmission: it is found by id.
+    department: { findUnique: async (query) => { departmentQueries.push(query); return { name: 'BCA Renamed' } } }
   }
   const { confirmStudentIntake } = loadAccountService({ $transaction: async (fn) => fn(tx) })
   const responder = createResponder()
@@ -229,6 +255,8 @@ test('a confirmed resubmission replaces the reviewed application and sends it ba
   await confirmStudentIntake({ body: { token: 'a'.repeat(64) } }, responder)
 
   assert.equal(responder.result.statusCode, 200)
+  assert.deepEqual(departmentQueries[0].where, { id: 'dept-bca' })
+  assert.equal(updates[0].data.preferredDepartment, 'BCA Renamed')
   assert.equal(updates.length, 1)
   assert.equal(updates[0].data.fullName, 'New Name')
   assert.equal(updates[0].data.status, 'PENDING')

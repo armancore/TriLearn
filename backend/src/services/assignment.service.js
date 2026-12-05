@@ -371,18 +371,22 @@ const updateAssignment = async (context, result = createServiceResponder()) => {
   const sanitizedTitle = sanitizePlainText(title)
   const sanitizedDescription = sanitizePlainText(description)
 
-  const updated = await prisma.assignment.update({
-    where: { id },
-    data: {
-      title: sanitizedTitle,
-      description: sanitizedDescription,
-      questionPdfUrl: questionPdfUrl || assignment.questionPdfUrl,
-      dueDate: parsedDueDate,
-      extendedDueDate: parsedExtendedDueDate,
-      totalMarks: parsedTotalMarks
-    }
+  // The assignment, the retired question paper and the new one change together.
+  const updated = await prisma.$transaction(async (tx) => {
+    const saved = await tx.assignment.update({
+      where: { id },
+      data: {
+        title: sanitizedTitle,
+        description: sanitizedDescription,
+        questionPdfUrl: questionPdfUrl || assignment.questionPdfUrl,
+        dueDate: parsedDueDate,
+        extendedDueDate: parsedExtendedDueDate,
+        totalMarks: parsedTotalMarks
+      }
+    })
+    await attachUploadedFileToEntity(context.file, 'ASSIGNMENT', saved.id, tx)
+    return saved
   })
-  await attachUploadedFileToEntity(context.file, 'ASSIGNMENT', updated.id)
 
   result.ok({ message: 'Assignment updated successfully!', assignment: updated })
 }

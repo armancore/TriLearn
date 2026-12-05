@@ -255,14 +255,39 @@ const refreshSession = async (/** @type {ReturnType<typeof import('../utils/cont
     // sessions started after the containment.
     const isReplay = Boolean(storedRefreshToken && storedRefreshToken.userId === decoded.id &&
       storedRefreshToken.revokedAt && storedRefreshToken.rotatedAt)
-    const firstReplay = isReplay && storedRefreshToken
-      ? (await prisma.refreshToken.updateMany({
-          where: { id: storedRefreshToken.id, reuseDetectedAt: null },
-          data: { reuseDetectedAt: now }
-        })).count === 1
-      : false
+    // The claim, the account cutoff and the revocation of every session commit
+    // together: if containment is interrupted, the claim is rolled back too and
+    // the next presentation of the token contains it again.
+    const containment = isReplay && storedRefreshToken
+      ? await prisma.$transaction(async (tx) => {
+          const claimed = await tx.refreshToken.updateMany({
+            where: { id: storedRefreshToken.id, reuseDetectedAt: null },
+            data: { reuseDetectedAt: now }
+          })
+          if (claimed.count !== 1) return null
+          // Refuse the access tokens already issued and every sign-in session,
+          // not only the refresh tokens. This cutoff holds even if the Redis
+          // records below are lost.
+          await tx.user.update({
+            where: { id: decoded.id },
+            data: { sessionsRevokedAt: now }
+          })
+          const activeSessions = await tx.refreshToken.findMany({
+            where: { userId: decoded.id, revokedAt: null },
+            select: { id: true, familyId: true }
+          })
+          await tx.refreshToken.updateMany({
+            where: {
+              userId: decoded.id,
+              revokedAt: null
+            },
+            data: { revokedAt: now }
+          })
+          return { activeSessions }
+        })
+      : null
 
-    if (isReplay && !firstReplay) {
+    if (isReplay && !containment) {
       result.expireCookie('refreshToken', {
         ...getRefreshCookieOptions(context),
         expires: new Date(0)
@@ -272,23 +297,14 @@ const refreshSession = async (/** @type {ReturnType<typeof import('../utils/cont
       return result.withStatus(401, { message: 'Refresh token is invalid or expired' })
     }
 
-    if (storedRefreshToken && firstReplay) {
-      // Contain the replay like "sign out everywhere": refuse the access tokens
-      // already issued and every sign-in session, not only the refresh tokens.
-      // The database cutoff holds even if the Redis records below are lost.
-      await prisma.user.update({
-        where: { id: decoded.id },
-        data: { sessionsRevokedAt: now }
-      })
-      const activeSessions = await prisma.refreshToken.findMany({
-        where: { userId: decoded.id, revokedAt: null },
-        select: { id: true, familyId: true }
-      })
+    if (storedRefreshToken && containment) {
+      // Contain the replay like "sign out everywhere". The database already
+      // refuses every earlier token; Redis makes that take effect at once.
       try {
         await revokeAllAccessTokensForUser(decoded.id, { throwOnFailure: true })
         await revokeSessions([
           storedRefreshToken.familyId || storedRefreshToken.id,
-          ...activeSessions.map((session) => session.familyId || session.id)
+          ...containment.activeSessions.map((session) => session.familyId || session.id)
         ], { throwOnFailure: true })
       } catch (error) {
         logger.error('Refresh token reuse: access token revocation failed', {
@@ -296,14 +312,6 @@ const refreshSession = async (/** @type {ReturnType<typeof import('../utils/cont
           message: errorInfo(error).message
         })
       }
-
-      await prisma.refreshToken.updateMany({
-        where: {
-          userId: decoded.id,
-          revokedAt: null
-        },
-        data: { revokedAt: now }
-      })
 
       result.expireCookie('refreshToken', {
         ...getRefreshCookieOptions(context),

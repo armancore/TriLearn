@@ -125,11 +125,11 @@ export const downloadFile = async (
       throw new Error(`Could not download file. Server returned ${result.status}.`);
     }
 
-    if (!isSameSession(sessionVersion, Boolean(accessToken))) {
-      throw new Error('You signed out while this file was downloading.');
-    }
-
     if (await Sharing.isAvailableAsync()) {
+      // Checked right before the share sheet opens, after every await.
+      if (!isSameSession(sessionVersion, Boolean(accessToken))) {
+        throw new Error('You signed out while this file was downloading.');
+      }
       await Sharing.shareAsync(result.uri, {
         mimeType: getMimeType(safeFilename),
         dialogTitle: 'Open file',
