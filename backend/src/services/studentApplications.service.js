@@ -59,8 +59,8 @@ const buildStudentIdPrefix = (/** @type {{code?: string, name?: string} | null} 
   return `${code}-${date.getFullYear()}`
 }
 
-const generateStudentId = async (/** @type {{code?: string, name?: string} | null} */ department, /** @type {import('@prisma/client').Prisma.TransactionClient} */ client = prisma) => {
-  const prefix = buildStudentIdPrefix(department)
+const generateStudentId = async (/** @type {{code?: string, name?: string} | null} */ department, /** @type {import('@prisma/client').Prisma.TransactionClient} */ client = prisma, date = new Date()) => {
+  const prefix = buildStudentIdPrefix(department, date)
   const prefixWithSeparator = `${prefix}-`
   const existingStudents = await client.student.findMany({
     where: {
@@ -448,8 +448,11 @@ const createStudentFromApplication = async (context, result = createServiceRespo
   const convert = () => prisma.$transaction(async (tx) => {
     // Conversions into the same department and year take this lock in turn
     // until they commit, so each one reads the roll numbers the last one saved.
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${buildStudentIdPrefix(validDepartment)}))`
-    const normalizedStudentId = await generateStudentId(validDepartment, tx)
+    // One date for both, so a conversion waiting on the lock over New Year
+    // still numbers within the year it locked.
+    const allocationDate = new Date()
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${buildStudentIdPrefix(validDepartment, allocationDate)}))`
+    const normalizedStudentId = await generateStudentId(validDepartment, tx, allocationDate)
     const createdUser = await tx.user.create({
       data: {
         name: sanitizePlainText(application.fullName),

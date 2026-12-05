@@ -24,13 +24,18 @@ const attachUploadedFileToEntity = async (/** @type {{filename?: string} | null 
     data: { entityType: RETIRED_ENTITY_TYPE }
   })
 
-  await client.uploadedFile.updateMany({
+  const linked = await client.uploadedFile.updateMany({
     where: { fileName },
     data: {
       entityType,
       entityId
     }
   })
+  // No registered upload by that name means the record would point at a file
+  // that cleanup is free to delete, so the caller's transaction is undone.
+  if (linked?.count !== 1) {
+    throw new Error(`Uploaded file ${fileName} is not registered and cannot be attached`)
+  }
 }
 
 module.exports = {

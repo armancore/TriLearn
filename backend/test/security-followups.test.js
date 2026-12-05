@@ -526,6 +526,33 @@ test('conversions into one department take a lock before reading the next roll n
   assert.match(locks[0].values[0], /^BCA-\d{4}$/)
 })
 
+test('a conversion numbers within the year whose lock it holds', async (t) => {
+  // The lock is taken one millisecond before New Year; the roll number is
+  // read after the clock has moved on.
+  const realDate = Date
+  let calls = 0
+  t.mock.method(global, 'Date', function (...args) {
+    if (args.length) return new realDate(...args)
+    calls += 1
+    return new realDate(calls === 1 ? '2026-12-31T23:59:59.999' : '2027-01-01T00:00:00.500')
+  })
+  const { createStudentFromApplication, locks, createdRollNumbers } = loadConversionService()
+
+  await createStudentFromApplication(conversionContext, createResponder())
+
+  const lockedPrefix = locks[0].values[0]
+  assert.equal(lockedPrefix, 'BCA-2026')
+  assert.ok(createdRollNumbers[0].startsWith(`${lockedPrefix}-`), `${createdRollNumbers[0]} should use ${lockedPrefix}`)
+})
+
+test('attaching a file that is not registered undoes the record it was for', async () => {
+  const { attachUploadedFileToEntity } = loadWithMocks(src('utils', 'uploadRecords.js'), {
+    './prisma': { uploadedFile: { updateMany: async ({ where }) => ({ count: where.entityType ? 1 : 0 }) } }
+  })
+
+  await assert.rejects(attachUploadedFileToEntity({ filename: 'missing.pdf' }, 'TASK', 'task-1'), /not registered/)
+})
+
 test('a conversion that loses a roll number to another conversion takes the next one', async () => {
   const { createStudentFromApplication, createdRollNumbers } = loadConversionService({ failFirstCreateWithDuplicateRollNumber: true })
   const responder = createResponder()
