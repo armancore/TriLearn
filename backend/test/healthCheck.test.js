@@ -168,6 +168,34 @@ test('healthCheckHandler returns 503 when a dependency check fails', async () =>
   })
 })
 
+test('healthCheckHandler returns 503 instead of hanging when a dependency never answers', async () => {
+  const { healthCheckHandler } = loadWithMocks(resolveFromTest('src', 'utils', 'healthCheck.js'), {
+    './prisma': {
+      $queryRaw: async () => {}
+    },
+    './redis': {
+      isRedisConfigured: () => true,
+      // node-redis keeps reconnecting to an unreachable server, so connect() never settles
+      getReadyRedisClient: () => new Promise(() => {})
+    }
+  })
+
+  await withEnv({
+    NODE_ENV: 'production',
+    HEALTHCHECK_KEY: 'health-secret',
+    REDIS_URL: 'redis://localhost:6379',
+    HEALTHCHECK_TIMEOUT_MS: '50'
+  }, async () => {
+    const res = createResponse()
+    const started = Date.now()
+    await healthCheckHandler(createRequest({ healthKey: 'health-secret' }), res)
+
+    assert.equal(res.statusCode, 503)
+    assert.deepEqual(res.body, { status: 'unhealthy' })
+    assert.ok(Date.now() - started < 1000)
+  })
+})
+
 test('healthCheckHandler retries failed dependency checks instead of caching them', async () => {
   let attempts = 0
   const { healthCheckHandler } = loadWithMocks(resolveFromTest('src', 'utils', 'healthCheck.js'), {

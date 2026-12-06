@@ -4,6 +4,7 @@ const { isPrivateIpv4, isPrivateIpv6, normalizeIpAddress } = require('./network'
 
 const HEALTHCHECK_KEY_HEADER = 'x-health-check-key'
 const DEFAULT_HEALTHCHECK_CACHE_TTL_MS = 60_000
+const DEFAULT_HEALTHCHECK_TIMEOUT_MS = 5_000
 /** @type {{expiresAt: number, error: unknown} | null} */
 let cachedHealthCheck = null
 
@@ -14,6 +15,31 @@ const parseCacheTtlMs = () => {
   }
 
   return DEFAULT_HEALTHCHECK_CACHE_TTL_MS
+}
+
+const parseTimeoutMs = () => {
+  const configured = Number.parseInt(process.env.HEALTHCHECK_TIMEOUT_MS || '', 10)
+  if (Number.isFinite(configured) && configured > 0) {
+    return configured
+  }
+
+  return DEFAULT_HEALTHCHECK_TIMEOUT_MS
+}
+
+// A dependency that never answers must still fail the check. node-redis keeps
+// reconnecting to an unreachable server, so its connect() never settles on its own.
+const withTimeout = async (/** @type {() => Promise<unknown>} */ check, /** @type {string} */ name) => {
+  /** @type {NodeJS.Timeout | undefined} */
+  let timer
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${name} health check timed out`)), parseTimeoutMs())
+  })
+
+  try {
+    await Promise.race([check(), timeout])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 const isPrivateHealthCheckRequest = (/** @type {import("express").Request} */ req) => {
@@ -80,8 +106,8 @@ const runHealthChecks = async () => {
   }
 
   try {
-    await checkPostgres()
-    await checkRedis()
+    await withTimeout(checkPostgres, 'Postgres')
+    await withTimeout(checkRedis, 'Redis')
 
     if (cacheTtlMs > 0) {
       cachedHealthCheck = {
