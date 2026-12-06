@@ -42,10 +42,28 @@ const withTimeout = async (/** @type {() => Promise<unknown>} */ check, /** @typ
   }
 }
 
-const isPrivateHealthCheckRequest = (/** @type {import("express").Request} */ req) => {
-  const ip = normalizeIpAddress(req.ip || req.socket?.remoteAddress)
+// Headers an edge or proxy uses to report the client it is forwarding.
+const CLIENT_ADDRESS_HEADERS = ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip']
 
-  return isPrivateIpv4(ip) || isPrivateIpv6(ip)
+const isPrivateAddress = (/** @type {string} */ ip) => isPrivateIpv4(ip) || isPrivateIpv6(ip)
+
+// req.ip cannot decide this: on Render every request reaches the app from a private
+// proxy, and if TRUST_PROXY counts fewer hops than the chain has, req.ip is that
+// proxy's address for public clients too. A probe counts as internal only when the
+// socket peer and every address any proxy reported are private. Proxies append the
+// real client address, so a spoofed header can add private entries but never
+// remove the public one.
+const isPrivateHealthCheckRequest = (/** @type {import("express").Request} */ req) => {
+  const addresses = [req.socket?.remoteAddress]
+  for (const header of CLIENT_ADDRESS_HEADERS) {
+    const value = req.headers?.[header]
+    const values = Array.isArray(value) ? value : [value]
+    values.forEach((entry) => addresses.push(...String(entry || '').split(',')))
+  }
+
+  const normalized = addresses.map(normalizeIpAddress).filter(Boolean)
+
+  return normalized.length > 0 && normalized.every(isPrivateAddress)
 }
 
 const hasValidHealthCheckKey = (/** @type {import("express").Request} */ req) => {

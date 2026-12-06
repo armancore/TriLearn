@@ -53,10 +53,16 @@ const createResponse = () => ({
   }
 })
 
-const createRequest = ({ ip = '203.0.113.10', healthKey = '' } = {}) => ({
+const createRequest = ({ ip = '203.0.113.10', healthKey = '', headers = {} } = {}) => ({
   ip,
+  socket: { remoteAddress: ip },
+  headers,
   get: (header) => (header.toLowerCase() === 'x-health-check-key' ? healthKey : '')
 })
+
+// Behind Render the socket peer is always Render's private proxy, and req.ip is a
+// private proxy hop too when TRUST_PROXY counts one hop fewer than the chain has.
+const behindRenderProxy = (headers) => createRequest({ ip: '10.204.3.7', headers })
 
 const withEnv = async (patch, fn) => {
   const originalEnv = { ...process.env }
@@ -274,5 +280,57 @@ test('healthCheckHandler allows private production probes without the key', asyn
 
     assert.equal(res.statusCode, 200)
     assert.deepEqual(res.body, { status: 'ok' })
+  })
+})
+
+const loadHealthyHandler = () => loadWithMocks(resolveFromTest('src', 'utils', 'healthCheck.js'), {
+  './prisma': {
+    $queryRaw: async () => {}
+  },
+  './redis': {
+    isRedisConfigured: () => false,
+    getReadyRedisClient: async () => null
+  }
+}).healthCheckHandler
+
+const assertHidden = async (req) => {
+  await withEnv({ NODE_ENV: 'production', HEALTHCHECK_KEY: 'health-secret' }, async () => {
+    const res = createResponse()
+    await loadHealthyHandler()(req, res)
+
+    assert.equal(res.statusCode, 404)
+    assert.deepEqual(res.body, { message: 'Route not found' })
+  })
+}
+
+test('healthCheckHandler hides health checks from public clients forwarded by a private proxy', async () => {
+  await assertHidden(behindRenderProxy({ 'x-forwarded-for': '203.0.113.10, 10.204.3.7' }))
+})
+
+test('healthCheckHandler hides health checks when a public client spoofs a private forwarded address', async () => {
+  await assertHidden(behindRenderProxy({ 'x-forwarded-for': '10.0.0.9, 203.0.113.10, 10.204.3.7' }))
+})
+
+test('healthCheckHandler hides health checks when the edge reports a public client address', async () => {
+  await assertHidden(behindRenderProxy({ 'cf-connecting-ip': '203.0.113.10' }))
+})
+
+test('healthCheckHandler still allows an internal probe whose whole chain is private', async () => {
+  await withEnv({ NODE_ENV: 'production', HEALTHCHECK_KEY: 'health-secret' }, async () => {
+    const res = createResponse()
+    await loadHealthyHandler()(behindRenderProxy({ 'x-forwarded-for': '10.0.0.9' }), res)
+
+    assert.equal(res.statusCode, 200)
+  })
+})
+
+test('healthCheckHandler still allows a public client that sends the health-check key', async () => {
+  await withEnv({ NODE_ENV: 'production', HEALTHCHECK_KEY: 'health-secret' }, async () => {
+    const res = createResponse()
+    const req = behindRenderProxy({ 'x-forwarded-for': '203.0.113.10, 10.204.3.7' })
+    req.get = (header) => (header.toLowerCase() === 'x-health-check-key' ? 'health-secret' : '')
+    await loadHealthyHandler()(req, res)
+
+    assert.equal(res.statusCode, 200)
   })
 })
