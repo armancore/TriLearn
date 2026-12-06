@@ -124,7 +124,10 @@ GET https://api.example.com/health
 ```
 
 If the monitor reaches the API from a public IP, add the
-`x-health-check-key: <HEALTHCHECK_KEY>` header. `/health` checks the process,
+`x-health-check-key: <HEALTHCHECK_KEY>` header. Monitors that cannot send
+custom headers can use `GET https://api.example.com/health?key=<HEALTHCHECK_KEY>`
+instead; `/health` is mounted before the request logger, so the key is not
+written to the app's logs. `/health` checks the process,
 PostgreSQL, and Redis when Redis is configured, and returns `503` when a
 required dependency is unavailable.
 

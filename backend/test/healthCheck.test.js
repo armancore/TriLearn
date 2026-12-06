@@ -334,3 +334,20 @@ test('healthCheckHandler still allows a public client that sends the health-chec
     assert.equal(res.statusCode, 200)
   })
 })
+
+const withQuery = (req, query) => Object.assign(req, { query })
+
+test('healthCheckHandler accepts the health-check key as a query parameter for monitors that cannot set headers', async () => {
+  await withEnv({ NODE_ENV: 'production', HEALTHCHECK_KEY: 'health-secret' }, async () => {
+    const res = createResponse()
+    const req = withQuery(behindRenderProxy({ 'x-forwarded-for': '203.0.113.10, 10.204.3.7' }), { key: 'health-secret' })
+    await loadHealthyHandler()(req, res)
+
+    assert.equal(res.statusCode, 200)
+  })
+})
+
+test('healthCheckHandler hides health checks when the query key is wrong or repeated', async () => {
+  await assertHidden(withQuery(behindRenderProxy({ 'x-forwarded-for': '203.0.113.10, 10.204.3.7' }), { key: 'wrong' }))
+  await assertHidden(withQuery(behindRenderProxy({ 'x-forwarded-for': '203.0.113.10, 10.204.3.7' }), { key: ['health-secret', 'health-secret'] }))
+})

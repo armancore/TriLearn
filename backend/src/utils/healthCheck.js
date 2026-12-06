@@ -3,6 +3,7 @@ const { getReadyRedisClient, isRedisConfigured } = require('./redis')
 const { isPrivateIpv4, isPrivateIpv6, normalizeIpAddress } = require('./network')
 
 const HEALTHCHECK_KEY_HEADER = 'x-health-check-key'
+const HEALTHCHECK_KEY_QUERY_PARAM = 'key'
 const DEFAULT_HEALTHCHECK_CACHE_TTL_MS = 60_000
 const DEFAULT_HEALTHCHECK_TIMEOUT_MS = 5_000
 /** @type {{expiresAt: number, error: unknown} | null} */
@@ -72,7 +73,14 @@ const hasValidHealthCheckKey = (/** @type {import("express").Request} */ req) =>
     return false
   }
 
-  return String(req.get(HEALTHCHECK_KEY_HEADER) || '').trim() === configuredKey
+  if (String(req.get(HEALTHCHECK_KEY_HEADER) || '').trim() === configuredKey) {
+    return true
+  }
+
+  // For uptime monitors whose plan cannot send custom headers. /health is mounted
+  // before the request logger, so the key in the URL is not written to app logs.
+  const queryKey = req.query?.[HEALTHCHECK_KEY_QUERY_PARAM]
+  return typeof queryKey === 'string' && queryKey.trim() === configuredKey
 }
 
 const isHealthCheckRequestAllowed = (/** @type {import("express").Request} */ req) => {
