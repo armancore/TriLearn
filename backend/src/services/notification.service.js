@@ -25,7 +25,7 @@ const listNotifications = async (context, result = createServiceResponder()) => 
   const [notifications, total, unreadCount] = await Promise.all([
     prisma.notification.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       skip,
       take: limit
     }),

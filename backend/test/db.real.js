@@ -135,6 +135,87 @@ test('POST /api/v1/auth/student-intake persists an application in the real datab
   }
 })
 
+test('staff can send an unconfirmed application a confirmation link, which confirms it without reopening it', async () => {
+  const { requestStudentApplicationConfirmation } = require('../src/services/studentApplications.service')
+  const email = `db-confirm-${crypto.randomUUID()}@example.com`
+  await cleanupStudentIntakeRecords(email)
+  const admin = await prisma.user.findFirst({ where: { role: 'ADMIN', deletedAt: null }, select: { id: true } })
+  try {
+    const application = await prisma.studentApplication.create({
+      data: {
+        fullName: 'Waiting Applicant', email, phone: '9800000000', fatherName: 'F', motherName: 'M', fatherPhone: '9800000001',
+        motherPhone: '9800000002', localGuardianName: 'G', localGuardianAddress: 'A', localGuardianPhone: '9800000003',
+        permanentAddress: 'P', temporaryAddress: 'T', dateOfBirth: new Date('2005-01-01'), preferredDepartment: 'BCA',
+        preferredSemester: 1, status: 'REVIEWED', reviewedBy: 'reviewer-1', reviewedAt: new Date()
+      }
+    })
+
+    /** @type {any} */
+    let body
+    await requestStudentApplicationConfirmation({ params: { id: application.id }, user: { id: admin?.id || 'admin', role: 'ADMIN' } }, {
+      ok: (/** @type {any} */ value) => { body = value },
+      withStatus: (/** @type {number} */ status, /** @type {any} */ value) => { throw new Error(`${status} ${value.message}`) }
+    })
+    assert.equal(typeof body.emailSent, 'boolean')
+    const pending = await prisma.studentApplication.findUnique({ where: { id: application.id } })
+    assert.deepEqual(pending?.pendingRevision, { confirmationOnly: true })
+    assert.equal(pending?.emailConfirmedAt, null)
+
+    const token = crypto.randomBytes(32).toString('hex')
+    await prisma.studentApplication.update({ where: { id: application.id }, data: { pendingRevisionTokenHash: hashEmailVerificationToken(token) } })
+    const { agent, csrfToken } = await createCsrfAgent()
+    const confirmation = await agent
+      .post('/api/v1/auth/student-intake/confirm')
+      .set('Origin', trustedOrigin)
+      .set('Cookie', [`csrfToken=${csrfToken}`])
+      .set('X-CSRF-Token', csrfToken)
+      .send({ token })
+    assert.equal(confirmation.status, 200)
+
+    const confirmed = await prisma.studentApplication.findUnique({ where: { id: application.id } })
+    assert.ok(confirmed?.emailConfirmedAt instanceof Date)
+    // Confirmed as it stood: still reviewed, by the same reviewer, same details.
+    assert.equal(confirmed?.status, 'REVIEWED')
+    assert.equal(confirmed?.reviewedBy, 'reviewer-1')
+    assert.equal(confirmed?.fullName, 'Waiting Applicant')
+    assert.equal(confirmed?.pendingRevision, null)
+  } finally {
+    await cleanupStudentIntakeRecords(email)
+  }
+})
+
+test('paging through applications created at the same moment lists each exactly once', async () => {
+  const { getStudentApplications } = require('../src/services/studentApplications.service')
+  const createdAt = new Date('2020-01-01T00:00:00.000Z')
+  const emails = Array.from({ length: 7 }, (_, index) => `db-tie-${index}-${crypto.randomUUID()}@example.com`)
+  try {
+    await prisma.studentApplication.createMany({
+      data: emails.map((email) => ({
+        fullName: 'Tie Applicant', email, phone: '9800000000', fatherName: 'F', motherName: 'M', fatherPhone: '9800000001',
+        motherPhone: '9800000002', localGuardianName: 'G', localGuardianAddress: 'A', localGuardianPhone: '9800000003',
+        permanentAddress: 'P', temporaryAddress: 'T', dateOfBirth: new Date('2005-01-01'), preferredDepartment: 'BCA',
+        preferredSemester: 1, status: 'CONVERTED', emailConfirmedAt: createdAt, createdAt
+      }))
+    })
+    /** @type {string[]} */
+    const seen = []
+    for (let page = 1; ; page += 1) {
+      /** @type {any} */
+      let body
+      await getStudentApplications({ query: { status: 'CONVERTED', page: String(page), limit: '2' }, user: { role: 'ADMIN' } }, {
+        ok: (/** @type {any} */ value) => { body = value },
+        withStatus: () => { throw new Error('unexpected status') }
+      })
+      seen.push(...body.applications.map((/** @type {{ email: string }} */ application) => application.email))
+      if (body.applications.length < 2) break
+    }
+    // Every one of the tied rows appears once, wherever it falls in the pages.
+    assert.deepEqual(emails.map((email) => seen.filter((value) => value === email).length), emails.map(() => 1))
+  } finally {
+    await prisma.studentApplication.deleteMany({ where: { email: { in: emails } } })
+  }
+})
+
 test('publishing reads the students to tell from the rows the update changed', async () => {
   // The query shape publishMarks relies on: an update that returns the rows
   // it changed, with the fields used to find their students.

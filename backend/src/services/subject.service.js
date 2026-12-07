@@ -287,7 +287,7 @@ const getAllSubjects = async (context, result = createServiceResponder()) => {
       skip,
       take: limit,
       include: subjectListInclude,
-      orderBy: { createdAt: 'desc' }
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }]
     }),
     prisma.subject.count({ where: visibleFilters })
   ])

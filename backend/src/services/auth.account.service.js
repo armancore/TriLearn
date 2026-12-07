@@ -37,8 +37,10 @@ const sendApplicationRevisionEmail = async ({ email, name, token, applicationId,
   const { subject, html, text } = template({ name, confirmUrl: buildApplicationRevisionUrl(token) })
   try {
     await sendMail({ to: email, subject, html, text })
+    return true
   } catch (error) {
     logger.error('Application revision email failed', { applicationId, message: errorInfo(error).message })
+    return false
   }
 }
 
@@ -225,6 +227,23 @@ const confirmStudentIntake = async (context, result = createServiceResponder()) 
     }
 
     const revision = /** @type {Record<string, unknown>} */ (application.pendingRevision)
+
+    // Staff asked the owner to confirm the application as it stands: it is
+    // marked confirmed and otherwise left as it is, review state included.
+    if (revision.confirmationOnly === true) {
+      const confirmed = await tx.studentApplication.updateMany({
+        where: {
+          id: application.id,
+          pendingRevisionTokenHash: tokenHash,
+          status: application.status,
+          linkedUserId: application.linkedUserId ?? null,
+          updatedAt: application.updatedAt
+        },
+        data: { emailConfirmedAt: new Date(), ...clearRevision }
+      })
+      return confirmed.count === 1 ? 'confirmed' : 'invalid'
+    }
+
     // The department row stays locked until the application is written, so it
     // cannot be renamed (and its old name reused) in between.
     const departmentRows = typeof revision.departmentId === 'string'
@@ -273,6 +292,9 @@ const confirmStudentIntake = async (context, result = createServiceResponder()) 
     return claimed.count === 1 ? 'applied' : 'invalid'
   })
 
+  if (outcome === 'confirmed') {
+    return result.ok({ message: 'Thank you. Your application is confirmed and will be reviewed.' })
+  }
   if (outcome !== 'applied') {
     return result.withStatus(400, { message: INVALID_REVISION_LINK_MESSAGE })
   }
@@ -440,6 +462,7 @@ const getActivity = async (context, result = createServiceResponder()) => {
 
 
 module.exports = {
+  sendApplicationRevisionEmail,
   register,
   submitStudentIntake,
   confirmStudentIntake,

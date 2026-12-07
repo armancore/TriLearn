@@ -14,6 +14,7 @@ const {
   updateStudentApplicationStatus,
   createStudentFromApplication,
   resendStudentApplicationCredentials,
+  requestStudentApplicationConfirmation,
   deleteStudentApplication
 } = require('../controllers/studentApplications.controller')
 const {
@@ -76,6 +77,7 @@ router.get('/student-applications', allowRoles('ADMIN', 'COORDINATOR'), validate
 router.patch('/student-applications/:id/status', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.admin.updateStudentApplicationStatus), updateStudentApplicationStatus)
 router.post('/student-applications/:id/create-account', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.admin.createStudentFromApplication), createStudentFromApplication)
 router.post('/student-applications/:id/resend-credentials', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.admin.studentApplicationId), resendStudentApplicationCredentials)
+router.post('/student-applications/:id/request-confirmation', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.admin.studentApplicationId), requestStudentApplicationConfirmation)
 router.delete('/student-applications/:id', allowRoles('ADMIN', 'COORDINATOR'), validate(schemas.admin.studentApplicationId), deleteStudentApplication)
 router.post('/users/coordinator', allowRoles('ADMIN'), validate(schemas.admin.createCoordinator), createCoordinator)
 // Coordinators may create gatekeepers for physical gate operations, but only

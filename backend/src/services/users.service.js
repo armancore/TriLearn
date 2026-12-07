@@ -599,8 +599,8 @@ const getAllUsers = async (context, result = createServiceResponder()) => {
       coordinator: true
       },
       orderBy: shouldSortStudentsByName
-        ? [{ name: 'asc' }, { student: { rollNumber: 'asc' } }]
-        : { createdAt: 'desc' }
+        ? [{ name: 'asc' }, { student: { rollNumber: 'asc' } }, { id: 'asc' }]
+        : [{ createdAt: 'desc' }, { id: 'desc' }]
     }),
     prisma.user.count({ where: filters })
   ])

@@ -303,7 +303,7 @@ const getAllNotices = async (context, result = createServiceResponder()) => {
       include: {
         user: { select: { name: true, role: true } }
       },
-      orderBy: { createdAt: 'desc' }
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }]
     }),
     prisma.notice.count({ where: filters })
   ])

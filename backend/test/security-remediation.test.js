@@ -1100,24 +1100,43 @@ test('a coordinator cannot decide an absence appeal once the student or coordina
   assert.deepEqual(claims, [])
 })
 
-test('a timetable notice queued for storage is dropped if the class changed before it is stored', async () => {
+test('a timetable notice queued for storage is dropped if the class or its audience changed before it is stored', async () => {
   const { keepCurrentRoutineRecords } = require('../src/utils/routineNotificationRecords')
-  const announced = { event: 'ROUTINE_UPDATED', routineId: 'r1', subjectId: 's1', department: 'BCA', semester: 1, section: 'A', dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00', classType: 'LECTURE', note: 'Bring the lab manual' }
+  const announced = { event: 'ROUTINE_UPDATED', routineId: 'r1', subjectId: 's1', instructorId: 'inst-1', department: 'BCA', semester: 1, section: 'A', dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00', classType: 'LECTURE', note: 'Bring the lab manual' }
   const record = (/** @type {string} */ userId, metadata = announced) => ({ userId, type: 'ROUTINE_UPDATED', title: 'Routine updated', message: 'm', metadata })
-  const queries = []
-  const client = (/** @type {Record<string, any>[]} */ rows) => ({ $queryRaw: async (/** @type {any} */ sql) => { queries.push(sql); return rows } })
-  const asNow = { id: 'r1', subjectId: 's1', department: 'BCA', semester: 1, section: 'A', dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00', classType: 'LECTURE', note: 'Bring the lab manual' }
+  const asNow = { id: 'r1', subjectId: 's1', instructorId: 'inst-1', department: 'BCA', semester: 1, section: 'A', dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00', classType: 'LECTURE', note: 'Bring the lab manual' }
   const other = { userId: 'u9', type: 'MARKS_PUBLISHED', title: 't', message: 'm', metadata: { subjectId: 's1' } }
+  /** @type {string[]} */
+  let queries = []
+  const client = (/** @type {Record<string, any>[]} */ rows, { students = ['student-1'], instructors = { 'inst-1': 'teacher-1', 'inst-2': 'teacher-2' } } = {}) => {
+    queries = []
+    return {
+      $queryRaw: async (/** @type {string[]} */ sql) => {
+        const text = sql.join('?')
+        queries.push(text)
+        return text.includes('FROM "Routine"') ? rows : []
+      },
+      student: { findMany: async () => students.map((userId) => ({ userId })) },
+      instructor: { findUnique: async ({ where }) => (instructors[where.id] ? { userId: instructors[where.id] } : null) },
+      coordinator: { findMany: async () => [] }
+    }
+  }
 
-  // Still as announced: stored. The class rows were locked for the insert.
-  assert.equal((await keepCurrentRoutineRecords([record('u1'), other], { client: client([asNow]) })).length, 2)
-  assert.match(queries[0].join(''), /FOR SHARE/)
+  // Still as announced, to the class's audience: stored, with the class and
+  // the recipients' records locked for the insert.
+  assert.equal((await keepCurrentRoutineRecords([record('student-1'), record('teacher-1'), other], { client: client([asNow]) })).length, 3)
+  assert.ok(queries.every((text) => text.includes('FOR SHARE')))
+  assert.ok(queries.some((text) => text.includes('FROM "User"')))
   // Staff withdrew the note in between: not stored, other records unaffected.
-  assert.deepEqual(await keepCurrentRoutineRecords([record('u1'), other], { client: client([{ ...asNow, note: null }]) }), [other])
+  assert.deepEqual(await keepCurrentRoutineRecords([record('student-1'), other], { client: client([{ ...asNow, note: null }]) }), [other])
   // The class was removed: not stored.
-  assert.deepEqual(await keepCurrentRoutineRecords([record('u1')], { client: client([]) }), [])
+  assert.deepEqual(await keepCurrentRoutineRecords([record('student-1')], { client: client([]) }), [])
+  // The class was handed to another instructor: the former one is not told.
+  assert.deepEqual(await keepCurrentRoutineRecords([record('teacher-1')], { client: client([{ ...asNow, instructorId: 'inst-2' }]) }), [])
+  // A student who left the cohort (or was disabled) is not told.
+  assert.deepEqual(await keepCurrentRoutineRecords([record('student-1')], { client: client([asNow], { students: [] }) }), [])
   // A removal notice describes a class that is gone and is kept.
-  const removal = record('u1', { ...announced, event: 'ROUTINE_DELETED', note: null })
+  const removal = record('student-1', { ...announced, event: 'ROUTINE_DELETED', note: null })
   assert.deepEqual(await keepCurrentRoutineRecords([removal], { client: client([]) }), [removal])
 })
 

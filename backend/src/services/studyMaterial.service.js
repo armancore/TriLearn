@@ -197,7 +197,7 @@ const getAllMaterials = async (context, result = createServiceResponder()) => {
         instructor: { include: { user: { select: { name: true } } } },
         subject: { select: { name: true, code: true } }
       },
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       skip,
       take: limit
     }),

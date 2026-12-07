@@ -176,7 +176,7 @@ const getStudentApplications = async (context, result = createServiceResponder()
   const [applications, total] = await Promise.all([
     prisma.studentApplication.findMany({
       where: filters,
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       skip,
       take: limit,
       omit: APPLICATION_RESPONSE_OMIT
@@ -681,6 +681,78 @@ const resendStudentApplicationCredentials = async (context, result = createServi
   return resendStudentCredentials(context, result, linkedUser, application.id, coordinatorDepartments)
 }
 
+/**
+ * Emails the applicant a link to confirm an application not yet confirmed
+ * from its email address (one made before confirmation was required, or
+ * whose first link expired). Confirming marks it confirmed and leaves it
+ * otherwise as it is; only then can it be made into an account.
+ * @param {any} context - Service context.
+ * @returns {Promise<any>} Service result.
+ */
+const requestStudentApplicationConfirmation = async (context, result = createServiceResponder()) => {
+  const { id } = context.params
+  const application = await prisma.studentApplication.findUnique({
+    where: { id },
+    select: { id: true, email: true, fullName: true, status: true, preferredDepartment: true, emailConfirmedAt: true }
+  })
+
+  if (!application) {
+    return result.withStatus(404, { message: 'Student application not found' })
+  }
+
+  const coordinatorDepartments = getCoordinatorDepartments(context)
+  if (
+    coordinatorDepartments.length > 0 &&
+    !coordinatorDepartments.includes(application.preferredDepartment ?? '')
+  ) {
+    return result.withStatus(403, { message: 'You can only manage applications in your own department' })
+  }
+
+  if (application.status === 'CONVERTED' || application.emailConfirmedAt) {
+    return result.withStatus(400, { message: 'This application is already confirmed' })
+  }
+
+  const confirmation = createEmailVerificationToken()
+  // Only while it is still unconfirmed. A pending resubmission it replaces was
+  // never confirmed either; its owner can submit it again.
+  const stored = await prisma.studentApplication.updateMany({
+    where: { id, emailConfirmedAt: null, status: { not: 'CONVERTED' } },
+    data: {
+      pendingRevision: { confirmationOnly: true },
+      pendingRevisionTokenHash: confirmation.tokenHash,
+      pendingRevisionExpiresAt: confirmation.expiresAt
+    }
+  })
+  if (stored.count !== 1) {
+    return result.withStatus(409, { message: 'This application changed meanwhile. Reload it and try again.' })
+  }
+
+  const { sendApplicationRevisionEmail } = require('./auth.account.service')
+  const emailSent = await sendApplicationRevisionEmail({
+    email: application.email,
+    name: application.fullName,
+    token: confirmation.token,
+    applicationId: application.id,
+    firstConfirmation: true
+  })
+
+  result.ok({
+    message: emailSent
+      ? 'A confirmation link was sent to the applicant.'
+      : 'The confirmation email could not be delivered. Try again later.',
+    emailSent
+  })
+
+  await recordAuditLog({
+    actorId: context.user.id,
+    actorRole: context.user.role,
+    action: 'STUDENT_APPLICATION_CONFIRMATION_REQUESTED',
+    entityType: 'StudentApplication',
+    entityId: application.id,
+    metadata: { emailSent }
+  })
+}
+
 const reviewStudentApplication = updateStudentApplicationStatus
 const convertStudentApplication = createStudentFromApplication
 
@@ -692,6 +764,7 @@ module.exports = {
   convertStudentApplication,
   createStudentFromApplication,
   resendStudentApplicationCredentials,
+  requestStudentApplicationConfirmation,
   deleteStudentApplication,
   buildStudentIdPrefix,
   generateStudentId

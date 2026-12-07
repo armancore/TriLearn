@@ -139,7 +139,7 @@ const getAttendanceBySubject = async (context, result = createServiceResponder()
         student: { select: teachingStudentSelect },
         subject: { select: { name: true, code: true } }
       },
-      orderBy: [{ date: 'desc' }, { student: { rollNumber: 'asc' } }],
+      orderBy: [{ date: 'desc' }, { student: { rollNumber: 'asc' } }, { id: 'asc' }],
       skip,
       take: limit
     }),
@@ -240,7 +240,7 @@ const getMyAttendance = async (context, result = createServiceResponder()) => {
     prisma.attendance.findMany({
       where: { studentId: student.id },
       include: { subject: { select: { name: true, code: true } } },
-      orderBy: { date: 'desc' },
+      orderBy: [{ date: 'desc' }, { id: 'desc' }],
       skip,
       take: limit
     }),

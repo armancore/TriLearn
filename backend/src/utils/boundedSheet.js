@@ -101,6 +101,13 @@ const measureWorksheetXml = (xml) => {
   return { lastRow, lastColumn, cells, expandedCells, definedColumns }
 }
 
+// The ZIP reader ExcelJS itself uses, loaded from where ExcelJS loads it. The
+// worksheets are found by the names it gives the entries: it resolves "." and
+// ".." in a name and prefers a name stored in the Unicode path field, so the
+// raw names in the archive's directory are not what ExcelJS goes by.
+// eslint-disable-next-line n/no-extraneous-require
+const JSZip = require(require.resolve('jszip', { paths: [path.dirname(require.resolve('exceljs/package.json'))] }))
+
 // The CSV parser ExcelJS itself uses, loaded from where ExcelJS loads it, so
 // the size check reads every file exactly as the workbook reader will. It is
 // ExcelJS's dependency, not ours, on purpose: a copy of our own could differ.
@@ -151,7 +158,7 @@ const measureCsv = (buffer, { maxRows, maxColumns }) => new Promise((resolve, re
  * Loading a workbook builds a cell model for every row and cell, so a sheet
  * with a few hundred thousand rows, or one stray cell far down or far to the
  * right, costs that memory before any count can be taken from it. Here an
- * XLSX file's worksheet XML is measured while the ZIP limits are checked, and
+ * XLSX file's worksheets, found by the names ExcelJS reads them under, are measured once the ZIP limits are checked, and
  * the workbook is only loaded once every sheet is within `maxRows` data rows
  * and `maxColumns` columns. A CSV file is first read row by row with the
  * same parser ExcelJS uses, building no cells, and only then loaded.
@@ -174,18 +181,24 @@ const readBoundedFirstSheet = async ({ buffer, extension, maxRows, maxColumns, m
     return workbook.worksheets[0] || null
   }
 
-  assertZipWithinLimits(buffer, {
-    inspectEntry: (name, data) => {
-      if (!WORKSHEET_ENTRY.test(name)) return
-      const { lastRow, lastColumn, cells, expandedCells, definedColumns } = measureWorksheetXml(data)
-      // The header row is allowed on top of maxRows data rows.
-      if (lastRow > maxRows + 1) throw createSheetLimitError(messages.rows)
-      const cellBudget = (maxRows + 1) * maxColumns
-      if (lastColumn > maxColumns || cells > cellBudget || expandedCells > cellBudget || definedColumns > MAX_DEFINED_COLUMNS) {
-        throw createSheetLimitError(messages.columns)
-      }
+  // The entry count and inflated size of the whole archive come first, so
+  // reading any entry below stays within them.
+  assertZipWithinLimits(buffer)
+
+  // Then every entry ExcelJS will load as a worksheet, by the name ExcelJS
+  // will give it, is measured. Opening the archive inflates nothing until an
+  // entry is read.
+  const zip = await JSZip.loadAsync(buffer)
+  for (const entry of Object.values(zip.files)) {
+    if (entry.dir || !WORKSHEET_ENTRY.test(entry.name)) continue
+    const { lastRow, lastColumn, cells, expandedCells, definedColumns } = measureWorksheetXml(await entry.async('nodebuffer'))
+    // The header row is allowed on top of maxRows data rows.
+    if (lastRow > maxRows + 1) throw createSheetLimitError(messages.rows)
+    const cellBudget = (maxRows + 1) * maxColumns
+    if (lastColumn > maxColumns || cells > cellBudget || expandedCells > cellBudget || definedColumns > MAX_DEFINED_COLUMNS) {
+      throw createSheetLimitError(messages.columns)
     }
-  })
+  }
 
   await workbook.xlsx.load(/** @type {ArrayBuffer} */ (Uint8Array.from(buffer).buffer))
   return workbook.worksheets[0] || null

@@ -887,6 +887,28 @@ test('an XLSX file whose column definitions run past the widest sheet is refused
   assert.equal(sheet?.getRow(1).getCell(1).value, 'name')
 })
 
+test('a worksheet stored under a name ExcelJS resolves differently is still measured', async () => {
+  const path = require('node:path')
+  const ExcelJS = require('exceljs')
+  // eslint-disable-next-line n/no-extraneous-require
+  const JSZip = require(require.resolve('jszip', { paths: [path.dirname(require.resolve('exceljs/package.json'))] }))
+  const { readBoundedFirstSheet } = require('../src/utils/boundedSheet')
+  const workbook = new ExcelJS.Workbook()
+  workbook.addWorksheet('Students').addRow(['name', 'email'])
+  const zip = await JSZip.loadAsync(await workbook.xlsx.writeBuffer())
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml').async('string')
+  zip.remove('xl/worksheets/sheet1.xml')
+  // The raw name does not look like a worksheet; ExcelJS's reader resolves
+  // the ".." and loads it as xl/worksheets/sheet1.xml, far past the row limit.
+  zip.file('xl/x/../worksheets/sheet1.xml', sheetXml.replace('</sheetData>', '<row r="70000"><c r="A70000" t="inlineStr"><is><t>x</t></is></c></row></sheetData>'))
+  const bytes = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' })
+  assert.ok(bytes.includes(Buffer.from('xl/x/../worksheets/sheet1.xml')))
+  await assert.rejects(
+    readBoundedFirstSheet({ buffer: bytes, extension: '.xlsx', maxRows: 10, maxColumns: 30, messages: { rows: 'too many rows', columns: 'too many columns' } }),
+    /too many rows/
+  )
+})
+
 test('a CSV longer than the row limit is refused, and one at the limit is read whole', async () => {
   const { readBoundedFirstSheet } = require('../src/utils/boundedSheet')
   const messages = { rows: 'too many rows', columns: 'too many columns' }

@@ -5,6 +5,7 @@ const crypto = require('crypto')
 const prisma = require('./prisma')
 const { createNotifications } = require('./notifications')
 const { inferRoutineLink } = require('./notificationLinks')
+const { getRoutineNotificationRecipients } = require('./routineNotificationRecords')
 const {
   ROUTINE_NOTIFICATION_JOB,
   notificationQueue
@@ -30,50 +31,6 @@ const getRoutineInclude = () => ({
     }
   }
 })
-
-/** @param {{department: string | null, semester: number, section: string | null, instructorId: string}} options */
-const getRoutineNotificationRecipients = async ({ department, semester, section, instructorId }) => {
-  const [students, instructor, coordinators] = await Promise.all([
-    prisma.student?.findMany
-      ? prisma.student.findMany({
-          where: {
-            semester,
-            ...(department ? { department } : {}),
-            ...(section ? { section } : {}),
-            user: {
-              isActive: true
-            }
-          },
-          select: {
-            userId: true
-          }
-        })
-      : Promise.resolve([]),
-    prisma.instructor?.findUnique
-      ? prisma.instructor.findUnique({
-          where: { id: instructorId },
-          select: { userId: true }
-        })
-      : Promise.resolve(null),
-    department && prisma.coordinator?.findMany
-      ? prisma.coordinator.findMany({
-          where: {
-            department,
-            user: {
-              isActive: true
-            }
-          },
-          select: { userId: true }
-        })
-      : Promise.resolve([])
-  ])
-
-  return [
-    ...students.map((student) => ({ userId: student.userId, role: 'STUDENT' })),
-    ...coordinators.map((coordinator) => ({ userId: coordinator.userId, role: 'COORDINATOR' })),
-    instructor?.userId ? { userId: instructor.userId, role: 'INSTRUCTOR' } : null
-  ].filter((recipient) => recipient !== null)
-}
 
 /** @param {{department: string | null, semester: number, section: string | null}} scope */
 const getRoutineAudienceLabel = ({ department, semester, section }) => {
@@ -106,6 +63,7 @@ const notifyRoutineRecipients = async ({ recipients, routine, event, title, mess
       event,
       routineId: routine.id,
       subjectId: routine.subjectId,
+      instructorId: routine.instructorId || null,
       department: routine.department || null,
       semester: routine.semester,
       section: routine.section || null,

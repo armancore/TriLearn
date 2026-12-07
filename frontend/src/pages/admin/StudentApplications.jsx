@@ -31,6 +31,7 @@ const StudentApplications = () => {
   const [creatingAccount, setCreatingAccount] = useState(false)
   const [deletingApplication, setDeletingApplication] = useState(false)
   const [resendingCredentials, setResendingCredentials] = useState(false)
+  const [requestingConfirmation, setRequestingConfirmation] = useState(false)
   const { departments, loadDepartments } = useReferenceData()
   const [applicationToDelete, setApplicationToDelete] = useState(null)
   const [accountForm, setAccountForm] = useState({
@@ -139,6 +140,27 @@ const StudentApplications = () => {
       setError(getFriendlyErrorMessage(requestError, 'Unable to resend the sign-in details right now.'))
     } finally {
       setResendingCredentials(false)
+    }
+  }
+
+  // An unconfirmed application can only become an account once its owner
+  // confirms it; this sends them the link again.
+  const requestConfirmation = async () => {
+    if (!selectedApplication) return
+    try {
+      setRequestingConfirmation(true)
+      setError('')
+      const res = await api.post(`/admin/student-applications/${selectedApplication.id}/request-confirmation`)
+      if (res.data.emailSent) {
+        setSuccess(res.data.message)
+        setSelectedApplication(null)
+      } else {
+        setError(res.data.message)
+      }
+    } catch (requestError) {
+      setError(getFriendlyErrorMessage(requestError, 'Unable to send the confirmation link right now.'))
+    } finally {
+      setRequestingConfirmation(false)
     }
   }
 
@@ -289,7 +311,12 @@ const StudentApplications = () => {
                 <h3 className="font-semibold text-[var(--color-heading)]">Create Student Account</h3>
                 {error ? <Alert type="error" message={error} /> : null}
                 {!selectedApplication.emailConfirmedAt ? (
-                  <Alert type="info" message="The applicant has not confirmed this application from their email yet. An account can be created once they do." />
+                  <>
+                    <Alert type="info" message="The applicant has not confirmed this application from their email yet. An account can be created once they do." />
+                    <button type="button" disabled={requestingConfirmation} onClick={requestConfirmation} className="grade-merit w-full rounded-lg border py-2 font-medium disabled:opacity-50">
+                      {requestingConfirmation ? 'Sending...' : 'Send Confirmation Link'}
+                    </button>
+                  </>
                 ) : null}
                 <div className="rounded-lg border border-[var(--color-card-border)] bg-[var(--color-surface-muted)] px-3 py-2">
                   <p className="text-xs font-medium text-[var(--color-text-muted)]">Student ID</p>

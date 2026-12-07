@@ -148,7 +148,9 @@ const getAllTasks = async (/** @type {ReturnType<typeof import('../utils/control
         instructor: { include: { user: { select: { name: true } } } },
         _count: { select: { submissions: true } }
       },
-      orderBy: { dueDate: 'asc' },
+      // The id settles ties (a shared deadline), so the order is the same
+      // on every page and none is repeated or skipped.
+      orderBy: [{ dueDate: 'asc' }, { id: 'asc' }],
       skip,
       take: limit
     }),

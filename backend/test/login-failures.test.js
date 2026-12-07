@@ -50,7 +50,7 @@ test('the Redis counter increments and sets its expiry in one atomic script', as
   assert.equal(commands[0][0], 'EVAL')
   assert.match(commands[0][1], /INCR[\s\S]*PEXPIRE/)
   assert.equal(commands[0][2], '1')
-  assert.deepEqual(commands[0].slice(4), ['900000', '5'])
+  assert.deepEqual(commands[0].slice(4, 6), ['900000', '5'])
 
   await getLoginFailures('someone@example.com')
   assert.equal(commands[1][0], 'EVAL')
@@ -81,23 +81,43 @@ test('the memory fallback sweep removes expired one-off addresses', async () => 
 
 test('failures counted before the password changed do not lock out the new password', async () => {
   const commands = []
+  const startedAt = Date.now() - 10 * 60_000
   // Redis was unavailable when the reset tried to clear the counter: it comes
-  // back still holding five failures whose window began ten minutes ago.
+  // back still holding five failures, the first of them ten minutes ago. The
+  // reply is slow, which must not change the answer: the start is recorded,
+  // not worked out from the time left.
   const redis = {
     sendCommand: async (args) => {
       commands.push(args)
-      return [5, 5 * 60_000]
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      return [5, 5 * 60_000, String(startedAt)]
     },
     del: async (key) => { commands.push(['DEL', key]) }
   }
   const { getLoginFailures } = loadCounter(redis)
   const windowMs = 15 * 60_000
 
-  const tenMinutesAgo = new Date(Date.now() - 10 * 60_000)
   assert.equal((await getLoginFailures('owner@example.com', { windowMs, notBefore: null })).count, 5)
-  assert.equal((await getLoginFailures('owner@example.com', { windowMs, notBefore: new Date(tenMinutesAgo.getTime() - 60_000) })).count, 5, 'failures after the change still count')
+  assert.equal((await getLoginFailures('owner@example.com', { windowMs, notBefore: new Date(startedAt - 1) })).count, 5, 'failures after the change still count')
+  assert.ok(!commands.some((command) => command[0] === 'DEL'))
 
-  const changedAfterFailures = new Date(Date.now() - 60_000)
-  assert.equal((await getLoginFailures('owner@example.com', { windowMs, notBefore: changedAfterFailures })).count, 0)
+  // Changed 50 ms after the first failure: everything counted was against the old password.
+  assert.equal((await getLoginFailures('owner@example.com', { windowMs, notBefore: new Date(startedAt + 50) })).count, 0)
   assert.ok(commands.some((command) => command[0] === 'DEL'), 'the stale counter is cleared')
+})
+
+test('the first failure records when the counter started', async () => {
+  const commands = []
+  const redis = { sendCommand: async (args) => { commands.push(args); return [1, 900000, args[6]] } }
+  const { recordLoginFailure } = loadCounter(redis)
+  const before = Date.now()
+  await recordLoginFailure('someone@example.com', { windowMs: 900000, lockAt: 5 })
+  assert.match(commands[0][1], /HSET[\s\S]*startedAt/)
+  assert.ok(Number(commands[0][6]) >= before)
+
+  // Without Redis the memory counter records it too.
+  const memory = loadCounter()
+  await memory.recordLoginFailure('local@example.com', { windowMs: 900000, lockAt: 5 })
+  assert.equal((await memory.getLoginFailures('local@example.com', { windowMs: 900000, notBefore: new Date(before - 1000) })).count, 1)
+  assert.equal((await memory.getLoginFailures('local@example.com', { windowMs: 900000, notBefore: new Date(Date.now() + 1000) })).count, 0)
 })

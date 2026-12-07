@@ -74,7 +74,7 @@ const getPublishedStudentMarks = async ({ studentId, examType, skip, take }) => 
       include: {
         subject: { select: { name: true, code: true, semester: true } }
       },
-      orderBy: { subject: { code: 'asc' } },
+      orderBy: [{ subject: { code: 'asc' } }, { id: 'asc' }],
       ...(typeof skip === 'number' ? { skip } : {}),
       ...(typeof take === 'number' ? { take } : {})
     }),
@@ -944,9 +944,12 @@ const getMarksBySubject = async (context, result = createServiceResponder()) => 
         student: { select: teachingStudentSelect },
         subject: { select: { name: true, code: true } }
       },
+      // The id settles ties (marks saved together share a time), so the
+      // order is the same on every page and none is repeated or skipped.
       orderBy: [
         { examType: 'asc' },
-        { createdAt: 'desc' }
+        { createdAt: 'desc' },
+        { id: 'asc' }
       ],
       skip,
       take: limit
@@ -1010,7 +1013,8 @@ const getMarksReview = async (context, result = createServiceResponder()) => {
       orderBy: [
         { examType: 'asc' },
         { subject: { code: 'asc' } },
-        { student: { rollNumber: 'asc' } }
+        { student: { rollNumber: 'asc' } },
+        { id: 'asc' }
       ],
       skip,
       take: limit

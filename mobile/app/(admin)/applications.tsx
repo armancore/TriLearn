@@ -41,6 +41,7 @@ export default function AdminApplicationsScreen() {
   const [selected, setSelected] = useState<StudentApplication | null>(null);
   const [pendingReviewId, setPendingReviewId] = useState<string | null>(null);
   const [pendingResendId, setPendingResendId] = useState<string | null>(null);
+  const [pendingConfirmationId, setPendingConfirmationId] = useState<string | null>(null);
   const [list, setList] = useState<ApplicationList>('PENDING');
   // The roll number is assigned by the server, so the form has no field for it.
   const [form, setForm] = useState({ department: '', semester: '', section: '' });
@@ -72,6 +73,20 @@ export default function AdminApplicationsScreen() {
     onError: (error) => toast.error(error, 'Could not resend the sign-in details.'),
     onSuccess: (data) => toast.success(data?.message || 'Sign-in details sent again.'),
     onSettled: () => setPendingResendId(null),
+  });
+
+  // An unconfirmed application becomes an account only once its owner
+  // confirms it; this sends them the link again.
+  const confirmationMutation = useMutation({
+    mutationFn: async (id: string) =>
+      (await api.post<{ message: string; emailSent: boolean }>(`/admin/student-applications/${id}/request-confirmation`)).data,
+    onMutate: (id) => setPendingConfirmationId(id),
+    onError: (error) => toast.error(error, 'Could not send the confirmation link.'),
+    onSuccess: (data) => {
+      if (data?.emailSent) toast.success(data.message);
+      else toast.showError(data?.message || 'The confirmation email could not be delivered.');
+    },
+    onSettled: () => setPendingConfirmationId(null),
   });
 
   const reviewMutation = useMutation({
@@ -250,18 +265,24 @@ export default function AdminApplicationsScreen() {
                   />
                 </View>
                 <View style={{ flex: 1 }}>
-                  <Button
-                    accessibilityHint={
-                      item.emailConfirmedAt
-                        ? `Opens the account form for ${item.fullName}`
-                        : 'Available once the applicant confirms the application from their email'
-                    }
-                    accessibilityLabel={`Create account for ${item.fullName}`}
-                    disabled={!item.emailConfirmedAt}
-                    label="Create account"
-                    onPress={() => openCreate(item)}
-                    size="sm"
-                  />
+                  {item.emailConfirmedAt ? (
+                    <Button
+                      accessibilityHint={`Opens the account form for ${item.fullName}`}
+                      accessibilityLabel={`Create account for ${item.fullName}`}
+                      label="Create account"
+                      onPress={() => openCreate(item)}
+                      size="sm"
+                    />
+                  ) : (
+                    <Button
+                      accessibilityHint={`Emails ${item.fullName} a link to confirm the application; an account can be created once they do`}
+                      accessibilityLabel={`Send ${item.fullName} a confirmation link`}
+                      label="Send confirm link"
+                      loading={pendingConfirmationId === item.id}
+                      onPress={() => confirmationMutation.mutate(item.id)}
+                      size="sm"
+                    />
+                  )}
                 </View>
               </View>
               )}

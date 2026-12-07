@@ -135,7 +135,7 @@ const getAbsenceTicketsForStaff = async (context, result = createServiceResponde
         student: { select: teachingStudentSelect },
         attendance: { include: { subject: { select: { id: true, name: true, code: true } } } }
       },
-      orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
+      orderBy: [{ status: 'asc' }, { createdAt: 'desc' }, { id: 'desc' }],
       skip,
       take: limit
     }),
