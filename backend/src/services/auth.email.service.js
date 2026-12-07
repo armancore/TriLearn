@@ -15,6 +15,7 @@ const { normalizeEmail } = require('../utils/adminHelpers')
 const { hashToken } = require('../utils/token')
 const { waitForMinimumDuration } = require('./auth.shared.service')
 const { buildPublicAppLink } = require('../utils/publicUrl')
+const { clearLoginFailures } = require('../utils/loginFailures')
 
 const isPasswordResetEnabled = () => process.env.ENABLE_PASSWORD_RESET === 'true'
 const FORGOT_PASSWORD_MIN_RESPONSE_MS = 75
@@ -240,7 +241,8 @@ const resetPassword = async (context, result = createServiceResponder()) => {
       }
     },
     select: {
-      id: true
+      id: true,
+      email: true
     }
   })
 
@@ -288,6 +290,11 @@ const resetPassword = async (context, result = createServiceResponder()) => {
   if (!consumed) {
     return result.withStatus(400, { message: 'Password reset link is invalid or expired' })
   }
+
+  // The per-email sign-in counter is kept apart from the account's lockout,
+  // which the reset has just cleared. Clear it too, so the new password
+  // works at once rather than after the counter's window runs out.
+  await clearLoginFailures(user.email)
 
   result.ok({ message: 'Password reset successfully!' })
 }

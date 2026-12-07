@@ -134,7 +134,9 @@ describe('Login', () => {
   })
 
   test('offers to retry a sign-out the server did not confirm, and reports when it succeeds', async () => {
-    postMock.mockResolvedValueOnce({ data: { message: 'Logged out successfully' } })
+    // A success that is not the logout handler's own answer, then the real one.
+    postMock.mockResolvedValueOnce({ data: '<html>Service page</html>' })
+    postMock.mockResolvedValueOnce({ data: { message: 'Logged out successfully', code: 'SIGNED_OUT' } })
 
     render(
       <MemoryRouter initialEntries={[{ pathname: '/login', state: { logoutNotice: 'Sign-out is not finished.', logoutPending: true } }]}>
@@ -144,7 +146,11 @@ describe('Login', () => {
 
     expect(screen.getByText('Sign-out is not finished.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Try sign-out again' }))
+    await waitFor(() => {
+      expect(screen.getByText(/still not confirmed/)).toBeInTheDocument()
+    })
 
+    fireEvent.click(screen.getByRole('button', { name: 'Try sign-out again' }))
     await waitFor(() => {
       expect(screen.getByText(/You are signed out/)).toBeInTheDocument()
     })

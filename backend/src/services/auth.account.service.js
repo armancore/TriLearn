@@ -116,10 +116,6 @@ const submitStudentIntake = async (context, result = createServiceResponder()) =
 
     const existingApplication = await prisma.studentApplication.findUnique({ where: { email: normalizedEmail } })
 
-    if (existingApplication && !['CONVERTED', 'REVIEWED'].includes(existingApplication.status)) {
-      return respondGenericEligibility(result, startedAt)
-    }
-
     if (await hasActiveAccount(normalizedEmail)) {
       return respondGenericEligibility(result, startedAt)
     }
@@ -140,9 +136,11 @@ const submitStudentIntake = async (context, result = createServiceResponder()) =
       return respondGenericEligibility(result, startedAt)
     }
 
-    // Anyone can type an email address, so new details never replace a
-    // reviewed application directly. They wait until the owner of the
-    // application email confirms them from the link sent there.
+    // Anyone can type an email address, so new details never replace an
+    // existing application directly, pending or reviewed. They wait until the
+    // owner of the application email confirms them from the link sent there.
+    // So a first application made by someone else cannot hold the address:
+    // its owner can still put their own details in its place.
     const revisionToken = createEmailVerificationToken()
     await prisma.studentApplication.update({
       where: { id: existingApplication.id },
@@ -197,7 +195,7 @@ const confirmStudentIntake = async (context, result = createServiceResponder()) 
 
     const clearRevision = { pendingRevision: Prisma.DbNull, pendingRevisionTokenHash: null, pendingRevisionExpiresAt: null }
     // An account may have been created from the application since the link was sent.
-    if (!['CONVERTED', 'REVIEWED'].includes(application.status) || await hasActiveAccount(application.email, tx)) {
+    if (await hasActiveAccount(application.email, tx)) {
       await tx.studentApplication.update({ where: { id: application.id }, data: clearRevision })
       return 'invalid'
     }

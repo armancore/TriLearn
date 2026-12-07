@@ -282,3 +282,31 @@ test('settling an earlier day reads the database in one repeatable-read snapshot
   await syncClosedRoutineAbsences(new Date('2000-01-07T10:00:00.000Z'))
   assert.equal(await prisma.attendance.count({ where: { date: { lt: new Date('2000-01-08T00:00:00.000Z') } } }), 0)
 })
+
+test('a history row records when the edit was made, not when its transaction began, in a stable order', async () => {
+  const window = await prisma.gateScanWindow.create({
+    data: { title: 'Timing check', dayOfWeek: 'MONDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1] }
+  })
+  try {
+    let cutoff
+    await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1`
+      // The transaction began before this cutoff; both edits come after it.
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      cutoff = (await tx.$queryRaw`SELECT clock_timestamp() AT TIME ZONE 'UTC' AS "at"`)[0].at
+      await tx.gateScanWindow.update({ where: { id: window.id }, data: { isActive: false } })
+      await tx.gateScanWindow.update({ where: { id: window.id }, data: { startTime: '06:30' } })
+    })
+    const versions = await prisma.gateScanWindowVersion.findMany({
+      where: { windowId: window.id },
+      orderBy: [{ replacedAt: 'asc' }, { seq: 'asc' }]
+    })
+    assert.equal(versions.length, 2)
+    assert.ok(versions.every((version) => version.replacedAt >= cutoff), 'both edits are dated after the cutoff')
+    // The first edit's version holds the values from before both edits.
+    assert.deepEqual(versions.map((version) => [version.isActive, version.startTime]), [[true, '06:00'], [false, '06:00']])
+  } finally {
+    await prisma.gateScanWindow.deleteMany({ where: { id: window.id } })
+    await prisma.gateScanWindowVersion.deleteMany({ where: { windowId: window.id } })
+  }
+})

@@ -18,6 +18,7 @@ import {
 import { WEB_APP_URL } from '@/src/constants/config';
 import { useAuth } from '@/src/hooks/useAuth';
 import { api } from '@/src/services/api';
+import { fetchAllPages } from '@/src/utils/fetchAllPages';
 import type {
   Assignment,
   AssignmentFilter,
@@ -52,7 +53,10 @@ export default function StudentAssignmentsScreen() {
 
   const assignmentsQuery = useQuery({
     queryKey: ['assignments', 'student', 'all'],
-    queryFn: async () => (await api.get<AssignmentsResponse>('/assignments?page=1&limit=50')).data,
+    queryFn: async (): Promise<AssignmentsResponse> => {
+      const assignments = await fetchAllPages<Assignment>('/assignments', 'assignments');
+      return { assignments, total: assignments.length, page: 1, limit: assignments.length };
+    },
     enabled: isAuthenticated,
   });
 

@@ -142,6 +142,14 @@ const getDailyGateWindows = async (referenceDate = new Date()) => {
 const replacedFrom = (asOf) => ({ replacedAt: { gte: asOf } })
 
 /**
+ * Versions of one record in the order they were written: by the time of the
+ * edit, then by the sequence every version row takes, for edits made at the
+ * same moment.
+ * @type {import('@prisma/client').Prisma.StudentCohortVersionOrderByWithRelationInput[]}
+ */
+const VERSION_ORDER = [{ replacedAt: 'asc' }, { seq: 'asc' }]
+
+/**
  * Runs `work` on one consistent snapshot of the database. The current rows
  * and the versions their triggers write are then read as of the same
  * moment: an edit that commits between two reads is either wholly seen
@@ -187,8 +195,8 @@ const getGateDayAsOf = async (referenceDate, db = prisma) => {
   const withHolidays = hasPrismaDelegateMethod(db.attendanceHoliday, 'findMany')
 
   const [windowVersions, holidayVersions] = await Promise.all([
-    db.gateScanWindowVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
-    withHolidays ? db.attendanceHolidayVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }) : []
+    db.gateScanWindowVersion.findMany({ where: replacedAfter, orderBy: VERSION_ORDER }),
+    withHolidays ? db.attendanceHolidayVersion.findMany({ where: replacedAfter, orderBy: VERSION_ORDER }) : []
   ])
   const windowAt = earliestByKey(windowVersions, 'windowId')
   const holidayAt = earliestByKey(holidayVersions, 'holidayId')
@@ -349,9 +357,9 @@ const getEligibleGateAttendanceForStudent = async (/** @type {Pick<import("@pris
 const loadAbsenceInputsAsOf = async (asOf, dayOfWeek, db = prisma) => {
   const replacedAfter = replacedFrom(asOf)
   const [cohortVersions, statusVersions, routineVersions] = await Promise.all([
-    db.studentCohortVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
-    db.userStatusVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
-    db.routineVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } })
+    db.studentCohortVersion.findMany({ where: replacedAfter, orderBy: VERSION_ORDER }),
+    db.userStatusVersion.findMany({ where: replacedAfter, orderBy: VERSION_ORDER }),
+    db.routineVersion.findMany({ where: replacedAfter, orderBy: VERSION_ORDER })
   ])
   // The first version replaced after the day holds the values of that day.
   const cohortAt = earliestByKey(cohortVersions, 'studentId')

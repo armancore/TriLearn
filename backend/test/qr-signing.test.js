@@ -172,3 +172,27 @@ test('clearQrSigningKeyCache refreshes keys after environment changes', () => {
     clearQrSigningKeyCache()
   }
 })
+
+test('a retired legacy key is not used even when no other key is configured', () => {
+  const saved = ['QR_SIGNING_SECRET_KEYS', 'QR_SIGNING_ACTIVE_KID', 'QR_SIGNING_SECRET', 'QR_DISABLE_LEGACY_KEY'].map((key) => [key, process.env[key]])
+  process.env.QR_SIGNING_SECRET = 'legacy-secret'
+  delete process.env.QR_SIGNING_SECRET_KEYS
+  delete process.env.QR_SIGNING_ACTIVE_KID
+  process.env.QR_DISABLE_LEGACY_KEY = 'true'
+  clearQrSigningKeyCache()
+
+  try {
+    const crypto = require('node:crypto')
+    const payload = { type: 'STUDENT_ID_CARD', studentId: 'student-1' }
+    const signature = crypto.createHmac('sha256', 'legacy-secret').update(JSON.stringify(payload)).digest('hex')
+
+    assert.throws(() => getActiveQrSigningKey(), /QR_SIGNING_SECRET_KEYS/)
+    assert.equal(verifyQrPayload(JSON.stringify({ payload, signature })), null)
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    clearQrSigningKeyCache()
+  }
+})

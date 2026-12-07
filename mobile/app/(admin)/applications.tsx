@@ -7,6 +7,7 @@ import {
   Card,
   EmptyState,
   ErrorState,
+  FilterChips,
   Input,
   SCREEN_GUTTER,
   Screen,
@@ -19,7 +20,16 @@ import { announce } from '@/src/hooks/useA11y';
 import { useToast } from '@/src/hooks/useToast';
 import { api } from '@/src/services/api';
 import { useTheme } from '@/src/theme/ThemeProvider';
-import type { StudentApplication, StudentApplicationsResponse } from '@/src/types/admin';
+import type {
+  ApplicationAccountResponse,
+  StudentApplication,
+  StudentApplicationsResponse,
+} from '@/src/types/admin';
+
+// Pending applications to act on, and converted ones whose sign-in details
+// may need sending again.
+const LISTS = ['PENDING', 'CONVERTED'] as const;
+type ApplicationList = (typeof LISTS)[number];
 
 const formatDate = (value: string) =>
   new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', year: 'numeric' }).format(new Date(value));
@@ -30,16 +40,28 @@ export default function AdminApplicationsScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [selected, setSelected] = useState<StudentApplication | null>(null);
   const [pendingReviewId, setPendingReviewId] = useState<string | null>(null);
-  const [form, setForm] = useState({ studentId: '', department: '', semester: '', section: '' });
+  const [pendingResendId, setPendingResendId] = useState<string | null>(null);
+  const [list, setList] = useState<ApplicationList>('PENDING');
+  // The roll number is assigned by the server, so the form has no field for it.
+  const [form, setForm] = useState({ department: '', semester: '', section: '' });
 
   const query = useQuery({
-    queryKey: ['admin', 'applications', 'PENDING'],
+    queryKey: ['admin', 'applications', list],
     queryFn: async () =>
       (
-        await api.get<StudentApplicationsResponse>(
-          '/admin/student-applications?status=PENDING&page=1&limit=50',
-        )
+        await api.get<StudentApplicationsResponse>('/admin/student-applications', {
+          params: { status: list, page: 1, limit: 50 },
+        })
       ).data,
+  });
+
+  const resendMutation = useMutation({
+    mutationFn: async (id: string) =>
+      (await api.post<{ message: string }>(`/admin/student-applications/${id}/resend-credentials`)).data,
+    onMutate: (id) => setPendingResendId(id),
+    onError: (error) => toast.error(error, 'Could not resend the sign-in details.'),
+    onSuccess: (data) => toast.success(data?.message || 'Sign-in details sent again.'),
+    onSettled: () => setPendingResendId(null),
   });
 
   const reviewMutation = useMutation({
@@ -57,29 +79,38 @@ export default function AdminApplicationsScreen() {
   const createMutation = useMutation({
     mutationFn: async () => {
       if (!selected) {
-        return;
+        return null;
       }
 
-      await api.post(`/admin/student-applications/${selected.id}/create-account`, {
-        studentId: form.studentId.trim(),
-        department: form.department.trim() || selected.preferredDepartment,
-        semester: Number(form.semester || selected.preferredSemester),
-        section: form.section.trim() || selected.preferredSection || '',
-      });
+      return (
+        await api.post<ApplicationAccountResponse>(`/admin/student-applications/${selected.id}/create-account`, {
+          department: form.department.trim() || selected.preferredDepartment,
+          semester: Number(form.semester || selected.preferredSemester),
+          section: form.section.trim() || selected.preferredSection || '',
+        })
+      ).data;
     },
     onError: (error) => toast.error(error, 'Could not create the student account.'),
-    onSuccess: async () => {
+    onSuccess: async (data) => {
       setSelected(null);
       await query.refetch();
-      toast.success('Student account created.');
-      announce('Student account created');
+      if (!data) return;
+      // The roll number the server assigned, and whether the welcome email
+      // went out: if it did not, it can be sent again from Converted.
+      const rollNumber = data.user?.rollNumber ? ` Roll number ${data.user.rollNumber}.` : '';
+      if (data.welcomeEmailSent) {
+        toast.success(`Student account created.${rollNumber}`);
+        announce(`Student account created.${rollNumber}`);
+      } else {
+        toast.showError(`Account created, but the welcome email was not delivered.${rollNumber} Resend it from Converted.`);
+        announce('Account created, but the welcome email was not delivered');
+      }
     },
   });
 
   const openCreate = (application: StudentApplication) => {
     setSelected(application);
     setForm({
-      studentId: '',
       department: application.preferredDepartment,
       semester: String(application.preferredSemester),
       section: application.preferredSection ?? '',
@@ -95,14 +126,14 @@ export default function AdminApplicationsScreen() {
     }
   }, [query]);
 
-  const canCreate = form.studentId.trim().length > 0 && Number(form.semester) > 0;
+  const canCreate = Number(form.semester) > 0;
 
   return (
     <>
       <Screen
         header={{
           title: 'Applications',
-          subtitle: query.data ? `${query.data.total} pending` : 'Student intake requests.',
+          subtitle: query.data ? `${query.data.total} ${list === 'PENDING' ? 'pending' : 'converted'}` : 'Student intake requests.',
           showBack: false,
         }}
         padded={false}
@@ -117,6 +148,15 @@ export default function AdminApplicationsScreen() {
             flexGrow: 1,
           }}
           data={query.data?.applications ?? []}
+          ListHeaderComponent={
+            <FilterChips
+              formatLabel={(option) => (option === 'PENDING' ? 'Pending' : 'Converted')}
+              label="Applications"
+              onChange={setList}
+              options={LISTS}
+              value={list}
+            />
+          }
           keyExtractor={(item) => item.id}
           ListEmptyComponent={
             query.isLoading ? (
@@ -125,9 +165,9 @@ export default function AdminApplicationsScreen() {
               <ErrorState onRetry={() => void query.refetch()} title="Could not load applications" />
             ) : (
               <EmptyState
-                description="New student intake requests will appear here."
+                description={list === 'PENDING' ? 'New student intake requests will appear here.' : 'Applications turned into accounts will appear here.'}
                 icon="checkmark-done-outline"
-                title="No pending applications"
+                title={list === 'PENDING' ? 'No pending applications' : 'No converted applications'}
               />
             )
           }
@@ -143,7 +183,7 @@ export default function AdminApplicationsScreen() {
           renderItem={({ item }) => (
             <Card padding="lg">
               <Text numberOfLines={1} variant="subheading">
-                {item.name}
+                {item.fullName}
               </Text>
               <Text numberOfLines={1} style={{ marginTop: 3 }} tone="muted" variant="caption">
                 {item.email}
@@ -160,11 +200,24 @@ export default function AdminApplicationsScreen() {
                 Applied {formatDate(item.createdAt)}
               </Text>
 
+              {item.status === 'CONVERTED' ? (
+                <View style={{ marginTop: 16 }}>
+                  <Button
+                    accessibilityHint={`Sends ${item.fullName} their sign-in details again`}
+                    accessibilityLabel={`Resend sign-in details to ${item.fullName}`}
+                    label="Resend sign-in details"
+                    loading={pendingResendId === item.id}
+                    onPress={() => resendMutation.mutate(item.id)}
+                    size="sm"
+                    variant="secondary"
+                  />
+                </View>
+              ) : (
               <View style={{ flexDirection: 'row', gap: 10, marginTop: 16 }}>
                 <View style={{ flex: 1 }}>
                   <Button
-                    accessibilityHint={`Marks ${item.name}'s application as reviewed`}
-                    accessibilityLabel={`Mark ${item.name} as reviewed`}
+                    accessibilityHint={`Marks ${item.fullName}'s application as reviewed`}
+                    accessibilityLabel={`Mark ${item.fullName} as reviewed`}
                     label="Mark reviewed"
                     loading={pendingReviewId === item.id}
                     onPress={() => reviewMutation.mutate(item.id)}
@@ -174,14 +227,15 @@ export default function AdminApplicationsScreen() {
                 </View>
                 <View style={{ flex: 1 }}>
                   <Button
-                    accessibilityHint={`Opens the account form for ${item.name}`}
-                    accessibilityLabel={`Create account for ${item.name}`}
+                    accessibilityHint={`Opens the account form for ${item.fullName}`}
+                    accessibilityLabel={`Create account for ${item.fullName}`}
                     label="Create account"
                     onPress={() => openCreate(item)}
                     size="sm"
                   />
                 </View>
               </View>
+              )}
             </Card>
           )}
           showsVerticalScrollIndicator={false}
@@ -199,21 +253,13 @@ export default function AdminApplicationsScreen() {
           />
         }
         onClose={() => setSelected(null)}
-        subtitle={selected ? `${selected.name} · ${selected.email}` : undefined}
+        subtitle={selected ? `${selected.fullName} · ${selected.email}` : undefined}
         title="Create account"
         visible={Boolean(selected)}
       >
-        <Input
-          autoCapitalize="characters"
-          autoCorrect={false}
-          hint="This becomes the student's roll number."
-          icon="id-card-outline"
-          label="Student ID"
-          onChangeText={(studentId) => setForm((current) => ({ ...current, studentId }))}
-          placeholder="e.g. CS2026001"
-          required
-          value={form.studentId}
-        />
+        <Text tone="muted" variant="caption">
+          The roll number is assigned when the account is created.
+        </Text>
 
         <Input
           icon="business-outline"

@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 
 import type { InstructorMark } from '@/src/types/instructorOps';
-import { buildMarksChanges, getStoredTotalMarks } from '@/src/utils/marksChanges';
+import { buildMarksChanges, getStoredTotalMarks, reconcileMarksForm } from '@/src/utils/marksChanges';
 
 const mark = (studentId: string, obtainedMarks: number, extra: Partial<InstructorMark> = {}): InstructorMark => ({
   id: `mark-${studentId}`,
@@ -44,5 +44,36 @@ describe('marks changes', () => {
     expect(getStoredTotalMarks([mark('s1', 40)])).toBe(50);
     expect(getStoredTotalMarks([])).toBeNull();
     expect(getStoredTotalMarks(undefined)).toBeNull();
+  });
+});
+
+describe('reloading marks after a save that only partly succeeded', () => {
+  it('shows what was created as stored and keeps the edit still to be sent', () => {
+    // s1 had 40 and was edited to 45 (the update failed); s2 was new and
+    // created as 20 before the failure.
+    const previousStoredValues = { s1: '40', s2: '' };
+    const currentValues = { s1: '45', s2: '20' };
+    const storedValues = { s1: '40', s2: '20' };
+
+    const form = reconcileMarksForm({ studentIds: ['s1', 's2'], storedValues, previousStoredValues, currentValues, keepEdits: true });
+    expect(form).toEqual({ s1: '45', s2: '20' });
+
+    const existingMarks = new Map([['s1', mark('s1', 40)], ['s2', mark('s2', 20)]]);
+    // The retry sends only the outstanding edit, never the created mark again.
+    expect(buildMarksChanges({ studentIds: ['s1', 's2'], marksByStudent: form, existingMarks })).toEqual({
+      newEntries: [],
+      updates: [{ id: 'mark-s1', obtainedMarks: 45, remarks: 'good' }],
+    });
+  });
+
+  it('shows the stored marks when another subject or exam is chosen', () => {
+    const form = reconcileMarksForm({
+      studentIds: ['s1'],
+      storedValues: { s1: '12' },
+      previousStoredValues: { s1: '40' },
+      currentValues: { s1: '45' },
+      keepEdits: false,
+    });
+    expect(form).toEqual({ s1: '12' });
   });
 });

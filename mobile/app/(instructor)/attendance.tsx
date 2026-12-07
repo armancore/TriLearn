@@ -23,6 +23,7 @@ import {
 import { announce } from '@/src/hooks/useA11y';
 import { useToast } from '@/src/hooks/useToast';
 import { api } from '@/src/services/api';
+import { fetchAllPages } from '@/src/utils/fetchAllPages';
 import { useTheme } from '@/src/theme/ThemeProvider';
 import { radius } from '@/src/theme/tokens';
 import type {
@@ -100,12 +101,16 @@ export default function InstructorAttendanceScreen() {
 
   const attendanceQuery = useQuery({
     queryKey: ['attendance', 'subject', selectedSubject?.id, date],
-    queryFn: async () =>
-      (
-        await api.get<AttendanceBySubjectResponse>(
-          `/attendance/subject/${selectedSubject?.id}?date=${encodeURIComponent(date)}&limit=100`,
-        )
-      ).data,
+    // Every record stored for the day, not just the first page: a student past
+    // it would otherwise look unmarked, and saving would overwrite their
+    // absence or late arrival.
+    queryFn: async (): Promise<Pick<AttendanceBySubjectResponse, 'attendance'>> => ({
+      attendance: await fetchAllPages<AttendanceBySubjectResponse['attendance'][number]>(
+        `/attendance/subject/${selectedSubject?.id}`,
+        'attendance',
+        { date },
+      ),
+    }),
     enabled: Boolean(selectedSubject) && isValidDate(date),
   });
 

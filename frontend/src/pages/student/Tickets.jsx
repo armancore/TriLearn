@@ -9,6 +9,7 @@ import { useToast } from '../../components/Toast'
 import api from '../../utils/api'
 import { getFriendlyErrorMessage } from '../../utils/errors'
 import { isRequestCanceled } from '../../utils/http'
+import { formatCampusDay } from '../../utils/campusDate'
 
 const StudentTickets = () => {
   const [tickets, setTickets] = useState([])
@@ -100,7 +101,7 @@ const StudentTickets = () => {
                       <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
                         <div>
                           <p className="font-semibold text-[var(--color-heading)]">{absence.subject?.name}</p>
-                          <p className="mt-1 text-xs text-[var(--color-text-muted)]">{absence.subject?.code} • {new Date(absence.date).toLocaleDateString()}</p>
+                          <p className="mt-1 text-xs text-[var(--color-text-muted)]">{absence.subject?.code} • {formatCampusDay(absence.date)}</p>
                         </div>
                         <span className="ui-status-badge ui-status-danger">Absent</span>
                       </div>
@@ -149,7 +150,7 @@ const StudentTickets = () => {
                         <div>
                           <p className="font-semibold text-[var(--color-heading)]">{ticket.attendance?.subject?.name}</p>
                           <p className="mt-1 text-xs text-[var(--color-text-muted)]">
-                            {ticket.attendance?.subject?.code} • {new Date(ticket.attendance?.date).toLocaleDateString()}
+                            {ticket.attendance?.subject?.code} • {formatCampusDay(ticket.attendance?.date)}
                           </p>
                         </div>
                         <span className={`ui-status-badge ${

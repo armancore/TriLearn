@@ -1,3 +1,5 @@
+const net = require('net')
+
 const normalizeIpAddress = (/** @type {unknown} */ value) => String(value || '').trim().toLowerCase().replace(/^::ffff:/, '')
 
 const parseIpv4Octets = (/** @type {string} */ hostname) => {
@@ -28,17 +30,33 @@ const isPrivateIpv4 = (/** @type {string} */ hostname) => {
     first === 192 && second === 168
 }
 
-const isPrivateIpv6 = (/** @type {string} */ hostname) => {
-  const normalized = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+/**
+ * Whether `hostname` is an IPv6 address (bracketed or not) in a loopback,
+ * unspecified, unique-local (fc00::/7) or link-local (fe80::/10) range, or an
+ * IPv4-mapped address of a private IPv4 one. Anything that is not an IPv6
+ * address, such as a host name that happens to start with "fd" or "fe8",
+ * is not.
+ * @param {string} hostname
+ */
+const isPrivateIpv6 = (hostname) => {
+  const normalized = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase()
+  if (!net.isIPv6(normalized)) return false
+  if (normalized === '::1' || normalized === '::') return true
 
-  return normalized === '::1' ||
-    normalized === '::' ||
-    normalized.startsWith('fc') ||
-    normalized.startsWith('fd') ||
-    normalized.startsWith('fe8') ||
-    normalized.startsWith('fe9') ||
-    normalized.startsWith('fea') ||
-    normalized.startsWith('feb')
+  const mapped = normalized.match(/^::ffff:(.+)$/)
+  if (mapped) {
+    const tail = mapped[1]
+    if (net.isIPv4(tail)) return isPrivateIpv4(tail)
+    const groups = tail.split(':').map((group) => Number.parseInt(group, 16))
+    if (groups.length === 2 && groups.every((group) => Number.isInteger(group))) {
+      const [high, low] = groups
+      return isPrivateIpv4(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`)
+    }
+    return false
+  }
+
+  const firstGroup = Number.parseInt(normalized.split(':')[0] || '0', 16)
+  return (firstGroup & 0xfe00) === 0xfc00 || (firstGroup & 0xffc0) === 0xfe80
 }
 
 module.exports = {

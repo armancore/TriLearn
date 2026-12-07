@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { View } from 'react-native';
 
 import {
@@ -18,7 +18,9 @@ import { api } from '@/src/services/api';
 import { useTheme } from '@/src/theme/ThemeProvider';
 import type { ExamType, MarksResponse, MarksSummaryResponse } from '@/src/types/marks';
 
-const EXAM_TYPES: ExamType[] = ['INTERNAL', 'MIDTERM', 'FINAL', 'PRACTICAL'];
+// The exam types a student can see results for: practical marks stay with
+// staff, as on the server.
+const STUDENT_EXAM_TYPES: ExamType[] = ['INTERNAL', 'MIDTERM', 'FINAL', 'PREBOARD'];
 
 const formatDate = (value?: string | null) => {
   if (!value) {
@@ -49,9 +51,12 @@ export default function StudentMarksScreen() {
     enabled: isAuthenticated,
   });
 
+  // The summary is for the exam on screen: without it the server would sum
+  // up its own default exam instead.
   const summaryQuery = useQuery({
-    queryKey: ['marks', 'my', 'summary'],
-    queryFn: async () => (await api.get<MarksSummaryResponse>('/marks/my/summary')).data,
+    queryKey: ['marks', 'my', 'summary', activeExamType],
+    queryFn: async () =>
+      (await api.get<MarksSummaryResponse>('/marks/my/summary', { params: { examType: activeExamType } })).data,
     enabled: isAuthenticated,
   });
 
@@ -63,15 +68,21 @@ export default function StudentMarksScreen() {
     [activeExamType, marksQuery.data?.marks],
   );
 
+  // The exams the server has published results for, or every student exam
+  // type until it says.
   const availableExamTypes = useMemo(() => {
-    const available = new Set<ExamType>([
-      ...EXAM_TYPES,
+    const published = new Set<ExamType>([
       ...(marksQuery.data?.availableExamTypes ?? []),
       ...(summaryQuery.data?.availableExamTypes ?? []),
     ]);
-
-    return EXAM_TYPES.filter((type) => available.has(type));
+    const visible = STUDENT_EXAM_TYPES.filter((type) => published.has(type));
+    return visible.length > 0 ? visible : STUDENT_EXAM_TYPES;
   }, [marksQuery.data?.availableExamTypes, summaryQuery.data?.availableExamTypes]);
+
+  // Open on an exam that has results once the server lists them.
+  useEffect(() => {
+    if (!availableExamTypes.includes(activeExamType)) setActiveExamType(availableExamTypes[0]);
+  }, [activeExamType, availableExamTypes]);
 
   const summary = summaryQuery.data?.resultSheet;
 

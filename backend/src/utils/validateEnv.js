@@ -226,6 +226,13 @@ const validateEnv = () => {
     process.exit(1)
   }
 
+  // Retiring the legacy key with nothing to replace it would leave QR codes
+  // unsigned: refuse to start rather than fall back to the retired key.
+  if (String(disableLegacyQrKeyFlag || '').trim() === 'true' && !String(process.env.QR_SIGNING_SECRET_KEYS || '').trim()) {
+    logger.error('Invalid configuration: QR_DISABLE_LEGACY_KEY=true needs at least one key in QR_SIGNING_SECRET_KEYS.')
+    process.exit(1)
+  }
+
   if (process.env.NODE_ENV === 'production') {
     const missingS3EnvVars = s3EnvVars.filter((key) => !String(process.env[key] || '').trim())
     if (missingS3EnvVars.length > 0) {

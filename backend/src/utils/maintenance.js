@@ -118,7 +118,12 @@ const runClosedRoutineAbsenceSync = async (state, now = new Date()) => {
     try {
       state.settledThrough = state.settledThrough || await state.load()
     } catch (error) {
-      logger.warn('Could not read the absence checkpoint', { message: errorInfo(error).message })
+      // Without the checkpoint this run cannot tell which days are still to
+      // settle. Going on as if there were none would settle only yesterday,
+      // save it over the older checkpoint and prune the history the skipped
+      // days need. So the run stops here, and the next one reads it again.
+      logger.warn('Could not read the absence checkpoint; trying again on the next run', { message: errorInfo(error).message })
+      throw error
     }
   }
   state.loaded = true

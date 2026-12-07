@@ -470,9 +470,16 @@ const logout = async (context, result = createServiceResponder()) => {
     // Stop push notifications to this device once it signs out. The token is
     // only removed for the refresh token's owner, so a caller cannot unregister
     // another user's device.
+    // A later sign-in on the same phone registers the token again under its
+    // own session, so a sign-out of this one, perhaps retried long after,
+    // leaves that registration alone.
     if (devicePushToken && storedToken?.userId) {
       await prisma.deviceToken.deleteMany({
-        where: { token: devicePushToken, userId: storedToken.userId }
+        where: {
+          token: devicePushToken,
+          userId: storedToken.userId,
+          OR: [{ sessionId: familyId }, { sessionId: null }]
+        }
       })
     }
   }

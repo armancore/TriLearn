@@ -777,6 +777,8 @@ model DeviceToken {
   userId    String
   user      User           @relation(fields: [userId], references: [id], onDelete: Cascade)
   token     String         @unique
+  /// The sign-in (refresh token family) that registered it.
+  sessionId String?
   platform  DevicePlatform
   provider  PushProvider   @default(FCM)
   createdAt DateTime       @default(now())
@@ -800,6 +802,8 @@ model StudentCohortVersion {
   department  String?
   isGraduated Boolean
   replacedAt  DateTime
+  /// Orders versions of one record written at the same time.
+  seq        BigInt   @default(autoincrement())
 
   @@index([replacedAt])
 }
@@ -811,6 +815,8 @@ model UserStatusVersion {
   isActive   Boolean
   deletedAt  DateTime?
   replacedAt DateTime
+  /// Orders versions of one record written at the same time.
+  seq        BigInt   @default(autoincrement())
 
   @@index([replacedAt])
 }
@@ -830,6 +836,8 @@ model RoutineVersion {
   createdAt    DateTime
   removed      Boolean
   replacedAt   DateTime
+  /// Orders versions of one record written at the same time.
+  seq        BigInt   @default(autoincrement())
 
   @@index([replacedAt])
 }
@@ -857,6 +865,8 @@ model GateScanWindowVersion {
   createdAt        DateTime
   removed          Boolean
   replacedAt       DateTime
+  /// Orders versions of one record written at the same time.
+  seq        BigInt   @default(autoincrement())
 
   @@index([replacedAt])
 }
@@ -871,6 +881,8 @@ model AttendanceHolidayVersion {
   createdAt  DateTime
   removed    Boolean
   replacedAt DateTime
+  /// Orders versions of one record written at the same time.
+  seq        BigInt   @default(autoincrement())
 
   @@index([replacedAt])
 }

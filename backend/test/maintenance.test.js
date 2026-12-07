@@ -219,3 +219,41 @@ test('earlier values replaced before the checkpoint are pruned', async () => {
     holiday: { replacedAt: { lt: checkpoint } }
   })
 })
+
+test('a checkpoint that cannot be read stops the run, and the next run reads it again', async () => {
+  const previousTimezone = process.env.ATTENDANCE_TIMEZONE
+  process.env.ATTENDANCE_TIMEZONE = 'Asia/Kathmandu'
+  try {
+    const settled = []
+    const saved = []
+    const { runClosedRoutineAbsenceSync } = loadWithMocks(resolveFromTest('src', 'utils', 'maintenance.js'), {
+      './logger': { info: () => {}, warn: () => {}, error: () => {} },
+      '../controllers/attendance/shared': {
+        syncClosedRoutineAbsences: async (referenceDate) => { settled.push(referenceDate.toISOString()) }
+      }
+    })
+    let reads = 0
+    const state = {
+      settledThrough: null,
+      // The checkpoint says 2 December is settled; the first read fails.
+      load: async () => {
+        reads += 1
+        if (reads === 1) throw new Error('database unavailable')
+        return new Date('2026-12-01T18:15:00.000Z')
+      },
+      save: async (day) => { saved.push(day.toISOString()) }
+    }
+
+    await assert.rejects(runClosedRoutineAbsenceSync(state, new Date('2026-12-06T04:00:00.000Z')), /database unavailable/)
+    assert.deepEqual(settled, [])
+    assert.deepEqual(saved, [])
+
+    await runClosedRoutineAbsenceSync(state, new Date('2026-12-06T04:05:00.000Z'))
+    assert.equal(reads, 2)
+    // 3, 4 and 5 December are settled, oldest first, before today.
+    assert.deepEqual(saved, ['2026-12-02T18:15:00.000Z', '2026-12-03T18:15:00.000Z', '2026-12-04T18:15:00.000Z'])
+  } finally {
+    if (previousTimezone === undefined) delete process.env.ATTENDANCE_TIMEZONE
+    else process.env.ATTENDANCE_TIMEZONE = previousTimezone
+  }
+})

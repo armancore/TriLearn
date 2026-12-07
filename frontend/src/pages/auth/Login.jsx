@@ -6,6 +6,7 @@ import AuthSplitLayout from '../../components/AuthSplitLayout'
 import { useAuth } from '../../context/AuthContext'
 import useForm from '../../hooks/useForm'
 import api from '../../utils/api'
+import { requestSignOut } from '../../utils/signOut'
 import { getHomeRouteForUser } from '../../utils/auth'
 import { getFriendlyErrorMessage, getRetryAfterSeconds } from '../../utils/errors'
 
@@ -59,7 +60,7 @@ const Login = () => {
   const retryLogout = async () => {
     setRetryingLogout(true)
     try {
-      await api.post('/auth/logout')
+      await requestSignOut()
       setLogoutPending(false)
       setLogoutNotice('You are signed out. The session has ended on the server.')
       navigate(location.pathname, { replace: true, state: null })

@@ -1,5 +1,6 @@
 const { createServiceResponder } = require('../utils/serviceResult')
 const prisma = require('../utils/prisma')
+const { getRequestSessionId } = require('../utils/accessTokenRevocation')
 const {
   emitNotificationRead,
   emitNotificationsReadAll
@@ -131,15 +132,20 @@ const registerDeviceToken = async (context, result = createServiceResponder()) =
   // saying so; Android tokens have always come from FCM.
   const provider = context.body.provider || (platform === 'IOS' ? 'APNS' : 'FCM')
 
+  // The registration belongs to the sign-in that made it: only that
+  // sign-in's sign-out removes it.
+  const sessionId = getRequestSessionId(context)
   await prisma.deviceToken.upsert({
     where: { token },
     update: {
       userId: context.user.id,
+      sessionId,
       platform,
       provider
     },
     create: {
       userId: context.user.id,
+      sessionId,
       token,
       platform,
       provider
@@ -160,7 +166,9 @@ const unregisterDeviceToken = async (context, result = createServiceResponder())
   await prisma.deviceToken.deleteMany({
     where: {
       userId: context.user.id,
-      token
+      token,
+      // Not one a later sign-in on this phone has registered since.
+      OR: [{ sessionId: getRequestSessionId(context) }, { sessionId: null }]
     }
   })
 

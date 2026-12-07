@@ -21,3 +21,18 @@ export const getCampusDate = (now: Date = new Date()): string => {
 };
 
 export const getCampusMonth = (now: Date = new Date()): string => getCampusDate(now).slice(0, 7);
+
+/**
+ * A campus calendar day (stored as campus midnight) for display. Shown in the
+ * device's own zone, campus midnight in Kathmandu falls on the day before
+ * anywhere west of it, so the date is read in the campus zone.
+ */
+export const formatCampusDay = (value: string | Date): string => {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  try {
+    return new Intl.DateTimeFormat('en', { timeZone: CAMPUS_TIME_ZONE, month: 'short', day: 'numeric', year: 'numeric' }).format(date);
+  } catch {
+    return new Date(date.getTime() + FALLBACK_OFFSET_MINUTES * 60 * 1000).toISOString().slice(0, 10);
+  }
+};

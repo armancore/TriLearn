@@ -55,7 +55,7 @@ export type ApplicationStatus = 'PENDING' | 'REVIEWED' | 'CONVERTED';
 
 export interface StudentApplication {
   id: string;
-  name: string;
+  fullName: string;
   email: string;
   phone?: string | null;
   address?: string | null;
@@ -64,6 +64,13 @@ export interface StudentApplication {
   preferredSection?: string | null;
   status: ApplicationStatus;
   createdAt: string;
+}
+
+/** The answer to creating an account from an application. */
+export interface ApplicationAccountResponse {
+  message: string;
+  user: { id: string; name: string; email: string; rollNumber: string; semester: number };
+  welcomeEmailSent: boolean;
 }
 
 export interface StudentApplicationsResponse {

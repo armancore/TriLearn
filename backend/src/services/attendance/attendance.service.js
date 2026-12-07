@@ -2,6 +2,7 @@ const { createServiceResponder } = require('../../utils/serviceResult')
 const { teachingStudentSelect } = require('../../utils/studentSelect')
 const { getPagination } = require('../../utils/pagination')
 const PDFDocument = require('pdfkit')
+const { withTeachingWrite } = require('../../utils/subjectLock')
 const {
   ATTENDANCE_STATUSES,
   prisma,
@@ -62,13 +63,26 @@ const markAttendanceManual = async (context, result = createServiceResponder()) 
   })
   const existingByStudentId = new Map(existingAttendance.map((record) => [record.studentId, record]))
 
-  const records = await prisma.$transaction(
-    attendanceList.map(({ studentId, status }) => prisma.attendance.upsert({
-      where: { studentId_subjectId_date: { studentId, subjectId, date: dayRange.start } },
-      update: { status, instructorId, qrCode: null, date: dayRange.start },
-      create: { studentId, subjectId, instructorId, status, date: dayRange.start }
-    }))
-  )
+  // Written under the subject's and the roster's locks, after checking again
+  // that this instructor still teaches it and every student is still on it.
+  const written = await withTeachingWrite(prisma, {
+    context,
+    subjectId,
+    instructorId,
+    studentIds: attendanceList.map(({ studentId }) => studentId)
+  }, async (tx) => {
+    const saved = []
+    for (const { studentId, status } of attendanceList) {
+      saved.push(await tx.attendance.upsert({
+        where: { studentId_subjectId_date: { studentId, subjectId, date: dayRange.start } },
+        update: { status, instructorId, qrCode: null, date: dayRange.start },
+        create: { studentId, subjectId, instructorId, status, date: dayRange.start }
+      }))
+    }
+    return saved
+  })
+  if (written.refusal) return result.withStatus(written.refusal.status, { message: written.refusal.message })
+  const records = /** @type {import('@prisma/client').Attendance[]} */ (written.value)
 
   result.withStatus(201, { message: 'Attendance marked successfully!', total: records.length, records, date: dayRange.start })
 

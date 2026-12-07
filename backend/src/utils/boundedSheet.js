@@ -3,37 +3,89 @@ const { Readable } = require('stream')
 const ExcelJS = require('exceljs')
 const { assertZipWithinLimits } = require('./zipLimits')
 
-const WORKSHEET_ENTRY = /^xl\/worksheets\/sheet\d+\.xml$/
-const ROW_TAG = /<row\b[^>]*>/g
-const CELL_TAG = /<c\b[^>]*>/g
-const ROW_NUMBER = /\br="(\d+)"/
-const CELL_COLUMN = /\br="([A-Z]+)\d+"/
+// The entries ExcelJS loads as worksheets: it matches this pattern anywhere
+// in the entry name, so the check does too.
+const WORKSHEET_ENTRY = /xl\/worksheets\/sheet(\d+)[.]xml/
+const ADDRESS = /^\$?([A-Za-z]{1,3})\$?(\d+)$/
 
 const createSheetLimitError = (/** @type {string} */ message) => Object.assign(new Error(message), { code: 'SHEET_LIMIT_EXCEEDED' })
 
-const columnNumber = (/** @type {string} */ letters) => [...letters].reduce((total, letter) => total * 26 + letter.charCodeAt(0) - 64, 0)
+const columnNumber = (/** @type {string} */ letters) => [...letters.toUpperCase()].reduce((total, letter) => total * 26 + letter.charCodeAt(0) - 64, 0)
+
+// The XML parser ExcelJS itself uses, loaded from where ExcelJS loads it, so
+// elements and attributes are read exactly as the workbook reader reads them
+// (any quoting, spacing or entity form), not matched as text.
+// eslint-disable-next-line n/no-extraneous-require
+const { SaxesParser } = require(require.resolve('saxes', { paths: [path.dirname(require.resolve('exceljs/package.json'))] }))
 
 /**
- * Measures a worksheet's XML without building it: the last row number and the
- * right-most column any cell uses, plus how many cells it holds.
+ * A cell address or range as ExcelJS reads one ("B2", "$A$1:$C$4"), as its
+ * bottom row and right column and the number of cells it covers. A range
+ * that does not parse, such as a whole column, counts as unbounded.
+ * @param {string} reference
+ */
+const measureRange = (reference) => {
+  const [from, to = from] = String(reference || '').split(':')
+  const start = from.match(ADDRESS)
+  const end = to.match(ADDRESS)
+  if (!start || !end) return { bottom: Infinity, right: Infinity, area: Infinity }
+  const rows = [Number(start[2]), Number(end[2])]
+  const columns = [columnNumber(start[1]), columnNumber(end[1])]
+  const bottom = Math.max(...rows)
+  const right = Math.max(...columns)
+  return { bottom, right, area: (bottom - Math.min(...rows) + 1) * (right - Math.min(...columns) + 1) }
+}
+
+/**
+ * Measures a worksheet's XML without building it, with the parser ExcelJS
+ * uses: the last row and right-most column any row or cell uses, how many
+ * cells it holds, and how many cells its merged ranges and data validations
+ * cover. ExcelJS builds a cell for every one of those when it loads the
+ * sheet, so each is bounded before it does.
  * @param {Buffer} xml
  */
 const measureWorksheetXml = (xml) => {
-  const text = xml.toString('latin1')
   let lastRow = 0
-  for (const match of text.matchAll(ROW_TAG)) {
-    const rowNumber = match[0].match(ROW_NUMBER)?.[1]
-    // A row without r= follows the one before it.
-    lastRow = rowNumber ? Math.max(lastRow, Number(rowNumber)) : lastRow + 1
-  }
   let lastColumn = 0
   let cells = 0
-  for (const match of text.matchAll(CELL_TAG)) {
-    cells += 1
-    const letters = match[0].match(CELL_COLUMN)?.[1]
-    if (letters) lastColumn = Math.max(lastColumn, columnNumber(letters))
+  let expandedCells = 0
+  /** @param {{ bottom: number, right: number }} range */
+  const reach = ({ bottom, right }) => {
+    lastRow = Math.max(lastRow, bottom)
+    lastColumn = Math.max(lastColumn, right)
   }
-  return { lastRow, lastColumn, cells }
+  const parser = new SaxesParser()
+  parser.on('opentag', (/** @type {{ name: string, attributes: Record<string, string> }} */ node) => {
+    const { attributes } = node
+    switch (node.name) {
+      case 'row': {
+        const number = Number.parseInt(attributes.r, 10)
+        // A row without a number follows the one before it.
+        lastRow = Number.isInteger(number) ? Math.max(lastRow, number) : lastRow + 1
+        break
+      }
+      case 'c':
+        cells += 1
+        if (attributes.r) reach(measureRange(attributes.r))
+        break
+      case 'mergeCell': {
+        const range = measureRange(attributes.ref)
+        reach(range)
+        expandedCells += range.area
+        break
+      }
+      case 'dataValidation':
+        for (const reference of String(attributes.sqref || '').split(/\s+/).filter(Boolean)) {
+          const range = measureRange(reference)
+          reach(range)
+          expandedCells += range.area
+        }
+        break
+      default:
+    }
+  })
+  parser.write(xml.toString('utf8')).close()
+  return { lastRow, lastColumn, cells, expandedCells }
 }
 
 // The CSV parser ExcelJS itself uses, loaded from where ExcelJS loads it, so
@@ -112,10 +164,11 @@ const readBoundedFirstSheet = async ({ buffer, extension, maxRows, maxColumns, m
   assertZipWithinLimits(buffer, {
     inspectEntry: (name, data) => {
       if (!WORKSHEET_ENTRY.test(name)) return
-      const { lastRow, lastColumn, cells } = measureWorksheetXml(data)
+      const { lastRow, lastColumn, cells, expandedCells } = measureWorksheetXml(data)
       // The header row is allowed on top of maxRows data rows.
       if (lastRow > maxRows + 1) throw createSheetLimitError(messages.rows)
-      if (lastColumn > maxColumns || cells > (maxRows + 1) * maxColumns) throw createSheetLimitError(messages.columns)
+      const cellBudget = (maxRows + 1) * maxColumns
+      if (lastColumn > maxColumns || cells > cellBudget || expandedCells > cellBudget) throw createSheetLimitError(messages.columns)
     }
   })
 

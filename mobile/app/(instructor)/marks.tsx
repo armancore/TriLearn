@@ -1,6 +1,6 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useNetInfo } from '@react-native-community/netinfo';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, RefreshControl, TextInput, View } from 'react-native';
 
 import {
@@ -29,7 +29,8 @@ import type {
 } from '@/src/types/instructorOps';
 import type { ExamType } from '@/src/types/marks';
 import type { Subject, SubjectsResponse } from '@/src/types/subject';
-import { buildMarksChanges, getStoredTotalMarks } from '@/src/utils/marksChanges';
+import { fetchAllPages } from '@/src/utils/fetchAllPages';
+import { buildMarksChanges, getStoredTotalMarks, reconcileMarksForm } from '@/src/utils/marksChanges';
 
 const EXAM_TYPES: ExamType[] = ['INTERNAL', 'MIDTERM', 'FINAL', 'PREBOARD', 'PRACTICAL'];
 
@@ -70,12 +71,11 @@ export default function InstructorMarksScreen() {
 
   const marksQuery = useQuery({
     queryKey: ['marks', 'subject', selectedSubject?.id, examType],
-    queryFn: async () =>
-      (
-        await api.get<SubjectMarksResponse>(
-          `/marks/subject/${selectedSubject?.id}?examType=${examType}&page=1&limit=100`,
-        )
-      ).data,
+    // Every stored mark for the exam, not just the first page: a student past
+    // it would otherwise look ungraded and be sent as a duplicate.
+    queryFn: async (): Promise<Pick<SubjectMarksResponse, 'marks'>> => ({
+      marks: await fetchAllPages<SubjectMarksResponse['marks'][number]>(`/marks/subject/${selectedSubject?.id}`, 'marks', { examType }),
+    }),
     enabled: Boolean(selectedSubject),
   });
 
@@ -91,16 +91,28 @@ export default function InstructorMarksScreen() {
     if (storedTotalMarks !== null) setTotalMarks(String(storedTotalMarks));
   }, [storedTotalMarks]);
 
+  const loadedMarksRef = useRef<{ selection: string; stored: Record<string, string> }>({ selection: '', stored: {} });
   useEffect(() => {
-    const nextValues: Record<string, string> = {};
-    for (const student of studentsQuery.data?.students ?? []) {
+    const students = studentsQuery.data?.students ?? [];
+    const storedValues: Record<string, string> = {};
+    for (const student of students) {
       const existing = existingMarksMap.get(student.id);
-      nextValues[student.id] = existing ? String(existing.obtainedMarks) : '';
+      storedValues[student.id] = existing ? String(existing.obtainedMarks) : '';
     }
 
-    setMarksByStudent(nextValues);
-    setValidationError('');
-  }, [existingMarksMap, studentsQuery.data?.students]);
+    const selection = `${selectedSubject?.id ?? ''}:${examType}`;
+    const sameSelection = loadedMarksRef.current.selection === selection;
+    const previousStoredValues = loadedMarksRef.current.stored;
+    setMarksByStudent((currentValues) => reconcileMarksForm({
+      studentIds: students.map((student) => student.id),
+      storedValues,
+      previousStoredValues,
+      currentValues,
+      keepEdits: sameSelection,
+    }));
+    loadedMarksRef.current = { selection, stored: storedValues };
+    if (!sameSelection) setValidationError('');
+  }, [examType, existingMarksMap, selectedSubject?.id, studentsQuery.data?.students]);
 
   const parsedTotalMarks = Number.parseInt(totalMarks, 10);
   const totalMarksValid = !Number.isNaN(parsedTotalMarks) && parsedTotalMarks > 0;
@@ -159,6 +171,10 @@ export default function InstructorMarksScreen() {
       const message = error instanceof Error ? error.message : 'Could not save marks.';
       setValidationError(message);
       toast.error(error, message);
+      // Part of the save may have gone through (new marks are created before
+      // edits are sent). Reload what is stored: what was saved then shows as
+      // stored, and the edits still outstanding stay in the form to retry.
+      void marksQuery.refetch();
     },
     onSuccess: async (saved) => {
       if (!saved) {

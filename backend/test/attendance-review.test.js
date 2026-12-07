@@ -35,6 +35,7 @@ const createResponder = () => {
   return responder
 }
 
+const { withTeachingLocks } = require('./fixtures/teachingLocks')
 const { getDayRange } = require('../src/services/attendance/time.helpers')
 
 const loadQrService = (overrides = {}) => {
@@ -89,14 +90,14 @@ test('a subject QR made for yesterday records attendance on yesterday', async ()
   const created = []
   const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000)
   const yesterdayKey = new Intl.DateTimeFormat('en-CA', { timeZone: process.env.ATTENDANCE_TIMEZONE || 'Asia/Kathmandu' }).format(yesterday)
-  const prisma = {
+  const prisma = withTeachingLocks({
     subject: { findUnique: async () => ({ id: 'subject-1' }) },
     subjectEnrollment: { findUnique: async () => ({ id: 'enrollment' }) },
     attendance: {
       findUnique: async () => null,
       create: async ({ data }) => { created.push(data); return { id: 'a-1', ...data, subject: { name: 'Maths' }, student: { user: { name: 'Asha' } } } }
     }
-  }
+  }, { instructorId: 'instructor-1' })
   const { generateQR, markAttendanceQR, signed } = loadQrService({ prisma })
 
   await generateQR({ user: { id: 'i', role: 'INSTRUCTOR' }, body: { subjectId: 'subject-1', date: yesterdayKey } }, createResponder())

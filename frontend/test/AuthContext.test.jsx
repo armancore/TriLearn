@@ -51,7 +51,7 @@ describe('AuthContext', () => {
     refreshSessionMock.mockResolvedValue({ token: 'fresh-token', user: { name: 'Refreshed', role: 'ADMIN' } })
     setAuthStateMock.mockReset()
     apiPostMock.mockReset()
-    apiPostMock.mockResolvedValue({ data: { message: 'Logged out successfully' } })
+    apiPostMock.mockResolvedValue({ data: { message: 'Logged out successfully', code: 'SIGNED_OUT' } })
     subscribeToAuthStateMock.mockImplementation((listener) => {
       listener({ user: getAuthStateMock().user, token: getAuthStateMock().token })
       return () => {}
@@ -150,8 +150,11 @@ describe('AuthContext', () => {
     expect(setAuthStateMock).toHaveBeenCalledWith({ token: null, user: null })
   })
 
-  it('tells the user when the server could not confirm the logout', async () => {
-    apiPostMock.mockRejectedValueOnce(new Error('503'))
+  it.each([
+    ['the request fails', () => apiPostMock.mockRejectedValueOnce(new Error('503'))],
+    ['a success comes from something other than the logout handler', () => apiPostMock.mockResolvedValueOnce({ data: '<html>ok</html>' })]
+  ])('tells the user the logout is unconfirmed when %s', async (_label, arrange) => {
+    arrange()
     const LoginProbe = () => <span data-testid="notice">{useLocation().state?.logoutNotice || ''}</span>
 
     render(

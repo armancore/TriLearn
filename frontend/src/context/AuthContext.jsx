@@ -1,7 +1,6 @@
 import { createContext, useContext, useState, useEffect } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 import {
-  default as api,
   getAuthState,
   hasSessionHint,
   refreshSession,
@@ -11,6 +10,7 @@ import {
   subscribeToAccountChanges,
   subscribeToAuthState
 } from '../utils/api'
+import { requestSignOut } from '../utils/signOut'
 
 const AuthContext = createContext()
 const PUBLIC_AUTH_ROUTES = new Set(['/login', '/forgot-password', '/reset-password', '/student-intake', '/student-intake/confirm', '/verify-email'])
@@ -146,7 +146,7 @@ export const AuthProvider = ({ children }) => {
     }
 
     try {
-      await api.post('/auth/logout')
+      await requestSignOut()
       return { ok: true }
     } catch {
       // The local session is already gone, but the server could not confirm it

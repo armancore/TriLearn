@@ -2,6 +2,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const path = require('node:path')
 const { createRequire } = require('node:module')
+const { withTeachingLocks } = require('./fixtures/teachingLocks')
 const express = require('express')
 const request = require('supertest')
 
@@ -55,7 +56,7 @@ test('attendance QR route flow generates QR, records attendance, and blocks dupl
 
   const mockShared = {
     QR_VALIDITY_MINUTES: 15,
-    prisma: {
+    prisma: withTeachingLocks({
       subject: {
         findUnique: async ({ where }) => {
           if (where?.id !== 'subject-1') return null
@@ -94,7 +95,7 @@ test('attendance QR route flow generates QR, records attendance, and blocks dupl
           return attendance
         }
       }
-    },
+    }),
     getDayRange: () => ({
       start: dayStart,
       end: new Date('2026-04-20T00:00:00.000Z')

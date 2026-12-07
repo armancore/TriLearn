@@ -438,3 +438,21 @@ test('validateEnv refuses a production link origin that is not https', async () 
     restoreEnv(originalEnv)
   }
 })
+
+test('validateEnv refuses to retire the legacy QR key with no replacement key', async () => {
+  const originalEnv = { ...process.env }
+  Object.assign(process.env, baseEnv, { QR_DISABLE_LEGACY_KEY: 'true' })
+  delete process.env.QR_SIGNING_SECRET_KEYS
+
+  try {
+    await withPatchedLoggerError(async (errorCalls) => {
+      await withPatchedExit(async (exitCalls) => {
+        assert.throws(() => validateEnv(), /process\.exit:1/)
+        assert.deepEqual(exitCalls, [1])
+        assert.match(errorCalls[0], /QR_DISABLE_LEGACY_KEY=true needs at least one key/)
+      })
+    })
+  } finally {
+    restoreEnv(originalEnv)
+  }
+})

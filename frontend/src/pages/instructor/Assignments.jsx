@@ -16,6 +16,7 @@ import { useReferenceData } from '../../context/ReferenceDataContext'
 import api, { loadFilePreview } from '../../utils/api'
 import { isRequestCanceled } from '../../utils/http'
 import logger from '../../utils/logger'
+import { formatForDateTimeInput, toDeadlineInstant } from '../../utils/deadlineInput'
 
 const Assignments = () => {
   const { user } = useAuth()
@@ -83,13 +84,6 @@ const Assignments = () => {
     ))
   ), [form.department, form.semester, subjects])
 
-  const formatForDateTimeInput = (value) => {
-    if (!value) return ''
-    const date = new Date(value)
-    if (Number.isNaN(date.getTime())) return ''
-    const offsetDate = new Date(date.getTime() - date.getTimezoneOffset() * 60000)
-    return offsetDate.toISOString().slice(0, 16)
-  }
 
   const syncSubjectInUrl = useCallback((nextSubjectId) => {
     const nextParams = new URLSearchParams(searchParams)
@@ -317,7 +311,7 @@ const Assignments = () => {
       payload.append('title', form.title)
       payload.append('description', form.description)
       payload.append('subjectId', form.subjectId)
-      payload.append('dueDate', form.dueDate)
+      payload.append('dueDate', toDeadlineInstant(form.dueDate))
       payload.append('totalMarks', form.totalMarks)
       payload.append('questionPdf', questionPdf)
 
@@ -361,6 +355,8 @@ const Assignments = () => {
       description: assignment.description || '',
       dueDate: formatForDateTimeInput(assignment.dueDate),
       extendedDueDate: formatForDateTimeInput(assignment.extendedDueDate),
+      originalDueDate: assignment.dueDate || null,
+      originalExtendedDueDate: assignment.extendedDueDate || null,
       totalMarks: assignment.totalMarks || 100
     })
     setError('')
@@ -375,10 +371,10 @@ const Assignments = () => {
       const payload = new FormData()
       payload.append('title', editForm.title)
       payload.append('description', editForm.description)
-      payload.append('dueDate', editForm.dueDate)
+      payload.append('dueDate', toDeadlineInstant(editForm.dueDate, editForm.originalDueDate))
       payload.append('totalMarks', editForm.totalMarks)
       if (editForm.extendedDueDate) {
-        payload.append('extendedDueDate', editForm.extendedDueDate)
+        payload.append('extendedDueDate', toDeadlineInstant(editForm.extendedDueDate, editForm.originalExtendedDueDate))
       }
 
       await api.put(`/assignments/${editForm.id}`, payload)

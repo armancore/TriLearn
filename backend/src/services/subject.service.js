@@ -2,6 +2,37 @@ const { createServiceResponder } = require('../utils/serviceResult')
 const prisma = require('../utils/prisma')
 const { getPagination } = require('../utils/pagination')
 const { stillManagesSubject } = require('../utils/subjectLock')
+
+const SUBJECT_CHANGED_MESSAGE = 'This subject was changed while your request was being handled. Reload it and try again.'
+
+/**
+ * Locks the subject's row for a change, inside the transaction that makes
+ * it, and checks the subject is still the one the request was authorised
+ * against: same department, semester and instructor, and, for a
+ * coordinator, still in their current department. A transfer that commits
+ * first is then refused rather than overwritten or deleted, and one that
+ * comes later waits for this change.
+ * @param {any} tx
+ * @param {any} context
+ * @param {{ id: string, department: string | null, semester: number, instructorId: string | null }} subject as read before the transaction
+ * @returns {Promise<{ status: number, message: string } | null>} a refusal, or null to go ahead
+ */
+const lockSubjectForChange = async (tx, context, subject) => {
+  const rows = /** @type {{ department: string | null, semester: number, instructorId: string | null }[]} */ (
+    await tx.$queryRaw`SELECT "department", "semester", "instructorId" FROM "Subject" WHERE "id" = ${subject.id} FOR UPDATE`
+  )
+  const locked = rows[0]
+  if (!locked) return { status: 404, message: 'Subject not found' }
+  if ((locked.department || null) !== (subject.department || null)
+    || locked.semester !== subject.semester
+    || (locked.instructorId || null) !== (subject.instructorId || null)) {
+    return { status: 409, message: SUBJECT_CHANGED_MESSAGE }
+  }
+  if (context.user.role === 'COORDINATOR' && !(await stillManagesSubject(tx, context, subject.id))) {
+    return { status: 403, message: 'You can only manage subjects in your department' }
+  }
+  return null
+}
 const { ensureDepartmentExists } = require('./department.service')
 const {
   enrollMatchingStudentsInSubject,
@@ -381,7 +412,9 @@ const updateSubject = async (context, result = createServiceResponder()) => {
   // longer in the cohort cannot keep access because reconciliation failed.
   // Only a change of cohort rebuilds the roster; an edit to the name or
   // description leaves staff's roster choices alone.
-  const updatedSubject = await prisma.$transaction(async (tx) => {
+  const outcome = await prisma.$transaction(async (tx) => {
+    const refusal = await lockSubjectForChange(tx, context, subject)
+    if (refusal) return { refusal }
     const saved = await tx.subject.update({
       where: { id },
       data: { name, description, semester, department: normalizedDepartment, instructorId },
@@ -397,12 +430,15 @@ const updateSubject = async (context, result = createServiceResponder()) => {
         department: saved.department
       }, tx)
     }
-    return saved
+    return { saved }
   })
+  if (outcome.refusal) {
+    return result.withStatus(outcome.refusal.status, { message: outcome.refusal.message })
+  }
 
   result.ok({
     message: 'Subject updated successfully!',
-    subject: updatedSubject
+    subject: outcome.saved
   })
 
 }
@@ -428,41 +464,32 @@ const deleteSubject = async (context, result = createServiceResponder()) => {
     return
   }
 
-  const assignments = await prisma.assignment.findMany({
-    where: { subjectId: id },
-    select: { id: true }
-  })
+  // Everything is deleted under the subject's lock, after checking it is
+  // still in the department the request was allowed for: a subject handed
+  // to another department meanwhile keeps its records.
+  const refusal = await prisma.$transaction(async (tx) => {
+    const lockRefusal = await lockSubjectForChange(tx, context, subject)
+    if (lockRefusal) return lockRefusal
 
-  const assignmentIds = assignments.map((assignment) => assignment.id)
-
-  await prisma.$transaction([
-    prisma.submission.deleteMany({
-      where: {
-        assignmentId: { in: assignmentIds }
-      }
-    }),
-    prisma.assignment.deleteMany({
-      where: { subjectId: id }
-    }),
-    prisma.attendance.deleteMany({
-      where: { subjectId: id }
-    }),
-    prisma.mark.deleteMany({
-      where: { subjectId: id }
-    }),
-    prisma.studyMaterial.deleteMany({
-      where: { subjectId: id }
-    }),
-    prisma.routine.deleteMany({
-      where: { subjectId: id }
-    }),
-    prisma.subjectEnrollment.deleteMany({
-      where: { subjectId: id }
-    }),
-    prisma.subject.delete({
-      where: { id }
+    const assignments = await tx.assignment.findMany({
+      where: { subjectId: id },
+      select: { id: true }
     })
-  ])
+    const assignmentIds = assignments.map((assignment) => assignment.id)
+
+    await tx.submission.deleteMany({ where: { assignmentId: { in: assignmentIds } } })
+    await tx.assignment.deleteMany({ where: { subjectId: id } })
+    await tx.attendance.deleteMany({ where: { subjectId: id } })
+    await tx.mark.deleteMany({ where: { subjectId: id } })
+    await tx.studyMaterial.deleteMany({ where: { subjectId: id } })
+    await tx.routine.deleteMany({ where: { subjectId: id } })
+    await tx.subjectEnrollment.deleteMany({ where: { subjectId: id } })
+    await tx.subject.delete({ where: { id } })
+    return null
+  })
+  if (refusal) {
+    return result.withStatus(refusal.status, { message: refusal.message })
+  }
 
   result.ok({ message: 'Subject deleted successfully!' })
 
@@ -502,15 +529,23 @@ const assignInstructor = async (context, result = createServiceResponder()) => {
     return result.withStatus(404, { message: 'Instructor not found' })
   }
 
-  const updatedSubject = await prisma.subject.update({
-    where: { id },
-    data: { instructorId },
-    include: subjectListInclude
+  const outcome = await prisma.$transaction(async (tx) => {
+    const refusal = await lockSubjectForChange(tx, context, subject)
+    if (refusal) return { refusal }
+    const saved = await tx.subject.update({
+      where: { id },
+      data: { instructorId },
+      include: subjectListInclude
+    })
+    return { saved }
   })
+  if (outcome.refusal) {
+    return result.withStatus(outcome.refusal.status, { message: outcome.refusal.message })
+  }
 
   result.ok({
     message: 'Instructor assigned successfully!',
-    subject: updatedSubject
+    subject: outcome.saved
   })
 
 }

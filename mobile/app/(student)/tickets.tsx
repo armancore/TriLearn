@@ -23,6 +23,7 @@ import { api } from '@/src/services/api';
 import { useTheme } from '@/src/theme/ThemeProvider';
 import { radius } from '@/src/theme/tokens';
 import type { AbsenceTicketStatus, MyAbsenceTicketsResponse, TicketAttendance } from '@/src/types/ticket';
+import { formatCampusDay } from '@/src/utils/campusDate';
 
 const STATUS: Record<AbsenceTicketStatus, { tone: BadgeTone; icon: 'time-outline' | 'checkmark-circle' | 'close-circle' }> = {
   PENDING: { tone: 'warning', icon: 'time-outline' },
@@ -32,8 +33,6 @@ const STATUS: Record<AbsenceTicketStatus, { tone: BadgeTone; icon: 'time-outline
 
 const MIN_REASON_LENGTH = 5;
 
-const formatDate = (value: string) =>
-  new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', year: 'numeric' }).format(new Date(value));
 
 export default function StudentTicketsScreen() {
   const { colors } = useTheme();
@@ -150,7 +149,7 @@ export default function StudentTicketsScreen() {
                       {item.attendance.subject.name}
                     </Text>
                     <Text style={{ marginTop: 3 }} tone="muted" variant="caption">
-                      {item.attendance.subject.code} · Absent on {formatDate(item.attendance.date)}
+                      {item.attendance.subject.code} · Absent on {formatCampusDay(item.attendance.date)}
                     </Text>
                   </View>
                   <Badge icon={status.icon} label={item.status} tone={status.tone} />
@@ -221,7 +220,7 @@ export default function StudentTicketsScreen() {
 
               return (
                 <Pressable
-                  accessibilityLabel={`${absence.subject.name}, ${absence.subject.code}, ${formatDate(absence.date)}`}
+                  accessibilityLabel={`${absence.subject.name}, ${absence.subject.code}, ${formatCampusDay(absence.date)}`}
                   accessibilityRole="radio"
                   accessibilityState={{ selected: isSelected, checked: isSelected }}
                   key={absence.id}
@@ -239,7 +238,7 @@ export default function StudentTicketsScreen() {
                 >
                   <Text variant="bodyStrong">{absence.subject.name}</Text>
                   <Text style={{ marginTop: 2 }} tone="muted" variant="caption">
-                    {absence.subject.code} · {formatDate(absence.date)}
+                    {absence.subject.code} · {formatCampusDay(absence.date)}
                   </Text>
                 </Pressable>
               );

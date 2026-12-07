@@ -99,7 +99,7 @@ export default function AdminDashboardScreen() {
             {pending.map((application) => (
               <PressableCard
                 accessibilityHint="Opens the applications queue"
-                accessibilityLabel={`${application.name}, ${application.preferredDepartment}, semester ${application.preferredSemester}, applied ${formatDate(application.createdAt)}`}
+                accessibilityLabel={`${application.fullName}, ${application.preferredDepartment}, semester ${application.preferredSemester}, applied ${formatDate(application.createdAt)}`}
                 key={application.id}
                 onPress={() => router.push('/(admin)/applications')}
                 padding="md"
@@ -107,7 +107,7 @@ export default function AdminDashboardScreen() {
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
                   <View style={{ flex: 1 }}>
                     <Text numberOfLines={1} variant="bodyStrong">
-                      {application.name}
+                      {application.fullName}
                     </Text>
                     <Text numberOfLines={1} style={{ marginTop: 3 }} tone="muted" variant="caption">
                       {application.preferredDepartment} · Semester {application.preferredSemester}

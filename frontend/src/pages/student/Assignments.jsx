@@ -7,6 +7,7 @@ import LoadingSkeleton from '../../components/LoadingSkeleton'
 import PageHeader from '../../components/PageHeader'
 import { useToast } from '../../components/Toast'
 import api, { loadFilePreview } from '../../utils/api'
+import { fetchAllPages } from '../../utils/fetchAllPages'
 import { isRequestCanceled } from '../../utils/http'
 import logger from '../../utils/logger'
 const StudentAssignments = () => {
@@ -65,11 +66,11 @@ const StudentAssignments = () => {
   const fetchData = async (signal) => {
     try {
       setLoadError('')
-      const [assignmentsRes, submissionsRes] = await Promise.all([
-        api.get('/assignments', { signal }),
+      const [allAssignments, submissionsRes] = await Promise.all([
+        fetchAllPages('/assignments', 'assignments', { signal }),
         api.get('/assignments/my-submissions', { signal }),
       ])
-      setAssignments(assignmentsRes.data.assignments)
+      setAssignments(allAssignments)
       setSubmissions(submissionsRes.data.submissions)
     } catch (error) {
       if (isRequestCanceled(error)) return

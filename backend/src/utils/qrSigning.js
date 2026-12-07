@@ -33,8 +33,15 @@ const parseConfiguredKeys = () => {
       })
   }
 
-  if (!configured || !isLegacyKeyDisabled()) {
+  // A retired legacy key is never loaded, so it neither signs nor verifies,
+  // even when no other key is configured: then there is no key at all and
+  // QR codes fail closed (startup refuses this configuration).
+  if (!isLegacyKeyDisabled()) {
     keys.set(LEGACY_QR_KID, getRequiredSecret('QR_SIGNING_SECRET'))
+  }
+
+  if (keys.size === 0) {
+    throw new Error('QR_DISABLE_LEGACY_KEY=true needs at least one key in QR_SIGNING_SECRET_KEYS')
   }
 
   return keys

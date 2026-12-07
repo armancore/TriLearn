@@ -28,6 +28,11 @@ const assertPublicAppUrl = () => {
   if (process.env.NODE_ENV === 'production' && url.protocol !== 'https:') {
     throw new Error('PUBLIC_APP_URL must use https in production')
   }
+  // Links add their own path and query to it: a query, fragment or sign-in
+  // part here would break every one of them.
+  if (url.search || url.hash || value.includes('?') || value.includes('#') || url.username || url.password) {
+    throw new Error('PUBLIC_APP_URL must be the web app address alone, without a query string, fragment or credentials')
+  }
   return value
 }
 
@@ -36,8 +41,21 @@ const assertPublicAppUrl = () => {
  * @param {Record<string, string>} [params]
  */
 const buildPublicAppLink = (pathname, params = {}) => {
+  const base = getPublicAppUrl()
   const query = new URLSearchParams(params).toString()
-  return `${getPublicAppUrl()}${pathname}${query ? `?${query}` : ''}`
+  // Startup refuses a missing or unusable address; without one (a script or
+  // test that never set it) the link is just its path.
+  let url
+  try {
+    url = new URL(base)
+  } catch {
+    return `${base}${pathname}${query ? `?${query}` : ''}`
+  }
+  // The app may live under a path of its own; the link's path goes after it.
+  url.pathname = `${url.pathname.replace(/\/+$/, '')}${pathname}`
+  url.search = query
+  url.hash = ''
+  return url.toString()
 }
 
 module.exports = { getPublicAppUrl, assertPublicAppUrl, buildPublicAppLink }

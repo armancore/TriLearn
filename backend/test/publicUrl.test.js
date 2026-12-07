@@ -35,3 +35,19 @@ test('an unusable link origin is refused at startup', (t) => {
   process.env.NODE_ENV = 'production'
   assert.throws(() => assertPublicAppUrl(), /https in production/)
 })
+
+test('an app address with a query or fragment is refused, and links keep a base path', () => {
+  const previous = process.env.PUBLIC_APP_URL
+  try {
+    for (const value of ['https://app.example.edu/?tenant=1', 'https://app.example.edu/#/', 'https://user:pass@app.example.edu']) {
+      process.env.PUBLIC_APP_URL = value
+      assert.throws(() => assertPublicAppUrl(), /without a query string, fragment or credentials/, value)
+    }
+    process.env.PUBLIC_APP_URL = 'https://app.example.edu/portal/'
+    assert.equal(assertPublicAppUrl(), 'https://app.example.edu/portal')
+    assert.equal(buildPublicAppLink('/reset-password', { token: 'a&b' }), 'https://app.example.edu/portal/reset-password?token=a%26b')
+  } finally {
+    if (previous === undefined) delete process.env.PUBLIC_APP_URL
+    else process.env.PUBLIC_APP_URL = previous
+  }
+})

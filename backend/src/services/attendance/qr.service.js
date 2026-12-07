@@ -3,6 +3,7 @@ const crypto = require('crypto')
 const QRCode = require('qrcode')
 const { getReadyRedisClient } = require('../../utils/redis')
 const { isTodayOrYesterdayOnCampus } = require('./time.helpers')
+const { withTeachingWrite } = require('../../utils/subjectLock')
 const {
   QR_VALIDITY_MINUTES,
   prisma,
@@ -190,7 +191,10 @@ const markAttendanceQR = async (context, result = createServiceResponder()) => {
     })
   }
 
-  const attendance = await prisma.attendance.create({
+  // The code names the instructor who issued it. It is only honoured while
+  // that instructor still teaches the subject and the student is still
+  // enrolled, both checked under the locks the write is made in.
+  const written = await withTeachingWrite(prisma, { subjectId, instructorId, studentIds: [student.id] }, (tx) => tx.attendance.create({
     data: {
       studentId: student.id,
       subjectId,
@@ -203,7 +207,15 @@ const markAttendanceQR = async (context, result = createServiceResponder()) => {
       subject: { select: { name: true, code: true } },
       student: { include: { user: { select: { name: true } } } }
     }
-  })
+  }))
+  if (written.refusal?.reason === 'HANDED_OVER') {
+    return result.withStatus(409, { message: 'This QR code was issued by an instructor who no longer teaches this subject. Ask for a new code.' })
+  }
+  if (written.refusal?.reason === 'NOT_ENROLLED') {
+    return result.withStatus(403, { message: 'You are not eligible to mark attendance for this subject' })
+  }
+  if (written.refusal) return result.withStatus(written.refusal.status, { message: written.refusal.message })
+  const attendance = /** @type {any} */ (written.value)
 
   result.withStatus(201, {
     message: 'Attendance marked successfully!',
@@ -475,7 +487,10 @@ const scanStudentIdAttendance = async (context, result = createServiceResponder(
   if (!instructorId) return result.withStatus(400, { message: 'Assign an instructor to this subject before managing attendance.' })
   const qrCodeHash = hashQrPayload(qrData)
 
-  const record = await prisma.attendance.upsert({
+  // Written under the subject's and the roster's locks, after checking again
+  // that the scanner still manages the subject, the instructor still teaches
+  // it and the student is still enrolled.
+  const written = await withTeachingWrite(prisma, { context, subjectId, instructorId, studentIds: [student.id] }, (tx) => tx.attendance.upsert({
     where: {
       studentId_subjectId_date: {
         studentId: student.id,
@@ -492,7 +507,9 @@ const scanStudentIdAttendance = async (context, result = createServiceResponder(
       qrCode: qrCodeHash,
       date: dayRange.start
     }
-  })
+  }))
+  if (written.refusal) return result.withStatus(written.refusal.status, { message: written.refusal.message })
+  const record = /** @type {import('@prisma/client').Attendance} */ (written.value)
 
   await recordAuditLog({
     actorId: context.user.id,

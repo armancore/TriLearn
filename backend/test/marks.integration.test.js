@@ -2,6 +2,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const path = require('node:path')
 const { createRequire } = require('node:module')
+const { withTeachingLocks } = require('./fixtures/teachingLocks')
 
 const resolveFromTest = (...segments) => path.resolve(__dirname, '..', ...segments)
 
@@ -187,7 +188,7 @@ test('addMarksBulk creates sanitized marks for enrolled students', async () => {
   const createCalls = []
   const auditCalls = []
   const { addMarksBulk } = loadWithMocks(resolveFromTest('src', 'controllers', 'marks.controller.js'), {
-    '../utils/prisma': {
+    '../utils/prisma': withTeachingLocks({
       subject: {
         findUnique: async () => ({
           id: 'subject-1',
@@ -228,8 +229,7 @@ test('addMarksBulk creates sanitized marks for enrolled students', async () => {
           return { count: payload.data.length }
         }
       },
-      $transaction: async (operations) => Promise.all(operations)
-    },
+    }),
     '../utils/pagination': {
       getPagination: () => ({ page: 1, limit: 10, skip: 0 })
     },

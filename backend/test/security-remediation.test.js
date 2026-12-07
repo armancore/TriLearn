@@ -35,7 +35,9 @@ const load = (name, prisma, extras = {}) => {
     ...extras
   }
   for (const [request, exports] of Object.entries(mocks)) {
-    const id = localRequire.resolve(request)
+    let id
+    // A default mock the service has no such path for is left out.
+    try { id = localRequire.resolve(request) } catch { continue }
     require.cache[id] = { id, filename: id, loaded: true, exports }
   }
   delete require.cache[file]
@@ -303,7 +305,7 @@ test('native logout removes the push token of the refresh token owner only', asy
   const deletions = []
   const svc = load('auth.session.service', {
     refreshToken: {
-      findFirst: async ({ where }) => (where.tokenHash === 'native-refresh' ? { userId: 'owner' } : null),
+      findFirst: async ({ where }) => (where.tokenHash === 'native-refresh' ? { id: 'refresh-row', userId: 'owner', familyId: 'sign-in-1' } : null),
       updateMany: async () => ({ count: 1 })
     },
     deviceToken: { deleteMany: async ({ where }) => { deletions.push(where); return { count: 1 } } }
@@ -316,7 +318,27 @@ test('native logout removes the push token of the refresh token owner only', asy
   await call(svc.logout, { get: () => 'mobile', body: { refreshToken: 'native-refresh', pushToken: 'push-1' }, cookies: {} })
   await call(svc.logout, { get: () => 'mobile', body: { refreshToken: 'unknown-refresh', pushToken: 'someone-elses-push' }, cookies: {} })
 
-  assert.deepEqual(deletions, [{ token: 'push-1', userId: 'owner' }])
+  // Only the registration this sign-in made (or one older than sessions on
+  // registrations): a newer sign-in on the phone keeps its own.
+  assert.deepEqual(deletions, [{ token: 'push-1', userId: 'owner', OR: [{ sessionId: 'sign-in-1' }, { sessionId: null }] }])
+})
+
+test('a push registration records the sign-in that made it, and unregistering leaves a newer one alone', async () => {
+  const writes = []
+  const svc = load('notification.service', {
+    deviceToken: {
+      upsert: async (args) => { writes.push(['upsert', args]); return {} },
+      deleteMany: async (args) => { writes.push(['delete', args]); return { count: 0 } }
+    }
+  }, {
+    '../utils/accessTokenRevocation': { getRequestSessionId: () => 'sign-in-2' },
+    '../utils/realtime': { emitNotificationsReadAll: () => {}, emitNotificationRead: () => {} }
+  })
+  await call(svc.registerDeviceToken, { user: { id: 'owner' }, body: { token: 'push-1', platform: 'ANDROID' } })
+  await call(svc.unregisterDeviceToken, { user: { id: 'owner' }, body: { token: 'push-1' } })
+  assert.equal(writes[0][1].create.sessionId, 'sign-in-2')
+  assert.equal(writes[0][1].update.sessionId, 'sign-in-2')
+  assert.deepEqual(writes[1][1].where.OR, [{ sessionId: 'sign-in-2' }, { sessionId: null }])
 })
 
 test('login authenticated against an old password cannot issue after a concurrent password change', async () => {
@@ -916,8 +938,10 @@ test('timetable conflicts treat a class with no section as covering every sectio
 test('every routine change gets its own notification job and recipient keys, stable across retries', async () => {
   const added = []
   const keys = []
+  const routine = { id: 'r1', subjectId: 's2', department: 'CS', semester: 3, section: 'A', dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00', instructorId: 'i1', subject: { name: 'Maths', code: 'M1' } }
   const { enqueueRoutineNotification, processRoutineNotificationJob } = load('../utils/routineNotifications', {
-    student: { findMany: async () => [{ userId: 'student-1' }] }
+    student: { findMany: async () => [{ userId: 'student-1' }] },
+    routine: { findUnique: async () => routine }
   }, {
     '../jobs/notificationQueue': { ROUTINE_NOTIFICATION_JOB: 'routine', notificationQueue: { add: async (name, data, options) => { added.push({ data, options }); return { id: String(added.length) } } } },
     './notifications': { createNotifications: async ({ userIds, dedupeKeyFactory }) => { keys.push(...userIds.map(dedupeKeyFactory)); return { count: userIds.length } } }
@@ -931,7 +955,6 @@ test('every routine change gets its own notification job and recipient keys, sta
   assert.equal(new Set(jobIds).size, 4)
   assert.ok(jobIds.every((id, index) => id === `routine-${added[index].data.event}-r1-${added[index].data.revision}`))
 
-  const routine = { id: 'r1', subjectId: 's2', department: 'CS', semester: 3, section: 'A', dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00', instructorId: 'i1', subject: { name: 'Maths', code: 'M1' } }
   await processRoutineNotificationJob({ event: 'created', routineId: 'r1', routine, revision: added[0].data.revision })
   await processRoutineNotificationJob({ event: 'created', routineId: 'r1', routine, revision: added[0].data.revision })
   await processRoutineNotificationJob({ event: 'created', routineId: 'r1', routine, revision: added[1].data.revision })
@@ -939,4 +962,132 @@ test('every routine change gets its own notification job and recipient keys, sta
   // A retry repeats its key (and is deduplicated); the next move gets a new one.
   assert.equal(studentKeys[0], studentKeys[1])
   assert.notEqual(studentKeys[0], studentKeys[2])
+})
+
+test('a delayed timetable notice is dropped once the class has moved on, and a removal goes to its cohort of then', async () => {
+  const sent = []
+  const queuedJobs = []
+  let cohort = [{ userId: 'student-old' }]
+  let current = null
+  const { enqueueRoutineNotification, processRoutineNotificationJob } = load('../utils/routineNotifications', {
+    student: { findMany: async () => cohort },
+    routine: { findUnique: async () => current }
+  }, {
+    '../jobs/notificationQueue': { ROUTINE_NOTIFICATION_JOB: 'routine', notificationQueue: { add: async (_name, data) => { queuedJobs.push(data); return { id: 'queued' } } } },
+    './notifications': { createNotifications: async ({ userIds, message, metadata }) => { sent.push({ userIds, message, note: metadata.note }); return { count: userIds.length } } }
+  })
+  const snapshot = { id: 'r1', subjectId: 's1', department: 'CS', semester: 3, section: 'A', dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00', instructorId: 'i1', classType: 'LECTURE', note: 'Bring the lab sheet', subject: { name: 'Maths', code: 'M1' } }
+
+  // Deleted before the job ran: nothing about it reaches today's cohort.
+  await processRoutineNotificationJob({ event: 'created', routineId: 'r1', routine: snapshot, revision: 'a' })
+  // Moved to section B since: this older notice is superseded.
+  current = { ...snapshot, section: 'B' }
+  await processRoutineNotificationJob({ event: 'updated', routineId: 'r1', routine: snapshot, revision: 'b' })
+  assert.deepEqual(sent, [])
+  // Still as announced: delivered.
+  current = { ...snapshot }
+  await processRoutineNotificationJob({ event: 'updated', routineId: 'r1', routine: snapshot, revision: 'c' })
+  assert.equal(sent.length, 1)
+
+  // A removal is addressed to those who had the class when it was removed.
+  sent.length = 0
+  await enqueueRoutineNotification({ event: 'deleted', routineId: 'r1', routine: snapshot, revision: 'd' })
+  cohort = [{ userId: 'student-new' }]
+  await processRoutineNotificationJob(queuedJobs[0])
+  assert.deepEqual(sent.map((entry) => entry.userIds), [['student-old']])
+  assert.equal(sent[0].note, null)
+})
+
+test('a subject transferred meanwhile is neither edited, reassigned nor deleted by the earlier request', async () => {
+  const coordinatorContext = { user: { id: 'coord-user', role: 'COORDINATOR' }, coordinator: { department: 'CS' } }
+  let lockedDepartment = 'CS'
+  const writes = []
+  const record = (name) => async (args) => { writes.push(name); return { id: 'sub', ...args?.data } }
+  const db = {
+    subject: { findUnique: async () => ({ id: 'sub', department: 'CS', semester: 1, instructorId: 'inst-1' }), update: record('update'), delete: record('delete') },
+    department: { findFirst: async () => ({ id: 'd', name: 'CS', code: 'CS' }), findMany: async () => [{ name: 'CS', code: 'CS' }] },
+    instructor: { findUnique: async () => ({ id: 'inst-2', department: 'CS' }), findFirst: async () => ({ id: 'inst-2', department: 'CS' }) },
+    assignment: { findMany: async () => [], deleteMany: record('assignments') },
+    submission: { deleteMany: record('submissions') },
+    attendance: { deleteMany: record('attendance') },
+    mark: { deleteMany: record('marks') },
+    studyMaterial: { deleteMany: record('materials') },
+    routine: { deleteMany: record('routines') },
+    subjectEnrollment: { deleteMany: record('enrollments') },
+    $queryRaw: async (strings) => (strings.join('').includes('"Coordinator"')
+      ? [{ department: 'CS' }]
+      : [{ department: lockedDepartment, semester: 1, instructorId: 'inst-1' }])
+  }
+  db.$transaction = async (work) => work(db)
+  const service = load('subject.service', db)
+
+  // An administrator moved the subject to EEE after the request was checked.
+  lockedDepartment = 'EEE'
+  assert.equal((await call(service.deleteSubject, { ...coordinatorContext, params: { id: 'sub' } })).statusCode, 409)
+  assert.equal((await call(service.assignInstructor, { ...coordinatorContext, params: { id: 'sub' }, body: { instructorId: 'inst-2' } })).statusCode, 409)
+  assert.equal((await call(service.updateSubject, { ...coordinatorContext, params: { id: 'sub' }, body: { name: 'Renamed' } })).statusCode, 409)
+  assert.deepEqual(writes, [])
+
+  lockedDepartment = 'CS'
+  assert.equal((await call(service.deleteSubject, { ...coordinatorContext, params: { id: 'sub' } })).statusCode, 200)
+  assert.ok(writes.includes('delete') && writes.includes('marks'))
+})
+
+test('a teaching write is refused after a handover or withdrawal that committed before it', async () => {
+  const { withTeachingWrite } = require('../src/utils/subjectLock')
+  let instructorId = 'inst-1'
+  let enrolled = ['stu-1', 'stu-2']
+  const order = []
+  const db = {
+    $executeRaw: async (strings) => { order.push(strings.join('').includes('lock_shared') ? 'roster-lock' : 'raw') },
+    $queryRaw: async () => { order.push('subject-lock'); return [{ instructorId, department: 'CS' }] },
+    subjectEnrollment: { findMany: async ({ where }) => where.studentId.in.filter((id) => enrolled.includes(id)).map((studentId) => ({ studentId })) }
+  }
+  db.$transaction = async (work) => work(db)
+  const instructor = { user: { id: 'u', role: 'INSTRUCTOR' }, instructor: { id: 'inst-1' } }
+  const write = () => withTeachingWrite(db, { context: instructor, subjectId: 'sub', instructorId: 'inst-1', studentIds: ['stu-1', 'stu-2'] }, async () => 'written')
+
+  assert.deepEqual(await write(), { value: 'written' })
+  assert.deepEqual(order.slice(0, 2), ['roster-lock', 'subject-lock'])
+
+  enrolled = ['stu-1']
+  assert.equal((await write()).refusal?.reason, 'NOT_ENROLLED')
+
+  enrolled = ['stu-1', 'stu-2']
+  instructorId = 'inst-2'
+  // The former instructor no longer manages the subject at all.
+  assert.equal((await write()).refusal?.reason, 'NOT_MANAGER')
+  // A student's QR from the former instructor is refused as handed over.
+  const redeem = await withTeachingWrite(db, { subjectId: 'sub', instructorId: 'inst-1', studentIds: ['stu-1'] }, async () => 'written')
+  assert.equal(redeem.refusal?.reason, 'HANDED_OVER')
+})
+
+test('a coordinator cannot decide an absence appeal once the student or coordinator has changed department', async () => {
+  let studentDepartment = 'CS'
+  let coordinatorDepartment = 'CS'
+  const claims = []
+  const db = {
+    absenceTicket: {
+      findMany: async () => [],
+      findUnique: async () => ({
+        id: 't', status: 'PENDING', updatedAt: new Date(),
+        attendance: { studentId: 'stu', subjectId: 'sub', student: { department: 'CS', userId: 'su' }, subject: { instructorId: 'i' } }
+      }),
+      updateMany: async (args) => { claims.push(args); return { count: 1 } }
+    },
+    $queryRaw: async (strings) => (strings.join('').includes('"Coordinator"') ? [{ department: coordinatorDepartment }] : [{ department: studentDepartment }])
+  }
+  db.$transaction = async (work) => work(db)
+  const { reviewAbsenceTicket } = load('attendance/tickets.service', db, {
+    './shared.service': { prisma: db, hasAbsenceTicketDelegate: () => true, respondAttendanceTicketUnavailable: () => {} },
+    '../../utils/notifications': { createNotification: async () => {} }
+  })
+  const review = () => call(reviewAbsenceTicket, { user: { id: 'coord', role: 'COORDINATOR' }, coordinator: { department: 'CS' }, params: { id: 't' }, body: { status: 'REJECTED' } })
+
+  studentDepartment = 'EEE'
+  assert.equal((await review()).statusCode, 403)
+  studentDepartment = 'CS'
+  coordinatorDepartment = 'EEE'
+  assert.equal((await review()).statusCode, 403)
+  assert.deepEqual(claims, [])
 })

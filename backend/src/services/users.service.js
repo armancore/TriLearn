@@ -1463,7 +1463,7 @@ const updateUser = async (context, result = createServiceResponder()) => {
   }
 
   // Validate every requested change before writing any of them.
-  const instructorDepartments = user.role === 'INSTRUCTOR' && hasInstructorDepartmentUpdate
+  let instructorDepartments = user.role === 'INSTRUCTOR' && hasInstructorDepartmentUpdate
     ? await resolveInstructorDepartmentsInput({ department, departments })
     : null
 
@@ -1481,14 +1481,35 @@ const updateUser = async (context, result = createServiceResponder()) => {
         ...getInstructorDepartments(user.instructor),
         user.instructor?.department
       ])
-      const addedDepartments = instructorDepartments.departments.filter((value) => !currentInstructorDepartments.includes(value))
-      const removedDepartments = currentInstructorDepartments.filter((value) => !instructorDepartments.departments.includes(value))
+      const requestedDepartments = instructorDepartments.departments
+      const addedDepartments = requestedDepartments.filter((value) => !currentInstructorDepartments.includes(value))
+      const removedDepartments = currentInstructorDepartments.filter((value) => !requestedDepartments.includes(value))
 
       if (
         addedDepartments.some((value) => !coordinatorDepartments.includes(value)) ||
         removedDepartments.some((value) => !coordinatorDepartments.includes(value))
       ) {
         return result.withStatus(403, { message: 'You can only manage your own department assignments for instructors' })
+      }
+
+      // The first department sent becomes the primary one. A coordinator may
+      // move the primary only from a department they manage, or one being
+      // removed, to one they manage; a reordered list does not otherwise
+      // change another department's instructor's affiliation.
+      const currentPrimary = user.instructor?.department || null
+      const requestedPrimary = instructorDepartments.primaryDepartment
+      const keptDepartments = instructorDepartments.departments
+      const currentPrimaryKept = Boolean(currentPrimary && keptDepartments.includes(currentPrimary))
+      const mayMovePrimary = coordinatorDepartments.includes(requestedPrimary) &&
+        (!currentPrimaryKept || coordinatorDepartments.includes(/** @type {string} */ (currentPrimary)))
+      if (requestedPrimary !== currentPrimary && !mayMovePrimary) {
+        const primary = currentPrimaryKept
+          ? /** @type {string} */ (currentPrimary)
+          : keptDepartments.find((value) => coordinatorDepartments.includes(value)) || requestedPrimary
+        instructorDepartments = {
+          departments: [primary, ...keptDepartments.filter((value) => value !== primary)],
+          primaryDepartment: primary
+        }
       }
     }
   }

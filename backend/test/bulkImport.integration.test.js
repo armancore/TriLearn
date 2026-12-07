@@ -823,7 +823,42 @@ test('an XLSX sheet over the row limit is measured from its XML and never loaded
   })
   assert.deepEqual(loads, ['SHEET_LIMIT_EXCEEDED'])
 
-  assert.deepEqual(measureWorksheetXml(Buffer.from('<sheetData><row r="1"><c r="A1"/><c r="AB1"/></row><row><c/></row></sheetData>')), { lastRow: 2, lastColumn: 28, cells: 3 })
+  assert.deepEqual(measureWorksheetXml(Buffer.from('<sheetData><row r="1"><c r="A1"/><c r="AB1"/></row><row><c/></row></sheetData>')), { lastRow: 2, lastColumn: 28, cells: 3, expandedCells: 0 })
+})
+
+test('an XLSX sheet is measured as ExcelJS reads it: any attribute form, merged ranges and validations', async () => {
+  const { measureWorksheetXml } = require('../src/utils/boundedSheet')
+  // Single quotes and spacing that text patterns would miss.
+  assert.equal(measureWorksheetXml(Buffer.from("<worksheet><sheetData><row r = '70000'><c r='A70000'/></row></sheetData></worksheet>")).lastRow, 70000)
+  // A merge and a validation each make ExcelJS build every cell they cover.
+  const merged = measureWorksheetXml(Buffer.from('<worksheet><sheetData/><mergeCells><mergeCell ref="A1:AD5001"/></mergeCells></worksheet>'))
+  assert.deepEqual([merged.lastRow, merged.lastColumn, merged.expandedCells], [5001, 30, 5001 * 30])
+  const validated = measureWorksheetXml(Buffer.from('<worksheet><dataValidations><dataValidation sqref="B2:B10 $D$1:$E$3"/></dataValidations></worksheet>'))
+  assert.equal(validated.expandedCells, 9 + 6)
+  // A whole-column range has no end ExcelJS could stop at.
+  assert.equal(measureWorksheetXml(Buffer.from('<worksheet><dataValidations><dataValidation sqref="A:A"/></dataValidations></worksheet>')).lastRow, Infinity)
+})
+
+test('an XLSX file whose validations would build too many cells is refused before loading', async () => {
+  const path = require('node:path')
+  const ExcelJS = require('exceljs')
+  // eslint-disable-next-line n/no-extraneous-require
+  const JSZip = require(require.resolve('jszip', { paths: [path.dirname(require.resolve('exceljs/package.json'))] }))
+  const { readBoundedFirstSheet } = require('../src/utils/boundedSheet')
+  const workbook = new ExcelJS.Workbook()
+  workbook.addWorksheet('Students').addRow(['name', 'email'])
+  // Each validation is within the sheet's limits, but ExcelJS expands every
+  // one of them into cells, and together they cover far more than the sheet
+  // may hold.
+  const zip = await JSZip.loadAsync(await workbook.xlsx.writeBuffer())
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml').async('string')
+  const validation = '<dataValidation type="whole" sqref="A1:AD11"><formula1>1</formula1></dataValidation>'
+  zip.file('xl/worksheets/sheet1.xml', sheetXml.replace('</worksheet>', `<dataValidations count="40">${validation.repeat(40)}</dataValidations></worksheet>`))
+  const bytes = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' })
+  await assert.rejects(
+    readBoundedFirstSheet({ buffer: bytes, extension: '.xlsx', maxRows: 10, maxColumns: 30, messages: { rows: 'too many rows', columns: 'too many columns' } }),
+    /too many columns/
+  )
 })
 
 test('a CSV longer than the row limit is refused, and one at the limit is read whole', async () => {

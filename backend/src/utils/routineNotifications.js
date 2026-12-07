@@ -1,6 +1,7 @@
 const crypto = require('crypto')
 /** @typedef {import('@prisma/client').Routine & {subject?: {name: string, code: string}}} RoutineSnapshot */
-/** @typedef {{event: string, routineId?: string, routine?: RoutineSnapshot, revision?: string}} RoutineJob */
+/** @typedef {{userId: string, role: string}} RoutineRecipient */
+/** @typedef {{event: string, routineId?: string, routine?: RoutineSnapshot, revision?: string, recipients?: RoutineRecipient[]}} RoutineJob */
 const prisma = require('./prisma')
 const { createNotifications } = require('./notifications')
 const { inferRoutineLink } = require('./notificationLinks')
@@ -112,7 +113,8 @@ const notifyRoutineRecipients = async ({ recipients, routine, event, title, mess
       startTime: routine.startTime,
       endTime: routine.endTime,
       classType: routine.classType || 'LECTURE',
-      note: routine.note || null
+      // A removal does not repeat the class's note.
+      note: event === 'ROUTINE_DELETED' ? null : routine.note || null
     },
     dedupeKeyFactory
   })))
@@ -141,8 +143,10 @@ const notifyRoutineCreated = async (/** @type {RoutineSnapshot} */ routine, /** 
   })
 }
 
-const notifyRoutineDeleted = async (/** @type {RoutineSnapshot} */ routine, /** @type {string} */ revision) => {
-  const recipients = await getRoutineNotificationRecipients({
+const notifyRoutineDeleted = async (/** @type {RoutineSnapshot} */ routine, /** @type {string} */ revision, /** @type {RoutineRecipient[] | undefined} */ savedRecipients) => {
+  // Those who had the class when it was removed, saved with the job: someone
+  // who joined that cohort later never had it and is not told about it.
+  const recipients = savedRecipients || await getRoutineNotificationRecipients({
     department: routine.department,
     semester: routine.semester,
     section: routine.section,
@@ -177,11 +181,7 @@ const notifyRoutineUpdated = async (/** @type {RoutineSnapshot} */ routine, /** 
   })
 }
 
-const loadRoutine = async (/** @type {string | undefined} */ routineId, /** @type {RoutineSnapshot | undefined} */ routineSnapshot) => {
-  if (routineSnapshot) {
-    return routineSnapshot
-  }
-
+const loadCurrentRoutine = async (/** @type {string | undefined} */ routineId) => {
   if (!routineId || !prisma.routine?.findUnique) {
     return null
   }
@@ -192,32 +192,52 @@ const loadRoutine = async (/** @type {string | undefined} */ routineId, /** @typ
   })
 }
 
+// What an announcement tells its recipients, and who they are.
+const ANNOUNCED_FIELDS = /** @type {const} */ (['subjectId', 'instructorId', 'department', 'semester', 'section', 'dayOfWeek', 'startTime', 'endTime', 'classType', 'note'])
+
+/** Whether the class is still as the change being announced left it. @param {Record<string, any>} snapshot @param {Record<string, any>} current */
+const isStillAsAnnounced = (snapshot, current) => ANNOUNCED_FIELDS.every((field) => (snapshot[field] ?? null) === (current[field] ?? null))
+
 /** @param {RoutineJob} options */
-const processRoutineNotificationJob = async ({ event, routineId, routine, revision }) => {
+const processRoutineNotificationJob = async ({ event, routineId, routine, revision, recipients }) => {
   // Jobs queued before revisions existed carry none; give them a fixed one.
   const changeRevision = revision || 'initial'
-  const loadedRoutine = await loadRoutine(routineId, routine)
-  if (!loadedRoutine) {
+
+  if (event === 'deleted') {
+    const removed = routine || await loadCurrentRoutine(routineId)
+    return removed ? notifyRoutineDeleted(removed, changeRevision, recipients) : { count: 0 }
+  }
+
+  if (event !== 'created' && event !== 'updated') {
+    throw new Error(`Unknown routine notification event: ${event}`)
+  }
+
+  // An addition or change is announced from the class as it is now, and
+  // only while it is still as that change left it. A class moved or removed
+  // after the job was queued has a newer job of its own; delivering this one
+  // would tell today's cohort about a class or note that no longer applies.
+  const current = await loadCurrentRoutine(routineId || routine?.id)
+  if (!current || (routine && !isStillAsAnnounced(routine, current))) {
     return { count: 0 }
   }
 
-  if (event === 'created') {
-    return notifyRoutineCreated(loadedRoutine, changeRevision)
-  }
-
-  if (event === 'updated') {
-    return notifyRoutineUpdated(loadedRoutine, changeRevision)
-  }
-
-  if (event === 'deleted') {
-    return notifyRoutineDeleted(loadedRoutine, changeRevision)
-  }
-
-  throw new Error(`Unknown routine notification event: ${event}`)
+  return event === 'created'
+    ? notifyRoutineCreated(current, changeRevision)
+    : notifyRoutineUpdated(current, changeRevision)
 }
 
 /** @param {RoutineJob} options */
 const enqueueRoutineNotification = async ({ event, routineId, routine, revision = crypto.randomUUID() }) => {
+  // A removal goes to those who had the class when it was removed, so they
+  // are found now rather than when the job runs.
+  const recipients = event === 'deleted' && routine
+    ? await getRoutineNotificationRecipients({
+      department: routine.department,
+      semester: routine.semester,
+      section: routine.section,
+      instructorId: routine.instructorId
+    })
+    : undefined
   // Each change gets its own revision, carried in the job so a retry keeps
   // it. The job ID and every recipient's dedupe key include it, so moving a
   // routine again (or back) is announced again instead of being taken for
@@ -226,7 +246,8 @@ const enqueueRoutineNotification = async ({ event, routineId, routine, revision 
     event,
     routineId,
     routine,
-    revision
+    revision,
+    recipients
   }, {
     jobId: routineId ? `routine-${event}-${routineId}-${revision}` : undefined
   })
@@ -238,7 +259,7 @@ const enqueueRoutineNotification = async ({ event, routineId, routine, revision 
     }
   }
 
-  const result = await processRoutineNotificationJob({ event, routineId, routine, revision })
+  const result = await processRoutineNotificationJob({ event, routineId, routine, revision, recipients })
   return {
     queued: false,
     jobId: null,

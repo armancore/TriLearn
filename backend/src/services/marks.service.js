@@ -7,7 +7,7 @@ const { getPagination } = require('../utils/pagination')
 const { recordAuditLog } = require('../utils/audit')
 const { createNotifications } = require('../utils/notifications')
 const { sanitizePlainText } = require('../utils/sanitize')
-const { stillManagesSubject } = require('../utils/subjectLock')
+const { stillManagesSubject, withTeachingWrite } = require('../utils/subjectLock')
 const {
   buildStudentResultSheet,
   decorateMark,
@@ -596,7 +596,11 @@ const addMarks = async (context, result = createServiceResponder()) => {
   let mark
 
   try {
-    mark = await prisma.mark.create({
+    // Created under the subject's and the roster's locks, after checking
+    // again that this instructor still teaches it and the student is still
+    // enrolled: a handover or withdrawal that commits first is not written
+    // over.
+    const written = await withTeachingWrite(prisma, { context, subjectId, instructorId, studentIds: [studentId] }, (tx) => tx.mark.create({
       data: createMarkPayload({
         studentId,
         subjectId,
@@ -610,7 +614,9 @@ const addMarks = async (context, result = createServiceResponder()) => {
         student: { select: teachingStudentSelect },
         subject: { select: { name: true, code: true } }
       }
-    })
+    }))
+    if (written.refusal) return result.withStatus(written.refusal.status, { message: written.refusal.message })
+    mark = /** @type {any} */ (written.value)
   } catch (error) {
     if (errorInfo(error).code === 'P2002') {
       return result.withStatus(400, { message: 'Marks already added for this exam type' })
@@ -781,8 +787,10 @@ const addMarksBulk = async (context, result = createServiceResponder()) => {
       })
     }
 
-    const createdMarks = await prisma.$transaction(entries.map((entry) => (
-      prisma.mark.create({
+    // Created under the subject's and the roster's locks, rechecked there.
+    const written = await withTeachingWrite(prisma, { context, subjectId, instructorId, studentIds: uniqueStudentIds }, async (tx) => {
+      const created = []
+      for (const entry of entries) created.push(await tx.mark.create({
         data: createMarkPayload({
           studentId: entry.studentId,
           subjectId,
@@ -796,8 +804,11 @@ const addMarksBulk = async (context, result = createServiceResponder()) => {
           student: { select: teachingStudentSelect },
           subject: { select: { name: true, code: true } }
         }
-      })
-    )))
+      }))
+      return created
+    })
+    if (written.refusal) return result.withStatus(written.refusal.status, { message: written.refusal.message })
+    const createdMarks = /** @type {any[]} */ (written.value)
 
     result.withStatus(201, {
       message: `Marks added successfully for ${createdMarks.length} student${createdMarks.length === 1 ? '' : 's'}!`,
@@ -1202,13 +1213,31 @@ const publishMarks = async (context, result = createServiceResponder()) => {
     return result.withStatus(404, { message: 'No exam marks were found for the selected publication scope' })
   }
 
-  const publishResult = await prisma.mark.updateMany({
-    where,
-    data: {
-      isPublished: true,
-      publishedAt: new Date(),
-      publishedBy: context.user.id
-    }
+  // Only marks not yet published are published now: an earlier publication
+  // keeps its time, and only the students with a result new to them, such
+  // as a corrected mark (an edit unpublishes it), are told. Each publication
+  // has its own time, which is part of every recipient's notification key:
+  // a correction is announced again, while a retried delivery of this one
+  // is still deduplicated.
+  const publishedAt = new Date()
+  const unpublished = { ...where, isPublished: false }
+  const { publishResult, publishedMarks } = await prisma.$transaction(async (tx) => {
+    const marks = await tx.mark.findMany({
+      where: unpublished,
+      select: {
+        student: { select: { userId: true } },
+        subject: { select: { name: true } }
+      }
+    })
+    const updated = await tx.mark.updateMany({
+      where: unpublished,
+      data: {
+        isPublished: true,
+        publishedAt,
+        publishedBy: context.user.id
+      }
+    })
+    return { publishResult: updated, publishedMarks: marks }
   })
 
   const scopeLabel = subjectId ? 'module' : 'selected scope'
@@ -1217,25 +1246,8 @@ const publishMarks = async (context, result = createServiceResponder()) => {
     count: publishResult.count
   })
 
-  const publishedMarks = await prisma.mark.findMany({
-    where,
-    select: {
-      student: {
-        select: {
-          userId: true
-        }
-      },
-      subject: {
-        select: {
-          name: true
-        }
-      }
-    },
-    distinct: ['studentId']
-  })
-
   await createNotifications({
-    userIds: publishedMarks.map((mark) => mark.student.userId),
+    userIds: [...new Set(publishedMarks.map((mark) => mark.student.userId))],
     type: 'MARKS_PUBLISHED',
     title: `${examType} results published`,
     message: subjectId
@@ -1247,7 +1259,7 @@ const publishMarks = async (context, result = createServiceResponder()) => {
       subjectId: subjectId || null,
       audience: context.user.role
     },
-    dedupeKeyFactory: (userId) => `marks-published:${userId}:${examType}:${subjectId || context.user.role}`,
+    dedupeKeyFactory: (userId) => `marks-published:${userId}:${examType}:${subjectId || context.user.role}:${publishedAt.toISOString()}`,
     requestId: context.requestId
   })
 

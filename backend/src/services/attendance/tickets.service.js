@@ -186,6 +186,15 @@ const reviewAbsenceTicket = async (context, result = createServiceResponder()) =
       const subject = rows[0]
       if (!subject || subject.instructorId !== context.instructor?.id) return 'forbidden'
     }
+    if (context.user.role === 'COORDINATOR') {
+      // The student's and the coordinator's departments, read again under
+      // share locks: a transfer that commits first moves the ticket out of
+      // this coordinator's hands, and one that comes later waits.
+      const students = /** @type {{department: string | null}[]} */ (await tx.$queryRaw`SELECT "department" FROM "Student" WHERE "id" = ${existing.attendance.studentId} FOR SHARE`)
+      const coordinators = /** @type {{department: string | null}[]} */ (await tx.$queryRaw`SELECT "department" FROM "Coordinator" WHERE "userId" = ${context.user.id} FOR SHARE`)
+      const studentDepartment = students[0]?.department
+      if (!studentDepartment || studentDepartment !== coordinators[0]?.department) return 'forbidden-department'
+    }
     const claim = await tx.absenceTicket.updateMany({
       where: { id, status: existing.status },
       data: { status, response: reviewResponse, reviewedBy: context.user.id, reviewedAt: new Date() }
@@ -194,6 +203,9 @@ const reviewAbsenceTicket = async (context, result = createServiceResponder()) =
   })
   if (outcome === 'forbidden') {
     return result.withStatus(403, { message: 'You can only review tickets for your own classes' })
+  }
+  if (outcome === 'forbidden-department') {
+    return result.withStatus(403, { message: 'You can only review tickets for your department' })
   }
   if (outcome !== 'reviewed') {
     return result.withStatus(409, { message: 'This request was reviewed by someone else. Please refresh and try again.' })
