@@ -190,3 +190,31 @@ test('configured Redis rate limits fail closed when Redis is unavailable', async
     }
   }
 })
+
+test('limiters built before Redis connects do not leak unhandled script-load rejections', async () => {
+  const originalRedisUrl = process.env.REDIS_URL
+  process.env.REDIS_URL = 'redis://localhost:6379'
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+
+  try {
+    loadWithMocks(resolveFromTest('src', 'middleware', 'rateLimit.middleware.js'), {
+      '../utils/redis': {
+        isRedisConfigured: () => true,
+        getRedisClient: () => ({
+          sendCommand: async () => { throw new Error('The client is offline') }
+        }),
+        getReadyRedisClient: async () => null
+      },
+      '../utils/logger': { warn: () => {} }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    assert.deepEqual(unhandled.map((error) => error.message), [])
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    if (originalRedisUrl === undefined) delete process.env.REDIS_URL
+    else process.env.REDIS_URL = originalRedisUrl
+  }
+})

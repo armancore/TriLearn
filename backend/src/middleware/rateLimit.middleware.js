@@ -46,10 +46,20 @@ const getRedisStore = (prefixSuffix = 'global') => {
     return undefined
   }
 
-  return new RedisStore({
+  const store = new RedisStore({
     sendCommand: (...args) => redisClient.sendCommand(args),
     prefix: `trilearn-rate-limit:${prefixSuffix}:`
   })
+  // The store loads its scripts as soon as it is built, usually before Redis
+  // has connected, and commands are not queued while offline. A failed load is
+  // retried on first use, so the startup attempt is marked handled here rather
+  // than reported as an unhandled rejection for every limiter.
+  /** @type {any} */
+  const scripts = store
+  for (const pending of [scripts.incrementScriptSha, scripts.getScriptSha]) {
+    if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+  }
+  return store
 }
 
 const createRedisAvailabilityGuard = (/** @type {string | undefined} */ prefixSuffix) => async (/** @type {import('express').Request} */ _req, /** @type {import('express').Response} */ res, /** @type {import('express').NextFunction} */ next) => {
