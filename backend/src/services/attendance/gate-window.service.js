@@ -133,6 +133,29 @@ const getDailyGateWindows = async (referenceDate = new Date()) => {
   return buildGateDay(referenceDate, dayRange, dayOfWeek, holiday, windows)
 }
 
+/**
+ * Versions replaced at or after `asOf`. `asOf` is the next campus midnight,
+ * so a change made exactly then is already the next day's: the version it
+ * replaced is still the day's own value.
+ * @param {Date} asOf
+ */
+const replacedFrom = (asOf) => ({ replacedAt: { gte: asOf } })
+
+/**
+ * Runs `work` on one consistent snapshot of the database. The current rows
+ * and the versions their triggers write are then read as of the same
+ * moment: an edit that commits between two reads is either wholly seen
+ * (its new row and the version it wrote) or not at all.
+ * @template T
+ * @param {(db: import('@prisma/client').Prisma.TransactionClient) => Promise<T>} work
+ * @returns {Promise<T>}
+ */
+const readAsOfSnapshot = (work) => prisma.$transaction(work, {
+  isolationLevel: 'RepeatableRead',
+  maxWait: 10_000,
+  timeout: 60_000
+})
+
 /** The first version of each record replaced after the day holds its values on that day. @template {Record<string, any>} T @param {T[]} versions @param {keyof T} key */
 const earliestByKey = (versions, key) => {
   /** @type {Map<string, T>} */
@@ -153,28 +176,29 @@ const earliestByKey = (versions, key) => {
  * out. So disabling or deleting a window, or adding a holiday, while
  * absences were not being settled does not decide an earlier day.
  * @param {Date} referenceDate
+ * @param {import('@prisma/client').Prisma.TransactionClient} [db] the client to read with: pass a snapshot transaction (readAsOfSnapshot)
  */
-const getGateDayAsOf = async (referenceDate) => {
+const getGateDayAsOf = async (referenceDate, db = prisma) => {
   const dayRange = getDayRange(referenceDate)
   if (!dayRange) throw new Error("Invalid attendance date")
   const dayOfWeek = getCurrentDayName(dayRange.start)
   const asOf = dayRange.end
-  const replacedAfter = { replacedAt: { gt: asOf } }
-  const withHolidays = hasPrismaDelegateMethod(prisma.attendanceHoliday, 'findMany')
+  const replacedAfter = replacedFrom(asOf)
+  const withHolidays = hasPrismaDelegateMethod(db.attendanceHoliday, 'findMany')
 
   const [windowVersions, holidayVersions] = await Promise.all([
-    prisma.gateScanWindowVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
-    withHolidays ? prisma.attendanceHolidayVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }) : []
+    db.gateScanWindowVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
+    withHolidays ? db.attendanceHolidayVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }) : []
   ])
   const windowAt = earliestByKey(windowVersions, 'windowId')
   const holidayAt = earliestByKey(holidayVersions, 'holidayId')
 
   const [currentWindows, currentHolidays] = await Promise.all([
-    prisma.gateScanWindow.findMany({
+    db.gateScanWindow.findMany({
       where: { OR: [{ dayOfWeek, createdAt: { lt: asOf } }, { id: { in: [...windowAt.keys()] } }] }
     }),
     withHolidays
-      ? prisma.attendanceHoliday.findMany({
+      ? db.attendanceHoliday.findMany({
         where: { OR: [{ date: dayRange.start }, { id: { in: [...holidayAt.keys()] } }] }
       })
       : []
@@ -320,20 +344,21 @@ const getEligibleGateAttendanceForStudent = async (/** @type {Pick<import("@pris
  * adds nor loses an absence for a day that was already over.
  * @param {Date} asOf
  * @param {import("@prisma/client").DayOfWeek} dayOfWeek
+ * @param {import('@prisma/client').Prisma.TransactionClient} [db] the client to read with: pass a snapshot transaction (readAsOfSnapshot)
  */
-const loadAbsenceInputsAsOf = async (asOf, dayOfWeek) => {
-  const replacedAfter = { replacedAt: { gt: asOf } }
+const loadAbsenceInputsAsOf = async (asOf, dayOfWeek, db = prisma) => {
+  const replacedAfter = replacedFrom(asOf)
   const [cohortVersions, statusVersions, routineVersions] = await Promise.all([
-    prisma.studentCohortVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
-    prisma.userStatusVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
-    prisma.routineVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } })
+    db.studentCohortVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
+    db.userStatusVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
+    db.routineVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } })
   ])
   // The first version replaced after the day holds the values of that day.
   const cohortAt = earliestByKey(cohortVersions, 'studentId')
   const statusAt = earliestByKey(statusVersions, 'userId')
   const routineAt = earliestByKey(routineVersions, 'routineId')
 
-  const currentStudents = await prisma.student.findMany({
+  const currentStudents = await db.student.findMany({
     where: {
       OR: [
         { isGraduated: false, user: { isActive: true, deletedAt: null } },
@@ -366,7 +391,7 @@ const loadAbsenceInputsAsOf = async (asOf, dayOfWeek) => {
     })
     .filter((student) => student.included)
 
-  const currentRoutines = await prisma.routine.findMany({
+  const currentRoutines = await db.routine.findMany({
     where: {
       OR: [
         { dayOfWeek, createdAt: { lt: asOf } },
@@ -389,8 +414,8 @@ const loadAbsenceInputsAsOf = async (asOf, dayOfWeek) => {
   // A class whose subject or instructor has since been deleted cannot hold
   // an attendance record any more.
   const [liveSubjects, liveInstructors] = await Promise.all([
-    prisma.subject.findMany({ where: { id: { in: [...new Set(candidateRoutines.map((routine) => routine.subjectId))] } }, select: { id: true } }),
-    prisma.instructor.findMany({ where: { id: { in: [...new Set(candidateRoutines.map((routine) => routine.instructorId))] } }, select: { id: true } })
+    db.subject.findMany({ where: { id: { in: [...new Set(candidateRoutines.map((routine) => routine.subjectId))] } }, select: { id: true } }),
+    db.instructor.findMany({ where: { id: { in: [...new Set(candidateRoutines.map((routine) => routine.instructorId))] } }, select: { id: true } })
   ])
   const liveSubjectIds = new Set(liveSubjects.map((subject) => subject.id))
   const liveInstructorIds = new Set(liveInstructors.map((instructor) => instructor.id))
@@ -400,12 +425,12 @@ const loadAbsenceInputsAsOf = async (asOf, dayOfWeek) => {
 
   const subjectIds = [...new Set(routines.map((routine) => routine.subjectId))]
   const [enrollments, removals] = await Promise.all([
-    prisma.subjectEnrollment.findMany({
+    db.subjectEnrollment.findMany({
       where: { subjectId: { in: subjectIds }, createdAt: { lt: asOf } },
       select: { subjectId: true, studentId: true }
     }),
-    prisma.subjectEnrollmentRemoval.findMany({
-      where: { subjectId: { in: subjectIds }, createdAt: { lt: asOf }, removedAt: { gt: asOf } },
+    db.subjectEnrollmentRemoval.findMany({
+      where: { subjectId: { in: subjectIds }, createdAt: { lt: asOf }, removedAt: { gte: asOf } },
       select: { subjectId: true, studentId: true }
     })
   ])
@@ -420,14 +445,19 @@ const loadAbsenceInputsAsOf = async (asOf, dayOfWeek) => {
 }
 
 const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
-  // The day's windows and holiday as they stood then, like its roster.
-  const gateDay = await getGateDayAsOf(referenceDate)
+  // The day's windows, holiday and roster as they stood then, all read from
+  // one snapshot.
+  const { gateDay, inputs } = await readAsOfSnapshot(async (db) => {
+    const day = await getGateDayAsOf(referenceDate, db)
+    if (day.holiday || !day.windows.length) return { gateDay: day, inputs: null }
+    return { gateDay: day, inputs: await loadAbsenceInputsAsOf(day.dayRange.end, day.dayOfWeek, db) }
+  })
 
-  if (gateDay.holiday || !gateDay.windows.length) {
+  if (!inputs) {
     return
   }
 
-  const { students, routines, enrollmentsBySubject } = await loadAbsenceInputsAsOf(gateDay.dayRange.end, gateDay.dayOfWeek)
+  const { students, routines, enrollmentsBySubject } = inputs
   if (!students.length || !routines.length) {
     return
   }

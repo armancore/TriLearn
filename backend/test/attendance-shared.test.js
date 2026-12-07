@@ -126,8 +126,9 @@ const withAbsenceHistory = (prisma) => {
     createdAt: new Date('2026-01-01T00:00:00.000Z'),
     ...routine
   }))
-  return {
+  const adapted = {
     ...prisma,
+    $transaction: async (work) => work(adapted),
     studentCohortVersion: { findMany: async () => [] },
     userStatusVersion: { findMany: async () => [] },
     routineVersion: { findMany: async () => [] },
@@ -159,6 +160,7 @@ const withAbsenceHistory = (prisma) => {
       ))
     }
   }
+  return adapted
 }
 
 test('closed gate window absence sync creates absences for all scheduled routines that day', async () => {

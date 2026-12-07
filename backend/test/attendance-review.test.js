@@ -202,6 +202,8 @@ test('an earlier day is settled from the records as they were that day', async (
       createMany: async ({ data }) => { created.push(...data) }
     }
   }
+  const snapshots = []
+  prisma.$transaction = async (work, options) => { snapshots.push(options?.isolationLevel); return work(prisma) }
   const { syncClosedRoutineAbsences } = loadWithMocks(src('services', 'attendance', 'gate-window.service.js'), { '../../utils/prisma': prisma })
 
   await syncClosedRoutineAbsences(new Date(day.end.getTime() - 1))
@@ -210,6 +212,8 @@ test('an earlier day is settled from the records as they were that day', async (
     created.map((record) => `${record.studentId}:${record.subjectId}`).sort(),
     ['disabled:maths', 'disabled:physics', 'moved:maths', 'moved:physics']
   )
+  // The windows and the roster were read from one snapshot.
+  assert.deepEqual(snapshots, ['RepeatableRead'])
 })
 
 test('an earlier day keeps the gate windows and holiday it had', async () => {
@@ -253,4 +257,27 @@ test('an earlier day keeps the gate windows and holiday it had', async () => {
   current.holidays = []
   versionsOf.holiday = [{ holidayId: 'gone', date: day.start, title: 'Festival', isActive: true, createdAt: before, removed: true, replacedAt: after }]
   assert.equal((await getGateDayAsOf(reference)).holiday?.title, 'Festival')
+})
+
+test('a change made exactly at the next campus midnight belongs to the next day', async () => {
+  const day = getDayRange('2026-12-04') // a Friday
+  const before = new Date(day.start.getTime() - 86400000)
+  const queries = []
+  const prisma = {
+    gateScanWindow: { findMany: async () => [{ id: 'w', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1], isActive: false, createdAt: before }] },
+    gateScanWindowVersion: {
+      findMany: async ({ where }) => {
+        queries.push(where)
+        const version = { windowId: 'w', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1], isActive: true, createdAt: before, removed: false, replacedAt: day.end }
+        return [version].filter((row) => (where.replacedAt.gte ? row.replacedAt >= where.replacedAt.gte : row.replacedAt > where.replacedAt.gt))
+      }
+    },
+    attendanceHoliday: { findMany: async () => [] },
+    attendanceHolidayVersion: { findMany: async () => [] }
+  }
+  const { getGateDayAsOf } = loadWithMocks(src('services', 'attendance', 'gate-window.service.js'), { '../../utils/prisma': prisma })
+
+  const gateDay = await getGateDayAsOf(new Date(day.end.getTime() - 1))
+  assert.deepEqual(gateDay.windows.map((window) => window.id), ['w'])
+  assert.deepEqual(queries, [{ replacedAt: { gte: day.end } }])
 })

@@ -274,3 +274,11 @@ test('the database keeps a gate window\'s and a holiday\'s earlier values, delet
     await prisma.attendanceHolidayVersion.deleteMany({ where: { holidayId: holiday.id } })
   }
 })
+
+test('settling an earlier day reads the database in one repeatable-read snapshot', async () => {
+  const { syncClosedRoutineAbsences } = require('../src/services/attendance/gate-window.service')
+  // Long before any record here: nothing to settle, but every read runs
+  // inside the snapshot transaction.
+  await syncClosedRoutineAbsences(new Date('2000-01-07T10:00:00.000Z'))
+  assert.equal(await prisma.attendance.count({ where: { date: { lt: new Date('2000-01-08T00:00:00.000Z') } } }), 0)
+})
