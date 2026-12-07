@@ -44,10 +44,6 @@ const readStored = async (): Promise<{ id: string; entry: PendingSignOut }[]> =>
   return stored;
 };
 
-// Sign-outs that could not be written to secure storage. They are retried
-// for as long as the app runs.
-const memoryOnly = new Map<string, PendingSignOut>();
-
 // Every change to the stored sign-outs is a read-modify-write. They run one
 // after another, so a sign-out recorded while a retry is finishing is not
 // lost when the retry removes what it settled.
@@ -83,8 +79,7 @@ const moveLegacyList = async () => {
 
 /**
  * Records a sign-out so it is retried until the server confirms it.
- * Resolves to false when secure storage could not keep it: it is then kept in
- * memory and retried only while the app stays open.
+ * Resolves to false when secure storage could not keep it.
  */
 export const rememberPendingSignOut = (refreshToken: string | null, pushToken: string | null): Promise<boolean> => {
   if (!refreshToken) return Promise.resolve(true);
@@ -95,7 +90,6 @@ export const rememberPendingSignOut = (refreshToken: string | null, pushToken: s
       await addStored(entry);
       return true;
     } catch {
-      memoryOnly.set(refreshToken, entry);
       return false;
     }
   });
@@ -103,7 +97,6 @@ export const rememberPendingSignOut = (refreshToken: string | null, pushToken: s
 
 const forgetPendingSignOut = (refreshToken: string | null): Promise<void> => {
   if (!refreshToken) return Promise.resolve();
-  memoryOnly.delete(refreshToken);
   return serialized(async () => {
     try {
       const stored = await readStored();
@@ -147,6 +140,35 @@ export const sendPendingSignOut = async (session: {
   return true;
 };
 
+export type SignOutOutcome = 'confirmed' | 'queued' | 'kept';
+
+/**
+ * Ends a session on this device and on the server, never leaving the server
+ * session alive with nothing on the device to end it:
+ * - 'confirmed': the server ended it, and this device is signed out.
+ * - 'queued': the server could not be reached; the sign-out is saved and
+ *   retried, and this device is signed out.
+ * - 'kept': the sign-out could neither be saved nor sent, so this device
+ *   stays signed in and the user can try again.
+ */
+export const endSession = async (
+  session: { accessToken: string | null; refreshToken: string | null; pushToken: string | null },
+  clearLocalSession: () => void,
+): Promise<SignOutOutcome> => {
+  if (await rememberPendingSignOut(session.refreshToken, session.pushToken)) {
+    const revocation = sendPendingSignOut(session);
+    clearLocalSession();
+    return (await revocation) ? 'confirmed' : 'queued';
+  }
+  // Nothing on this device would remember to end the server session, so it
+  // is only cleared here once the server confirms.
+  if (await sendPendingSignOut(session)) {
+    clearLocalSession();
+    return 'confirmed';
+  }
+  return 'kept';
+};
+
 let retryInFlight: Promise<void> | null = null;
 
 /** Ends, on the server, sessions whose sign-out could not reach it before. */
@@ -161,9 +183,7 @@ export const retryPendingSignOuts = (): Promise<void> => {
       }
       return readStored().catch(() => []);
     });
-    const entries = new Map<string, PendingSignOut>(memoryOnly);
-    for (const { entry } of stored) entries.set(entry.refreshToken, entry);
-    for (const entry of entries.values()) {
+    for (const { entry } of stored) {
       await sendPendingSignOut({ accessToken: null, refreshToken: entry.refreshToken, pushToken: entry.pushToken });
     }
   })().finally(() => {

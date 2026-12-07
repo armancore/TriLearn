@@ -114,6 +114,44 @@ test('gate eligibility returns all scheduled routines for the day after an activ
   assert.deepEqual(result.routines.map((routine) => routine.subjectId), ['subject-1', 'subject-2'])
 })
 
+// The absence sync rebuilds a day from current records plus earlier
+// versions. These fixtures list only current records; this fills in the rest
+// of what the sync reads: no earlier versions, live accounts, and the
+// enrollments each routine's subject lists.
+const withAbsenceHistory = (prisma) => {
+  const studentsSource = prisma.student.findMany
+  const routinesSource = prisma.routine.findMany
+  const loadRoutines = async (args) => (await routinesSource(args)).map((routine) => ({
+    dayOfWeek: 'MONDAY',
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    ...routine
+  }))
+  return {
+    ...prisma,
+    studentCohortVersion: { findMany: async () => [] },
+    userStatusVersion: { findMany: async () => [] },
+    routineVersion: { findMany: async () => [] },
+    subjectEnrollmentRemoval: { findMany: async () => [] },
+    student: {
+      ...prisma.student,
+      findMany: async (args) => (await studentsSource(args)).map((student) => ({
+        userId: `user-${student.id}`,
+        isGraduated: false,
+        user: { isActive: true, deletedAt: null },
+        ...student
+      }))
+    },
+    routine: { ...prisma.routine, findMany: loadRoutines },
+    subject: { findMany: async ({ where }) => where.id.in.map((id) => ({ id })) },
+    instructor: { findMany: async ({ where }) => where.id.in.map((id) => ({ id })) },
+    subjectEnrollment: {
+      findMany: async () => (await loadRoutines({})).flatMap((routine) => (
+        (routine.subject?.enrollments || []).map(({ studentId }) => ({ subjectId: routine.subjectId, studentId }))
+      ))
+    }
+  }
+}
+
 test('closed gate window absence sync creates absences for all scheduled routines that day', async () => {
   const createManyCalls = []
   const prisma = {
@@ -170,7 +208,7 @@ test('closed gate window absence sync creates absences for all scheduled routine
     }
   }
 
-  const { syncClosedRoutineAbsences } = loadSharedWithPrisma(prisma)
+  const { syncClosedRoutineAbsences } = loadSharedWithPrisma(withAbsenceHistory(prisma))
   await syncClosedRoutineAbsences(new Date('2026-04-06T10:00:00.000Z'))
 
   assert.equal(createManyCalls.length, 1)
@@ -184,7 +222,7 @@ test('closed gate window absence sync creates absences for all scheduled routine
   ])
 })
 
-const absenceSyncPrisma = ({ windows, students, routines, createManyCalls }) => ({
+const absenceSyncPrisma = ({ windows, students, routines, createManyCalls }) => withAbsenceHistory({
   attendanceHoliday: { findFirst: async () => null },
   gateScanWindow: { findMany: async () => windows },
   student: { findMany: async () => students },

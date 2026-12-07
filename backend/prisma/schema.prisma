@@ -147,10 +147,6 @@ model Student {
   graduatedAt  DateTime?
   section      String?
   department   String?
-  // Set by a database trigger when semester, section, department or
-  // graduation changes. Absences for an earlier day are only settled from a
-  // cohort that has not changed since.
-  cohortChangedAt DateTime?
   departmentDetails Department? @relation("StudentDepartment", fields: [department], references: [name], onDelete: SetNull, onUpdate: Cascade)
   fatherName   String?
   motherName   String?
@@ -625,10 +621,6 @@ model Routine {
   note         String?
   room         String?
   createdAt    DateTime @default(now())
-  // Set by a database trigger when the class's day, time, subject, instructor
-  // or audience changes. Absences for an earlier day are only settled from
-  // classes that have not changed since.
-  scheduleChangedAt DateTime?
 
   @@index([dayOfWeek])
   @@index([department, semester, section, dayOfWeek])
@@ -792,4 +784,63 @@ model DeviceToken {
 
   @@index([userId])
   @@index([platform])
+}
+
+// Earlier values of the records absences are worked out from, written by
+// database triggers when a record changes or is removed. Settling an earlier
+// campus day rebuilds that day from these instead of using today's records.
+// Rows older than the absence checkpoint are no longer needed and are pruned.
+
+/// A student's cohort as it was until `replacedAt`.
+model StudentCohortVersion {
+  id          String   @id @default(uuid())
+  studentId   String
+  semester    Int
+  section     String?
+  department  String?
+  isGraduated Boolean
+  replacedAt  DateTime
+
+  @@index([replacedAt])
+}
+
+/// An account's status as it was until `replacedAt`.
+model UserStatusVersion {
+  id         String    @id @default(uuid())
+  userId     String
+  isActive   Boolean
+  deletedAt  DateTime?
+  replacedAt DateTime
+
+  @@index([replacedAt])
+}
+
+/// A timetable entry as it was until `replacedAt`; `removed` when it was deleted then.
+model RoutineVersion {
+  id           String    @id @default(uuid())
+  routineId    String
+  subjectId    String
+  instructorId String
+  department   String?
+  semester     Int
+  section      String?
+  dayOfWeek    DayOfWeek
+  startTime    String
+  endTime      String
+  createdAt    DateTime
+  removed      Boolean
+  replacedAt   DateTime
+
+  @@index([replacedAt])
+}
+
+/// An enrollment that existed from `createdAt` until it was removed at `removedAt`.
+model SubjectEnrollmentRemoval {
+  id        String   @id @default(uuid())
+  subjectId String
+  studentId String
+  createdAt DateTime
+  removedAt DateTime
+
+  @@index([removedAt])
 }

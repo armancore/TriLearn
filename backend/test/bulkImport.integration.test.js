@@ -857,9 +857,25 @@ test('a CSV wider than the column limit is refused before any cell is built', as
     ExcelJS.Workbook.prototype.addWorksheet = original
   }
 
-  // Commas and line breaks inside quoted fields are part of the value, and
-  // blank lines are not rows.
-  assert.deepEqual(measureCsv(Buffer.from('name,address\r\n"Asha","Ward 4, Kathmandu\nNepal"\r\n\r\n"Bikram ""B""",Pokhara\r\n'), { maxRows: 10, maxColumns: 5 }), { rows: 3, widest: 2 })
+  // The check reads each file exactly as the workbook reader does: quoted
+  // commas and line breaks are part of a value, a quote inside an unquoted
+  // field is an ordinary character, and a blank line is a row.
+  const { Readable } = require('node:stream')
+  for (const text of [
+    'a"b,c,d\n1,2,3\n',
+    'name,address\r\n"Asha","Ward 4, Kathmandu\nNepal"\r\n\r\n"Bikram ""B""",Pokhara\r\n',
+    'a,b\rc,d\r',
+    'x,"y" ,z\n'
+  ]) {
+    const workbook = new ExcelJS.Workbook()
+    const worksheet = await workbook.csv.read(Readable.from([Buffer.from(text)]))
+    const widest = Math.max(...Array.from({ length: worksheet.rowCount }, (_, index) => worksheet.getRow(index + 1).cellCount))
+    assert.deepEqual(await measureCsv(Buffer.from(text), { maxRows: 100, maxColumns: 100 }), { rows: worksheet.rowCount, widest }, text)
+  }
+  await assert.rejects(
+    readBoundedFirstSheet({ buffer: Buffer.from('a"b,c,d\n'), extension: '.csv', maxRows: 10, maxColumns: 2, messages }),
+    /too many columns/
+  )
   const sheet = await readBoundedFirstSheet({ buffer: Buffer.from('name,address\n"Asha","Ward 4, Kathmandu"\n'), extension: '.csv', maxRows: 10, maxColumns: 2, messages })
   assert.equal(sheet?.getRow(2).getCell(2).text, 'Ward 4, Kathmandu')
 })

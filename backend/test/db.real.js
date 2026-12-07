@@ -210,7 +210,7 @@ test('a resubmission over a reviewed application waits for email confirmation in
   }
 })
 
-test('the database stamps cohort changes on students, but not profile edits', async () => {
+test('the database keeps a student\'s earlier cohort and account status, but not profile edits', async () => {
   const email = `db-cohort-${crypto.randomUUID()}@example.com`
   const user = await prisma.user.create({
     data: {
@@ -221,18 +221,26 @@ test('the database stamps cohort changes on students, but not profile edits', as
     },
     include: { student: true }
   })
+  const studentId = user.student.id
 
   try {
-    assert.equal(user.student.cohortChangedAt, null)
-
-    const afterProfileEdit = await prisma.student.update({ where: { id: user.student.id }, data: { fatherName: 'Father' } })
-    assert.equal(afterProfileEdit.cohortChangedAt, null)
+    await prisma.student.update({ where: { id: studentId }, data: { fatherName: 'Father' } })
+    assert.equal(await prisma.studentCohortVersion.count({ where: { studentId } }), 0)
 
     const before = Date.now()
-    const afterSectionChange = await prisma.student.update({ where: { id: user.student.id }, data: { section: 'B' } })
-    assert.ok(afterSectionChange.cohortChangedAt)
-    assert.ok(afterSectionChange.cohortChangedAt.getTime() >= before - 5_000)
+    await prisma.student.update({ where: { id: studentId }, data: { section: 'B' } })
+    const [version] = await prisma.studentCohortVersion.findMany({ where: { studentId } })
+    assert.equal(version.section, 'A')
+    assert.equal(version.semester, 1)
+    // Stored in UTC like every other timestamp, whatever the server's zone.
+    assert.ok(Math.abs(version.replacedAt.getTime() - before) < 60_000)
+
+    await prisma.user.update({ where: { id: user.id }, data: { isActive: false } })
+    const [status] = await prisma.userStatusVersion.findMany({ where: { userId: user.id } })
+    assert.equal(status.isActive, true)
   } finally {
     await prisma.user.delete({ where: { id: user.id } })
+    await prisma.studentCohortVersion.deleteMany({ where: { studentId } })
+    await prisma.userStatusVersion.deleteMany({ where: { userId: user.id } })
   }
 })

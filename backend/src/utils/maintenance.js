@@ -156,6 +156,21 @@ const runClosedRoutineAbsenceSync = async (state, now = new Date()) => {
   await syncClosedRoutineAbsences(now)
 }
 
+/**
+ * Removes earlier values of students, classes and enrollments that were
+ * replaced before `before`: no day still to be settled can need them.
+ * @param {any} client
+ * @param {Date} before
+ */
+const pruneAbsenceHistory = async (client, before) => {
+  await Promise.all([
+    client.studentCohortVersion?.deleteMany({ where: { replacedAt: { lt: before } } }),
+    client.userStatusVersion?.deleteMany({ where: { replacedAt: { lt: before } } }),
+    client.routineVersion?.deleteMany({ where: { replacedAt: { lt: before } } }),
+    client.subjectEnrollmentRemoval?.deleteMany({ where: { removedAt: { lt: before } } })
+  ])
+}
+
 const scheduleMaintenance = (/** @type {import('@prisma/client').Prisma.TransactionClient} */ prisma) => {
   const auditLogCleanupInterval = parsePositiveInteger(
     process.env.AUDIT_LOG_CLEANUP_INTERVAL_MS,
@@ -215,6 +230,11 @@ const scheduleMaintenance = (/** @type {import('@prisma/client').Prisma.Transact
         create: { key: ABSENCE_CHECKPOINT_KEY, value: day },
         update: { value: day }
       })
+      // Every day still to settle ends after this one, so earlier values
+      // replaced before it can no longer be needed.
+      await pruneAbsenceHistory(checkpoints, day).catch((/** @type {unknown} */ error) => {
+        logger.warn('Could not prune absence history', { message: errorInfo(error).message })
+      })
     }
   }
   const closedRoutineAbsenceSyncTask = createScheduledTask('closed-routine-absence-sync', () => runClosedRoutineAbsenceSync(absenceSyncState))
@@ -249,5 +269,6 @@ const scheduleMaintenance = (/** @type {import('@prisma/client').Prisma.Transact
 
 module.exports = {
   scheduleMaintenance,
-  runClosedRoutineAbsenceSync
+  runClosedRoutineAbsenceSync,
+  pruneAbsenceHistory
 }

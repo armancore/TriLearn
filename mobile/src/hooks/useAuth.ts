@@ -6,7 +6,7 @@ import { login as loginRequest } from '@/src/services/auth.service';
 import { useAuthStore } from '@/src/store/auth.store';
 import { clearDownloadedFiles } from '@/src/utils/uploadFiles';
 import { clearDeliveredNotifications } from '@/src/services/pushNotifications';
-import { rememberPendingSignOut, sendPendingSignOut } from '@/src/services/pendingSignOut';
+import { endSession } from '@/src/services/pendingSignOut';
 import Toast from 'react-native-toast-message';
 import { useNotificationsStore } from '@/src/store/notifications.store';
 import type { LoginRequest } from '@/src/types/auth';
@@ -44,30 +44,36 @@ export const useAuth = () => {
 
   const logout = useCallback(async () => {
     const session = useAuthStore.getState();
-    // Recorded before the session is cleared, so a sign-out the server never
-    // hears about, because the request failed or the app was closed first, is
-    // retried on the next launch instead of leaving the session alive there.
-    const recorded = await rememberPendingSignOut(session.refreshToken, session.pushToken);
-    const revocation = sendPendingSignOut(session);
-    clearSession();
-    resetRefreshState();
-    resetNotifications();
-    disconnectSocket();
-    void clearDownloadedFiles();
-    void clearDeliveredNotifications();
-    if (!(await revocation)) {
-      // This device is signed out either way. The server session is ended as
-      // soon as the server can be reached, and the user is told.
+    // The sign-out is saved before the session is cleared, so one the server
+    // never hears about, because the request failed or the app was closed
+    // first, is retried on the next launch. If it cannot be saved, the
+    // session stays until the server confirms.
+    const outcome = await endSession(session, () => {
+      clearSession();
+      resetRefreshState();
+      resetNotifications();
+      disconnectSocket();
+      void clearDownloadedFiles();
+      void clearDeliveredNotifications();
+    });
+    if (outcome === 'queued') {
       Toast.show({
         type: 'info',
         text1: 'Signed out on this device',
-        text2: recorded
-          ? 'TriLearn could not reach the server. It will end that session there once you are back online.'
-          : 'TriLearn could not reach the server and could not save the sign-out. Keep the app open and online so it can end that session there.',
-        visibilityTime: recorded ? 6000 : 9000,
+        text2: 'TriLearn could not reach the server. It will end that session there once you are back online.',
+        visibilityTime: 6000,
+        autoHide: true,
+      });
+    } else if (outcome === 'kept') {
+      Toast.show({
+        type: 'error',
+        text1: 'You are still signed in',
+        text2: 'TriLearn could not reach the server or save the sign-out on this device. Check your connection and sign out again.',
+        visibilityTime: 8000,
         autoHide: true,
       });
     }
+    return outcome;
   }, [clearSession, resetNotifications]);
 
   return {

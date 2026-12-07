@@ -192,3 +192,26 @@ test('a backlog longer than one run is settled oldest first, without skipping da
     else process.env.ATTENDANCE_TIMEZONE = previousTimezone
   }
 })
+
+test('earlier values replaced before the checkpoint are pruned', async () => {
+  const { pruneAbsenceHistory } = loadWithMocks(resolveFromTest('src', 'utils', 'maintenance.js'), {
+    './logger': { info: () => {}, warn: () => {}, error: () => {} }
+  })
+  const calls = {}
+  const table = (name) => ({ deleteMany: async (args) => { calls[name] = args.where } })
+  const checkpoint = new Date('2026-12-04T18:15:00.000Z')
+
+  await pruneAbsenceHistory({
+    studentCohortVersion: table('cohort'),
+    userStatusVersion: table('status'),
+    routineVersion: table('routine'),
+    subjectEnrollmentRemoval: table('removal')
+  }, checkpoint)
+
+  assert.deepEqual(calls, {
+    cohort: { replacedAt: { lt: checkpoint } },
+    status: { replacedAt: { lt: checkpoint } },
+    routine: { replacedAt: { lt: checkpoint } },
+    removal: { removedAt: { lt: checkpoint } }
+  })
+})

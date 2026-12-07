@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 
-import { rememberPendingSignOut, retryPendingSignOuts, sendPendingSignOut } from '@/src/services/pendingSignOut';
+import { endSession, rememberPendingSignOut, retryPendingSignOuts, sendPendingSignOut } from '@/src/services/pendingSignOut';
 
 const mockStore = new Map<string, string>();
 let mockFailWrites = false;
@@ -116,19 +116,33 @@ describe('pending sign-outs', () => {
     expect(storedTokens()).toEqual([]);
   });
 
-  it('reports a sign-out secure storage could not keep, and still retries it while the app runs', async () => {
+  it('keeps this device signed in when the sign-out can be neither saved nor sent', async () => {
+    const cleared: string[] = [];
     mockFailWrites = true;
-    expect(await rememberPendingSignOut('refresh-1', null)).toBe(false);
-    mockFailWrites = false;
-
     mockLogout.mockRejectedValueOnce(networkError);
-    await retryPendingSignOuts();
-    await retryPendingSignOuts();
 
-    expect(mockLogout).toHaveBeenCalledTimes(2);
-    mockLogout.mockClear();
+    expect(await endSession({ accessToken: 'a', refreshToken: 'refresh-1', pushToken: null }, () => cleared.push('x'))).toBe('kept');
+    expect(cleared).toEqual([]);
+
+    // Nothing is left behind to sign out later behind the user's back.
+    mockFailWrites = false;
     await retryPendingSignOuts();
-    expect(mockLogout).not.toHaveBeenCalled();
+    expect(mockLogout).toHaveBeenCalledTimes(1);
+  });
+
+  it('signs out when the server confirms, even if the sign-out could not be saved', async () => {
+    const cleared: string[] = [];
+    mockFailWrites = true;
+    expect(await endSession({ accessToken: 'a', refreshToken: 'refresh-1', pushToken: null }, () => cleared.push('x'))).toBe('confirmed');
+    expect(cleared).toEqual(['x']);
+  });
+
+  it('signs out at once and queues the sign-out when it is saved but the server is unreachable', async () => {
+    const cleared: string[] = [];
+    mockLogout.mockRejectedValueOnce(networkError);
+    expect(await endSession({ accessToken: 'a', refreshToken: 'refresh-1', pushToken: null }, () => cleared.push('x'))).toBe('queued');
+    expect(cleared).toEqual(['x']);
+    expect(storedTokens()).toEqual(['refresh-1']);
   });
 
   it('moves sign-outs saved by an earlier version into the new store', async () => {

@@ -229,6 +229,127 @@ const getEligibleGateAttendanceForStudent = async (/** @type {Pick<import("@pris
   return { gateDay, eligibleWindows, routines: studentDayRoutines }
 }
 
+/**
+ * The students, timetable and enrollments as they stood at `asOf`, the end of
+ * the campus day being settled.
+ *
+ * For today this is simply the current records. For an earlier day, records
+ * changed or removed since then are taken back to their earlier values, which
+ * database triggers keep in the version tables: a student's cohort and
+ * account status, a class's time, subject, instructor and audience, and
+ * enrollments that have since been removed. Records created after the day
+ * are left out. So a later transfer, timetable edit or roster change neither
+ * adds nor loses an absence for a day that was already over.
+ * @param {Date} asOf
+ * @param {import("@prisma/client").DayOfWeek} dayOfWeek
+ */
+const loadAbsenceInputsAsOf = async (asOf, dayOfWeek) => {
+  /** @template {Record<string, any>} T @param {T[]} versions @param {keyof T} key */
+  const earliestByKey = (versions, key) => {
+    /** @type {Map<string, T>} */
+    const earliest = new Map()
+    for (const version of versions) {
+      if (!earliest.has(version[key])) earliest.set(version[key], version)
+    }
+    return earliest
+  }
+  const replacedAfter = { replacedAt: { gt: asOf } }
+  const [cohortVersions, statusVersions, routineVersions] = await Promise.all([
+    prisma.studentCohortVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
+    prisma.userStatusVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
+    prisma.routineVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } })
+  ])
+  // The first version replaced after the day holds the values of that day.
+  const cohortAt = earliestByKey(cohortVersions, 'studentId')
+  const statusAt = earliestByKey(statusVersions, 'userId')
+  const routineAt = earliestByKey(routineVersions, 'routineId')
+
+  const currentStudents = await prisma.student.findMany({
+    where: {
+      OR: [
+        { isGraduated: false, user: { isActive: true, deletedAt: null } },
+        { id: { in: [...cohortAt.keys()] } },
+        { userId: { in: [...statusAt.keys()] } }
+      ]
+    },
+    select: {
+      id: true,
+      userId: true,
+      semester: true,
+      department: true,
+      section: true,
+      isGraduated: true,
+      user: { select: { isActive: true, deletedAt: true } }
+    }
+  })
+  // Graduates are no longer on any timetable, so they collect no absences.
+  const students = currentStudents
+    .map((student) => {
+      const cohort = cohortAt.get(student.id) || student
+      const status = statusAt.get(student.userId) || student.user
+      return {
+        id: student.id,
+        semester: cohort.semester,
+        department: cohort.department,
+        section: cohort.section,
+        included: !cohort.isGraduated && status.isActive && !status.deletedAt
+      }
+    })
+    .filter((student) => student.included)
+
+  const currentRoutines = await prisma.routine.findMany({
+    where: {
+      OR: [
+        { dayOfWeek, createdAt: { lt: asOf } },
+        { id: { in: [...routineAt.keys()] } }
+      ]
+    },
+    select: {
+      id: true, subjectId: true, instructorId: true, department: true, semester: true,
+      section: true, dayOfWeek: true, startTime: true, createdAt: true
+    }
+  })
+  const routineStates = new Map(currentRoutines.map((routine) => [routine.id, routine]))
+  for (const [routineId, version] of routineAt) {
+    // A class deleted since the day still counts for it.
+    routineStates.set(routineId, { ...version, id: routineId })
+  }
+  const candidateRoutines = [...routineStates.values()]
+    .filter((routine) => routine.dayOfWeek === dayOfWeek && routine.createdAt < asOf)
+
+  // A class whose subject or instructor has since been deleted cannot hold
+  // an attendance record any more.
+  const [liveSubjects, liveInstructors] = await Promise.all([
+    prisma.subject.findMany({ where: { id: { in: [...new Set(candidateRoutines.map((routine) => routine.subjectId))] } }, select: { id: true } }),
+    prisma.instructor.findMany({ where: { id: { in: [...new Set(candidateRoutines.map((routine) => routine.instructorId))] } }, select: { id: true } })
+  ])
+  const liveSubjectIds = new Set(liveSubjects.map((subject) => subject.id))
+  const liveInstructorIds = new Set(liveInstructors.map((instructor) => instructor.id))
+  const routines = candidateRoutines
+    .filter((routine) => liveSubjectIds.has(routine.subjectId) && liveInstructorIds.has(routine.instructorId))
+    .sort((a, b) => a.startTime.localeCompare(b.startTime))
+
+  const subjectIds = [...new Set(routines.map((routine) => routine.subjectId))]
+  const [enrollments, removals] = await Promise.all([
+    prisma.subjectEnrollment.findMany({
+      where: { subjectId: { in: subjectIds }, createdAt: { lt: asOf } },
+      select: { subjectId: true, studentId: true }
+    }),
+    prisma.subjectEnrollmentRemoval.findMany({
+      where: { subjectId: { in: subjectIds }, createdAt: { lt: asOf }, removedAt: { gt: asOf } },
+      select: { subjectId: true, studentId: true }
+    })
+  ])
+  /** @type {Map<string, Set<string>>} */
+  const enrollmentsBySubject = new Map()
+  for (const { subjectId, studentId } of [...enrollments, ...removals]) {
+    if (!enrollmentsBySubject.has(subjectId)) enrollmentsBySubject.set(subjectId, new Set())
+    enrollmentsBySubject.get(subjectId)?.add(studentId)
+  }
+
+  return { students, routines, enrollmentsBySubject }
+}
+
 const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
   const gateDay = await getDailyGateWindows(referenceDate)
 
@@ -236,63 +357,8 @@ const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
     return
   }
 
-  // Settling an earlier day uses today's records, so only inputs that have
-  // not changed since that day are trusted: a student whose semester, section
-  // or department changed afterwards, or a class moved or reassigned since,
-  // gets no absence for it. That can miss an absence after an outage, but it
-  // never records one that the day itself would not have.
-  const unchangedSinceDay = (/** @type {string} */ field) => ({
-    OR: [{ [field]: null }, { [field]: { lt: gateDay.dayRange.end } }]
-  })
-
-  // Graduates are no longer on any timetable, so they collect no absences.
-  const students = await prisma.student.findMany({
-    where: {
-      isGraduated: false,
-      user: { isActive: true, deletedAt: null },
-      ...unchangedSinceDay('cohortChangedAt')
-    },
-    select: {
-      id: true,
-      semester: true,
-      department: true,
-      section: true
-    }
-  })
-
-  if (!students.length) {
-    return
-  }
-
-  // Not deduplicated by subject here: two sections can each have their own
-  // routine for one subject. Duplicates per student are dropped further down.
-  // Effective-dated: when settling an earlier day, only classes that were on
-  // the timetable and enrollments that existed by the end of that day count,
-  // so a student added since is not marked absent for a class before they
-  // joined it.
-  const routines = await prisma.routine.findMany({
-    where: {
-      dayOfWeek: gateDay.dayOfWeek,
-      createdAt: { lt: gateDay.dayRange.end },
-      ...unchangedSinceDay('scheduleChangedAt')
-    },
-    include: {
-      subject: {
-        select: {
-          id: true,
-          enrollments: {
-            where: { createdAt: { lt: gateDay.dayRange.end } },
-            select: {
-              studentId: true
-            }
-          }
-        }
-      }
-    },
-    orderBy: { startTime: 'asc' }
-  })
-
-  if (!routines.length) {
+  const { students, routines, enrollmentsBySubject } = await loadAbsenceInputsAsOf(gateDay.dayRange.end, gateDay.dayOfWeek)
+  if (!students.length || !routines.length) {
     return
   }
 
@@ -321,7 +387,7 @@ const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
     }
 
     const semesterRoutines = routines.filter((routine) => (
-      routine.subject.enrollments.some((/** @type {{ studentId: string; }} */ enrollment) => enrollment.studentId === student.id) &&
+      enrollmentsBySubject.get(routine.subjectId)?.has(student.id) &&
       routine.semester === student.semester &&
       (!routine.department || routine.department === student.department) &&
       (!routine.section || routine.section === student.section)

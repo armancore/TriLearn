@@ -152,23 +152,60 @@ test('every attendance report counts a late arrival as attended', () => {
   assert.equal(getAttendanceRate({ present: 0, late: 0, total: 0 }), 0)
 })
 
-test('settling a day reads only students and classes unchanged since that day', async () => {
-  const queries = {}
-  const { syncClosedRoutineAbsences } = loadWithMocks(src('services', 'attendance', 'gate-window.service.js'), {
-    '../../utils/prisma': {
-      student: { findMany: async (args) => { queries.students = args.where; return [{ id: 'student-1', semester: 1, department: null, section: null }] } },
-      routine: { findMany: async (args) => { queries.routines = args.where; return [] } },
-      attendanceHoliday: { findFirst: async () => null },
-      gateScanWindow: { findMany: async () => [{ id: 'window-1', title: 'Morning', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1], isActive: true }] },
-      attendance: { findMany: async () => [] }
+test('an earlier day is settled from the records as they were that day', async () => {
+  const day = getDayRange('2026-12-04') // a Friday
+  const before = new Date(day.start.getTime() - 86400000)
+  const after = new Date(day.end.getTime() + 3600000)
+  const created = []
+  const prisma = {
+    attendanceHoliday: { findFirst: async () => null },
+    gateScanWindow: { findMany: async () => [{ id: 'w', title: 'Morning', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1, 2], isActive: true }] },
+    // Changed after the day: the student moved from semester 1 to 2, and the
+    // second student's account was disabled.
+    studentCohortVersion: { findMany: async () => [{ studentId: 'moved', semester: 1, section: 'A', department: 'CS', isGraduated: false, replacedAt: after }] },
+    userStatusVersion: { findMany: async () => [{ userId: 'user-disabled', isActive: true, deletedAt: null, replacedAt: after }] },
+    // Changed after the day: the class moved from Friday to Monday, and
+    // another Friday class was deleted.
+    routineVersion: {
+      findMany: async () => [
+        { routineId: 'moved-class', subjectId: 'maths', instructorId: 'teacher', semester: 1, section: 'A', department: 'CS', dayOfWeek: 'FRIDAY', startTime: '09:00', endTime: '10:00', createdAt: before, removed: false, replacedAt: after },
+        { routineId: 'deleted-class', subjectId: 'physics', instructorId: 'teacher', semester: 1, section: 'A', department: 'CS', dayOfWeek: 'FRIDAY', startTime: '11:00', endTime: '12:00', createdAt: before, removed: true, replacedAt: after }
+      ]
+    },
+    student: {
+      findMany: async () => [
+        { id: 'moved', userId: 'user-moved', semester: 2, section: 'A', department: 'CS', isGraduated: false, user: { isActive: true, deletedAt: null } },
+        { id: 'disabled', userId: 'user-disabled', semester: 1, section: 'A', department: 'CS', isGraduated: false, user: { isActive: false, deletedAt: null } }
+      ]
+    },
+    routine: {
+      findMany: async () => [
+        { id: 'moved-class', subjectId: 'maths', instructorId: 'teacher', semester: 1, section: 'A', department: 'CS', dayOfWeek: 'MONDAY', startTime: '09:00', createdAt: before },
+        // Added after the day: not part of it.
+        { id: 'new-class', subjectId: 'chemistry', instructorId: 'teacher', semester: 1, section: 'A', department: 'CS', dayOfWeek: 'FRIDAY', startTime: '13:00', createdAt: after }
+      ]
+    },
+    subject: { findMany: async ({ where }) => where.id.in.map((id) => ({ id })) },
+    instructor: { findMany: async ({ where }) => where.id.in.map((id) => ({ id })) },
+    // Removed after the day: both students were on maths and physics then.
+    subjectEnrollment: { findMany: async () => [] },
+    subjectEnrollmentRemoval: {
+      findMany: async () => ['maths', 'physics'].flatMap((subjectId) => [
+        { subjectId, studentId: 'moved' },
+        { subjectId, studentId: 'disabled' }
+      ])
+    },
+    attendance: {
+      findMany: async () => [],
+      createMany: async ({ data }) => { created.push(...data) }
     }
-  })
-  const day = getDayRange('2026-12-04')
+  }
+  const { syncClosedRoutineAbsences } = loadWithMocks(src('services', 'attendance', 'gate-window.service.js'), { '../../utils/prisma': prisma })
 
   await syncClosedRoutineAbsences(new Date(day.end.getTime() - 1))
 
-  const unchanged = (field) => ({ OR: [{ [field]: null }, { [field]: { lt: day.end } }] })
-  assert.deepEqual(queries.students.OR, unchanged('cohortChangedAt').OR)
-  assert.deepEqual(queries.routines.OR, unchanged('scheduleChangedAt').OR)
-  assert.deepEqual(queries.routines.createdAt, { lt: day.end })
+  assert.deepEqual(
+    created.map((record) => `${record.studentId}:${record.subjectId}`).sort(),
+    ['disabled:maths', 'disabled:physics', 'moved:maths', 'moved:physics']
+  )
 })
