@@ -209,3 +209,30 @@ test('a resubmission over a reviewed application waits for email confirmation in
     await cleanupStudentIntakeRecords(email)
   }
 })
+
+test('the database stamps cohort changes on students, but not profile edits', async () => {
+  const email = `db-cohort-${crypto.randomUUID()}@example.com`
+  const user = await prisma.user.create({
+    data: {
+      name: 'Cohort Student',
+      email,
+      password: 'not-a-real-hash',
+      student: { create: { rollNumber: `COH-${crypto.randomUUID().slice(0, 8)}`, semester: 1, section: 'A' } }
+    },
+    include: { student: true }
+  })
+
+  try {
+    assert.equal(user.student.cohortChangedAt, null)
+
+    const afterProfileEdit = await prisma.student.update({ where: { id: user.student.id }, data: { fatherName: 'Father' } })
+    assert.equal(afterProfileEdit.cohortChangedAt, null)
+
+    const before = Date.now()
+    const afterSectionChange = await prisma.student.update({ where: { id: user.student.id }, data: { section: 'B' } })
+    assert.ok(afterSectionChange.cohortChangedAt)
+    assert.ok(afterSectionChange.cohortChangedAt.getTime() >= before - 5_000)
+  } finally {
+    await prisma.user.delete({ where: { id: user.id } })
+  }
+})

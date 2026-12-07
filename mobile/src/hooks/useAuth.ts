@@ -47,7 +47,7 @@ export const useAuth = () => {
     // Recorded before the session is cleared, so a sign-out the server never
     // hears about, because the request failed or the app was closed first, is
     // retried on the next launch instead of leaving the session alive there.
-    await rememberPendingSignOut(session.refreshToken, session.pushToken);
+    const recorded = await rememberPendingSignOut(session.refreshToken, session.pushToken);
     const revocation = sendPendingSignOut(session);
     clearSession();
     resetRefreshState();
@@ -61,8 +61,10 @@ export const useAuth = () => {
       Toast.show({
         type: 'info',
         text1: 'Signed out on this device',
-        text2: 'TriLearn could not reach the server. It will end that session there once you are back online.',
-        visibilityTime: 6000,
+        text2: recorded
+          ? 'TriLearn could not reach the server. It will end that session there once you are back online.'
+          : 'TriLearn could not reach the server and could not save the sign-out. Keep the app open and online so it can end that session there.',
+        visibilityTime: recorded ? 6000 : 9000,
         autoHide: true,
       });
     }

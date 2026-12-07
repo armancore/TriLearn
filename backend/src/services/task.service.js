@@ -80,8 +80,12 @@ const createTask = async (/** @type {ReturnType<typeof import('../utils/controll
   }
 
   // The record and its file's link to it are stored together, so a failed
-  // link cannot leave a record pointing at an upload that gets removed.
+  // link cannot leave a record pointing at an upload that gets removed. The
+  // subject is read again under a share lock in the same transaction: a
+  // handover that committed after the check above is seen, and one still
+  // running waits for this task.
   const task = await prisma.$transaction(async (tx) => {
+    if (!(await stillTeachesSubject(tx, context, subjectId))) return null
     const saved = await tx.task.create({
       data: {
         title: sanitizePlainText(title),
@@ -100,6 +104,9 @@ const createTask = async (/** @type {ReturnType<typeof import('../utils/controll
     await attachUploadedFileToEntity(context.file, 'TASK', saved.id, tx)
     return saved
   })
+  if (!task) {
+    return result.withStatus(403, { message: 'You can only manage tasks for your assigned subjects' })
+  }
 
   result.withStatus(201, {
     message: 'Task created successfully!',

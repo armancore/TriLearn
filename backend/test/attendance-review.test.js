@@ -151,3 +151,24 @@ test('every attendance report counts a late arrival as attended', () => {
   assert.equal(getAttendanceRate({ present: 6, late: 2, total: 10 }), 80)
   assert.equal(getAttendanceRate({ present: 0, late: 0, total: 0 }), 0)
 })
+
+test('settling a day reads only students and classes unchanged since that day', async () => {
+  const queries = {}
+  const { syncClosedRoutineAbsences } = loadWithMocks(src('services', 'attendance', 'gate-window.service.js'), {
+    '../../utils/prisma': {
+      student: { findMany: async (args) => { queries.students = args.where; return [{ id: 'student-1', semester: 1, department: null, section: null }] } },
+      routine: { findMany: async (args) => { queries.routines = args.where; return [] } },
+      attendanceHoliday: { findFirst: async () => null },
+      gateScanWindow: { findMany: async () => [{ id: 'window-1', title: 'Morning', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1], isActive: true }] },
+      attendance: { findMany: async () => [] }
+    }
+  })
+  const day = getDayRange('2026-12-04')
+
+  await syncClosedRoutineAbsences(new Date(day.end.getTime() - 1))
+
+  const unchanged = (field) => ({ OR: [{ [field]: null }, { [field]: { lt: day.end } }] })
+  assert.deepEqual(queries.students.OR, unchanged('cohortChangedAt').OR)
+  assert.deepEqual(queries.routines.OR, unchanged('scheduleChangedAt').OR)
+  assert.deepEqual(queries.routines.createdAt, { lt: day.end })
+})

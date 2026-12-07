@@ -3,9 +3,13 @@ import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { rememberPendingSignOut, retryPendingSignOuts, sendPendingSignOut } from '@/src/services/pendingSignOut';
 
 const mockStore = new Map<string, string>();
+let mockFailWrites = false;
 jest.mock('expo-secure-store', () => ({
   getItemAsync: jest.fn(async (key: string) => mockStore.get(key) ?? null),
-  setItemAsync: jest.fn(async (key: string, value: string) => { mockStore.set(key, value); }),
+  setItemAsync: jest.fn(async (key: string, value: string) => {
+    if (mockFailWrites) throw new Error('keychain unavailable');
+    mockStore.set(key, value);
+  }),
   deleteItemAsync: jest.fn(async (key: string) => { mockStore.delete(key); }),
 }));
 
@@ -17,12 +21,13 @@ jest.mock('@/src/services/auth.service', () => ({
 const networkError = Object.assign(new Error('Network Error'), { isAxiosError: true });
 const rejectedError = Object.assign(new Error('Unauthorized'), { isAxiosError: true, response: { status: 401 } });
 const statusError = (status: number) => Object.assign(new Error(`HTTP ${status}`), { isAxiosError: true, response: { status } });
-const storedTokens = () => (JSON.parse(mockStore.get('trilearn-pending-signouts') ?? '[]') as { refreshToken: string }[])
-  .map((entry) => entry.refreshToken);
+const storedTokens = () => (JSON.parse(mockStore.get('trilearn-pending-signouts-index') ?? '[]') as string[])
+  .map((id) => (JSON.parse(mockStore.get(`trilearn-pending-signout.${id}`) ?? '{}') as { refreshToken?: string }).refreshToken);
 
 describe('pending sign-outs', () => {
   beforeEach(() => {
     mockStore.clear();
+    mockFailWrites = false;
     mockLogout.mockReset();
   });
 
@@ -93,5 +98,49 @@ describe('pending sign-outs', () => {
     await Promise.all([retry, recorded]);
 
     expect(storedTokens()).toEqual(['refresh-2']);
+  });
+
+  it('keeps every unconfirmed sign-out, however many there are', async () => {
+    for (let index = 1; index <= 8; index += 1) {
+      await rememberPendingSignOut(`refresh-${index}`, null);
+    }
+    expect(storedTokens()).toHaveLength(8);
+
+    mockLogout.mockRejectedValue(networkError);
+    await retryPendingSignOuts();
+    expect(storedTokens()).toHaveLength(8);
+
+    mockLogout.mockReset();
+    await retryPendingSignOuts();
+    expect(mockLogout).toHaveBeenCalledTimes(8);
+    expect(storedTokens()).toEqual([]);
+  });
+
+  it('reports a sign-out secure storage could not keep, and still retries it while the app runs', async () => {
+    mockFailWrites = true;
+    expect(await rememberPendingSignOut('refresh-1', null)).toBe(false);
+    mockFailWrites = false;
+
+    mockLogout.mockRejectedValueOnce(networkError);
+    await retryPendingSignOuts();
+    await retryPendingSignOuts();
+
+    expect(mockLogout).toHaveBeenCalledTimes(2);
+    mockLogout.mockClear();
+    await retryPendingSignOuts();
+    expect(mockLogout).not.toHaveBeenCalled();
+  });
+
+  it('moves sign-outs saved by an earlier version into the new store', async () => {
+    mockStore.set('trilearn-pending-signouts', JSON.stringify([{ refreshToken: 'old-1', pushToken: null }, { refreshToken: 'old-2', pushToken: 'push' }]));
+    let fresh: typeof import('@/src/services/pendingSignOut') | undefined;
+    jest.isolateModules(() => {
+      fresh = jest.requireActual<typeof import('@/src/services/pendingSignOut')>('@/src/services/pendingSignOut');
+    });
+    mockLogout.mockRejectedValue(networkError);
+    await fresh?.retryPendingSignOuts();
+
+    expect(mockStore.has('trilearn-pending-signouts')).toBe(false);
+    expect(storedTokens()).toEqual(['old-1', 'old-2']);
   });
 });

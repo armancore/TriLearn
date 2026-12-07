@@ -4,7 +4,7 @@ const { getPagination } = require('../utils/pagination')
 const { buildUploadedFileUrl } = require('../utils/fileStorage')
 const { attachUploadedFileToEntity } = require('../utils/uploadRecords')
 const { sanitizePlainText } = require('../utils/sanitize')
-const { stillManagesSubject } = require('../utils/subjectLock')
+const { lockSubjectAuthority, stillManagesSubject } = require('../utils/subjectLock')
 
 const resolveMaterialManager = async (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, /** @type {string} */ subjectId) => {
   const { user, instructor } = context
@@ -70,8 +70,15 @@ const createMaterial = async (context, result = createServiceResponder()) => {
   const sanitizedDescription = sanitizePlainText(description)
 
   // The record and its file's link to it are stored together, so a failed
-  // link cannot leave a record pointing at an upload that gets removed.
+  // link cannot leave a record pointing at an upload that gets removed. The
+  // subject is read again under a share lock in the same transaction: a
+  // handover that committed after the check above is seen, and one still
+  // running waits for this material.
   const material = await prisma.$transaction(async (tx) => {
+    // The uploader must still manage the subject, and the instructor the
+    // material is credited to must still teach it.
+    const locked = await lockSubjectAuthority(tx, subjectId)
+    if (!locked || locked.instructorId !== access.instructorId || !(await stillManagesSubject(tx, context, subjectId))) return null
     const saved = await tx.studyMaterial.create({
       data: {
         title: sanitizedTitle,
@@ -88,6 +95,9 @@ const createMaterial = async (context, result = createServiceResponder()) => {
     await attachUploadedFileToEntity(context.file, 'STUDY_MATERIAL', saved.id, tx)
     return saved
   })
+  if (!material) {
+    return result.withStatus(403, { message: 'You can only upload materials for your assigned subjects' })
+  }
 
   result.withStatus(201, {
     message: 'Study material uploaded successfully!',

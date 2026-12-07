@@ -1,6 +1,7 @@
 const { createServiceResponder } = require('../utils/serviceResult')
 const prisma = require('../utils/prisma')
 const { getPagination } = require('../utils/pagination')
+const { stillManagesSubject } = require('../utils/subjectLock')
 const { ensureDepartmentExists } = require('./department.service')
 const {
   enrollMatchingStudentsInSubject,
@@ -664,29 +665,35 @@ const updateSubjectEnrollments = async (context, result = createServiceResponder
   }
 
   const uniqueStudentIds = [...new Set(studentIds)]
-  const students = await prisma.student.findMany({
-    where: {
-      id: { in: uniqueStudentIds },
-      user: { isActive: true, deletedAt: null },
-      // A coordinator may only enroll students from the subject's department,
-      // which their scope check above has already tied to their own.
-      ...(context.user.role === 'COORDINATOR' ? { department: subject.department } : {})
-    },
-    select: { id: true }
-  })
-
-  if (students.length !== uniqueStudentIds.length) {
-    return result.withStatus(400, { message: 'One or more selected students were not found in the department of this subject' })
-  }
 
   // The roster staff set is final for this cohort: a student left off it is
   // recorded as excluded, so later reconciliation does not enroll them again.
-  await withEnrollmentLock(prisma, async (tx) => {
+  // Who may set it, and which students qualify, are checked inside the same
+  // lock that transfers take: a transfer or a change of scope that commits
+  // first is seen here, and one that comes later runs after this roster and
+  // reconciles it.
+  const refusal = await withEnrollmentLock(prisma, async (tx) => {
     const selected = new Set(uniqueStudentIds)
-    const [previous, current] = await Promise.all([
-      tx.subjectEnrollment.findMany({ where: { subjectId: id }, select: { studentId: true } }),
-      tx.subject.findUnique({ where: { id }, select: { semester: true, department: true } })
-    ])
+    const current = await tx.subject.findUnique({ where: { id }, select: { semester: true, department: true } })
+    if (!current) return { status: 404, message: 'Subject not found' }
+    if (context.user.role === 'COORDINATOR' && !(await stillManagesSubject(tx, context, id))) {
+      return { status: 403, message: 'You can only manage subjects in your own department' }
+    }
+
+    const students = await tx.student.findMany({
+      where: {
+        id: { in: uniqueStudentIds },
+        user: { isActive: true, deletedAt: null },
+        // A coordinator may only enroll students from the subject's department.
+        ...(context.user.role === 'COORDINATOR' ? { department: current.department } : {})
+      },
+      select: { id: true }
+    })
+    if (students.length !== uniqueStudentIds.length) {
+      return { status: 400, message: 'One or more selected students were not found in the department of this subject' }
+    }
+
+    const previous = await tx.subjectEnrollment.findMany({ where: { subjectId: id }, select: { studentId: true } })
     const cohort = current
       ? await tx.student.findMany({
         where: {
@@ -715,7 +722,11 @@ const updateSubjectEnrollments = async (context, result = createServiceResponder
       data: uniqueStudentIds.map((studentId) => ({ subjectId: id, studentId })),
       skipDuplicates: true
     })
+    return null
   })
+  if (refusal) {
+    return result.withStatus(refusal.status, { message: refusal.message })
+  }
 
   const enrollmentCount = await prisma.subjectEnrollment.count({
     where: {

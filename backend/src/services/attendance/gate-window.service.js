@@ -236,11 +236,21 @@ const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
     return
   }
 
+  // Settling an earlier day uses today's records, so only inputs that have
+  // not changed since that day are trusted: a student whose semester, section
+  // or department changed afterwards, or a class moved or reassigned since,
+  // gets no absence for it. That can miss an absence after an outage, but it
+  // never records one that the day itself would not have.
+  const unchangedSinceDay = (/** @type {string} */ field) => ({
+    OR: [{ [field]: null }, { [field]: { lt: gateDay.dayRange.end } }]
+  })
+
   // Graduates are no longer on any timetable, so they collect no absences.
   const students = await prisma.student.findMany({
     where: {
       isGraduated: false,
-      user: { isActive: true, deletedAt: null }
+      user: { isActive: true, deletedAt: null },
+      ...unchangedSinceDay('cohortChangedAt')
     },
     select: {
       id: true,
@@ -263,7 +273,8 @@ const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
   const routines = await prisma.routine.findMany({
     where: {
       dayOfWeek: gateDay.dayOfWeek,
-      createdAt: { lt: gateDay.dayRange.end }
+      createdAt: { lt: gateDay.dayRange.end },
+      ...unchangedSinceDay('scheduleChangedAt')
     },
     include: {
       subject: {

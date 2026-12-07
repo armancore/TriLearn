@@ -29,7 +29,15 @@ const stillManagesSubject = async (tx, context, subjectId) => {
   const role = context?.user?.role
   if (role === 'ADMIN') return true
   if (role === 'INSTRUCTOR') return Boolean(context.instructor?.id) && subject.instructorId === context.instructor.id
-  if (role === 'COORDINATOR') return Boolean(context.coordinator?.department) && subject.department === context.coordinator.department
+  if (role === 'COORDINATOR') {
+    if (!subject.department || !context.coordinator?.department || subject.department !== context.coordinator.department) return false
+    // The department loaded with the request may have changed since: read
+    // the coordinator's current one under the same lock.
+    const rows = /** @type {{ department: string | null }[]} */ (
+      await tx.$queryRaw`SELECT "department" FROM "Coordinator" WHERE "userId" = ${context.user.id} FOR SHARE`
+    )
+    return rows[0]?.department === subject.department
+  }
   return false
 }
 

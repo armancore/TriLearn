@@ -708,3 +708,44 @@ test('a former instructor cannot change a mark once the subject is reassigned', 
   assert.equal(responder.result.statusCode, 403)
   assert.equal(written.length, 0)
 })
+
+test('a task or material is not created once the subject changed hands after the first check', async () => {
+  const created = []
+  // The first read still shows the uploader as the instructor; the locked
+  // read inside the write transaction shows the handover.
+  const prisma = {
+    subject: { findUnique: async () => ({ id: 'subject-1', instructorId: 'former', department: 'CS' }) },
+    task: { create: async (args) => { created.push(args); return { id: 'task-1' } } },
+    studyMaterial: { create: async (args) => { created.push(args); return { id: 'material-1' } } },
+    uploadedFile: { updateMany: async () => ({ count: 0 }) },
+    $queryRaw: async () => [{ instructorId: 'replacement', department: 'CS' }]
+  }
+  prisma.$transaction = async (work) => work(prisma)
+  const context = {
+    user: { id: 'former-user', role: 'INSTRUCTOR' },
+    instructor: { id: 'former' },
+    body: { title: 'Week 1', description: 'Read', subjectId: 'subject-1', dueDate: '2027-01-01', fileUrl: 'https://example.com/a.pdf' }
+  }
+
+  const { createTask } = loadWithMocks(src('services', 'task.service.js'), { '../utils/prisma': prisma })
+  const taskResponse = createResponder()
+  await createTask(context, taskResponse)
+  assert.equal(taskResponse.result.statusCode, 403)
+
+  const { createMaterial } = loadWithMocks(src('services', 'studyMaterial.service.js'), { '../utils/prisma': prisma })
+  const materialResponse = createResponder()
+  await createMaterial(context, materialResponse)
+  assert.equal(materialResponse.result.statusCode, 403)
+  assert.deepEqual(created, [])
+
+  // Without the handover both are created, so the refusal above came from
+  // the locked read.
+  prisma.$queryRaw = async () => [{ instructorId: 'former', department: 'CS' }]
+  const allowedTask = createResponder()
+  await createTask(context, allowedTask)
+  const allowedMaterial = createResponder()
+  await createMaterial(context, allowedMaterial)
+  assert.equal(allowedTask.result.statusCode, 201)
+  assert.equal(allowedMaterial.result.statusCode, 201)
+  assert.equal(created.length, 2)
+})

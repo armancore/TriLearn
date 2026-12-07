@@ -35,6 +35,60 @@ const measureWorksheetXml = (xml) => {
   return { lastRow, lastColumn, cells }
 }
 
+const COMMA = 0x2c
+const QUOTE = 0x22
+const LF = 0x0a
+const CR = 0x0d
+
+/**
+ * Measures a CSV file without parsing it into cells: how many non-blank rows
+ * it has and the most fields any row has. Quoted fields may hold commas and
+ * line breaks; those are not counted. Stops as soon as either limit is
+ * passed.
+ * @param {Buffer} buffer
+ * @param {{ maxRows: number, maxColumns: number }} limits
+ */
+const measureCsv = (buffer, { maxRows, maxColumns }) => {
+  let rows = 0
+  let widest = 0
+  let fields = 1
+  let rowHasContent = false
+  let inQuotes = false
+
+  const endRow = () => {
+    if (rowHasContent) {
+      rows += 1
+      widest = Math.max(widest, fields)
+    }
+    fields = 1
+    rowHasContent = false
+  }
+
+  for (let index = 0; index < buffer.length; index += 1) {
+    const byte = buffer[index]
+    if (inQuotes) {
+      // A doubled quote inside a quoted field toggles twice: still quoted.
+      if (byte === QUOTE) inQuotes = false
+      continue
+    }
+    if (byte === QUOTE) {
+      inQuotes = true
+      rowHasContent = true
+    } else if (byte === COMMA) {
+      fields += 1
+      rowHasContent = true
+      if (fields > maxColumns) return { rows, widest: fields }
+    } else if (byte === LF) {
+      endRow()
+      if (rows > maxRows) return { rows, widest }
+    } else if (byte !== CR) {
+      rowHasContent = true
+    }
+  }
+  endRow()
+  return { rows, widest }
+}
+
 /**
  * The first worksheet of an uploaded CSV or XLSX file, with its size checked
  * before it is built.
@@ -44,9 +98,8 @@ const measureWorksheetXml = (xml) => {
  * right, costs that memory before any count can be taken from it. Here an
  * XLSX file's worksheet XML is measured while the ZIP limits are checked, and
  * the workbook is only loaded once every sheet is within `maxRows` data rows
- * and `maxColumns` columns. A CSV file is parsed with a row ceiling, so it
- * never grows past one row more than the limit; the caller's own row check
- * then rejects it.
+ * and `maxColumns` columns. A CSV file is measured from its bytes the same
+ * way before it is parsed, and parsed with a row ceiling as well.
  *
  * @param {{ buffer: Buffer, extension: string, maxRows: number, maxColumns: number, messages: { rows: string, columns: string } }} options
  * @returns {Promise<ExcelJS.Worksheet | null>}
@@ -55,8 +108,13 @@ const readBoundedFirstSheet = async ({ buffer, extension, maxRows, maxColumns, m
   const workbook = new ExcelJS.Workbook()
 
   if (extension === '.csv') {
-    // fast-csv stops after maxRows rows: the header, the limit, and one more
-    // so that going over it shows.
+    // The file is measured first, so a row too wide or a file too long is
+    // refused before a single cell is built.
+    const { rows, widest } = measureCsv(buffer, { maxRows: maxRows + 1, maxColumns })
+    if (widest > maxColumns) throw createSheetLimitError(messages.columns)
+    if (rows > maxRows + 1) throw createSheetLimitError(messages.rows)
+    // fast-csv also stops after maxRows rows: the header, the limit, and one
+    // more, in case its idea of a row differs.
     await workbook.csv.read(Readable.from([buffer]), { parserOptions: { maxRows: maxRows + 2 } })
     return workbook.worksheets[0] || null
   }
@@ -78,4 +136,4 @@ const readBoundedFirstSheet = async ({ buffer, extension, maxRows, maxColumns, m
 /** @param {unknown} error */
 const isSheetLimitError = (error) => ['SHEET_LIMIT_EXCEEDED', 'ZIP_LIMIT_EXCEEDED'].includes(/** @type {{ code?: string }} */ (error)?.code || '')
 
-module.exports = { readBoundedFirstSheet, isSheetLimitError, measureWorksheetXml }
+module.exports = { readBoundedFirstSheet, isSheetLimitError, measureWorksheetXml, measureCsv }

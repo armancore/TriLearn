@@ -359,6 +359,52 @@ test('coordinator subjects default to their department and department-less subje
   assert.equal(roster.statusCode, 403)
 })
 
+test('a roster is checked inside the enrollment lock, against transfers and scope changes made meanwhile', async () => {
+  const coordinatorContext = { user: { id: 'coord-user', role: 'COORDINATOR' }, coordinator: { department: 'CS' } }
+  let coordinatorDepartment = 'CS'
+  let studentDepartment = 'CS'
+  const writes = []
+  const order = []
+  const { updateSubjectEnrollments } = load('subject.service', {
+    subject: { findUnique: async () => ({ id: 'sub', department: 'CS', semester: 1 }) },
+    student: {
+      findMany: async ({ where }) => {
+        order.push('students')
+        return where.id && where.department === studentDepartment ? [{ id: 'stu-1' }] : []
+      }
+    },
+    subjectEnrollment: {
+      findMany: async () => [],
+      createMany: async (args) => { writes.push(args) },
+      deleteMany: async (args) => { writes.push(args) },
+      count: async () => 1
+    },
+    subjectEnrollmentExclusion: { deleteMany: async () => ({}), createMany: async () => ({}) },
+    $executeRaw: async () => { order.push('lock') },
+    $queryRaw: async (strings) => (strings.join('').includes('"Coordinator"')
+      ? [{ department: coordinatorDepartment }]
+      : [{ instructorId: null, department: 'CS' }]),
+    $transaction: async (work) => work
+  })
+  const send = () => call(updateSubjectEnrollments, { ...coordinatorContext, params: { id: 'sub' }, body: { studentIds: ['stu-1'] } })
+
+  // The student moved department before the roster's lock was taken.
+  studentDepartment = 'EEE'
+  assert.equal((await send()).statusCode, 400)
+  assert.deepEqual(order.slice(0, 2), ['lock', 'students'])
+  assert.deepEqual(writes, [])
+
+  // The coordinator moved department.
+  studentDepartment = 'CS'
+  coordinatorDepartment = 'EEE'
+  assert.equal((await send()).statusCode, 403)
+  assert.deepEqual(writes, [])
+
+  coordinatorDepartment = 'CS'
+  assert.equal((await send()).statusCode, 200)
+  assert.ok(writes.length > 0)
+})
+
 test('coordinators cannot enroll students from another department and the roster omits private student fields', async () => {
   const studentQueries = []
   const coordinatorContext = { user: { id: 'coord-user', role: 'COORDINATOR' }, coordinator: { department: 'CS' } }
@@ -381,6 +427,7 @@ test('coordinators cannot enroll students from another department and the roster
       }
     },
     subjectEnrollment: { createMany: async () => ({ count: 1 }), deleteMany: async () => ({ count: 0 }), count: async () => 1 },
+    $queryRaw: async () => [{ instructorId: null, department: 'CS' }],
     $transaction: async (ops) => ops
   })
 

@@ -87,8 +87,9 @@ const runAssignmentDueNotifications = async (/** @type {import('@prisma/client')
   }
 }
 
-// How many earlier campus days a run goes back to settle. A day is settled once
-// every absence after its final cutoff is recorded.
+// How many earlier campus days one run settles. A day is settled once every
+// absence after its final cutoff is recorded; a longer backlog is worked
+// through, oldest first, over the following runs.
 const MAX_ABSENCE_CATCH_UP_DAYS = 7
 // Without a saved checkpoint (a first deployment) the job settles yesterday
 // again (recording is idempotent) but goes no further back, so it does not
@@ -123,11 +124,22 @@ const runClosedRoutineAbsenceSync = async (state, now = new Date()) => {
   state.loaded = true
 
   const pendingDays = []
-  let day = getDayRange(new Date(today.start.getTime() - 1))
-  const lookBack = state.settledThrough ? MAX_ABSENCE_CATCH_UP_DAYS : getStartupCatchUpDays()
-  while (day && pendingDays.length < lookBack && (!state.settledThrough || day.start > state.settledThrough)) {
-    pendingDays.unshift(day)
-    day = getDayRange(new Date(day.start.getTime() - 1))
+  if (state.settledThrough) {
+    // Resume from the day after the checkpoint, oldest first, a bounded
+    // number per run. A longer gap is worked through over the next runs
+    // instead of jumping ahead and leaving the older days unsettled.
+    let day = getDayRange(new Date(state.settledThrough.getTime()))
+    day = day && getDayRange(day.end)
+    while (day && day.start < today.start && pendingDays.length < MAX_ABSENCE_CATCH_UP_DAYS) {
+      pendingDays.push(day)
+      day = getDayRange(day.end)
+    }
+  } else {
+    let day = getDayRange(new Date(today.start.getTime() - 1))
+    while (day && pendingDays.length < getStartupCatchUpDays()) {
+      pendingDays.unshift(day)
+      day = getDayRange(new Date(day.start.getTime() - 1))
+    }
   }
 
   // Oldest first, so a failure leaves the checkpoint on the last day done.

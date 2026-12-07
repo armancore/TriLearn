@@ -163,3 +163,32 @@ test('a restarted process resumes from the saved absence checkpoint', async () =
     else process.env.ATTENDANCE_TIMEZONE = previousTimezone
   }
 })
+
+test('a backlog longer than one run is settled oldest first, without skipping days', async () => {
+  const previousTimezone = process.env.ATTENDANCE_TIMEZONE
+  process.env.ATTENDANCE_TIMEZONE = 'Asia/Kathmandu'
+  try {
+    const { runClosedRoutineAbsenceSync, references } = loadAbsenceCatchUp()
+    // 20 November was the last settled day; the job is back on 6 December.
+    const state = { settledThrough: new Date('2026-11-19T18:15:00.000Z') }
+    const now = new Date('2026-12-06T04:00:00.000Z')
+    const settledDays = () => references
+      .filter((date) => date.getTime() !== now.getTime())
+      .map((date) => date.toISOString().slice(0, 10))
+
+    await runClosedRoutineAbsenceSync(state, now)
+    // 21 to 27 November (each ends at 18:14 UTC the same date).
+    assert.deepEqual(settledDays(), ['2026-11-21', '2026-11-22', '2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27'])
+
+    await runClosedRoutineAbsenceSync(state, now)
+    await runClosedRoutineAbsenceSync(state, now)
+    const all = settledDays()
+    assert.equal(all.length, 15) // 21 November to 5 December, each once
+    assert.equal(new Set(all).size, 15)
+    assert.equal(all.at(-1), '2026-12-05')
+    assert.equal(state.settledThrough.toISOString(), '2026-12-04T18:15:00.000Z')
+  } finally {
+    if (previousTimezone === undefined) delete process.env.ATTENDANCE_TIMEZONE
+    else process.env.ATTENDANCE_TIMEZONE = previousTimezone
+  }
+})

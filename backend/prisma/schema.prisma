@@ -147,6 +147,10 @@ model Student {
   graduatedAt  DateTime?
   section      String?
   department   String?
+  // Set by a database trigger when semester, section, department or
+  // graduation changes. Absences for an earlier day are only settled from a
+  // cohort that has not changed since.
+  cohortChangedAt DateTime?
   departmentDetails Department? @relation("StudentDepartment", fields: [department], references: [name], onDelete: SetNull, onUpdate: Cascade)
   fatherName   String?
   motherName   String?
@@ -621,6 +625,10 @@ model Routine {
   note         String?
   room         String?
   createdAt    DateTime @default(now())
+  // Set by a database trigger when the class's day, time, subject, instructor
+  // or audience changes. Absences for an earlier day are only settled from
+  // classes that have not changed since.
+  scheduleChangedAt DateTime?
 
   @@index([dayOfWeek])
   @@index([department, semester, section, dayOfWeek])

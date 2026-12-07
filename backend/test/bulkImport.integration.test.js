@@ -826,9 +826,40 @@ test('an XLSX sheet over the row limit is measured from its XML and never loaded
   assert.deepEqual(measureWorksheetXml(Buffer.from('<sheetData><row r="1"><c r="A1"/><c r="AB1"/></row><row><c/></row></sheetData>')), { lastRow: 2, lastColumn: 28, cells: 3 })
 })
 
-test('a CSV longer than the row limit is parsed only one row past it', async () => {
+test('a CSV longer than the row limit is refused, and one at the limit is read whole', async () => {
   const { readBoundedFirstSheet } = require('../src/utils/boundedSheet')
-  const csv = Buffer.from(`name,email\n${'a,b\n'.repeat(50000)}`)
-  const sheet = await readBoundedFirstSheet({ buffer: csv, extension: '.csv', maxRows: 10, maxColumns: 30, messages: { rows: 'rows', columns: 'columns' } })
-  assert.equal(sheet?.rowCount, 12)
+  const messages = { rows: 'too many rows', columns: 'too many columns' }
+  const tooLong = Buffer.from(`name,email\n${'a,b\n'.repeat(50000)}`)
+  await assert.rejects(readBoundedFirstSheet({ buffer: tooLong, extension: '.csv', maxRows: 10, maxColumns: 30, messages }), /too many rows/)
+  const atLimit = Buffer.from(`name,email\n${'a,b\n'.repeat(10)}`)
+  const sheet = await readBoundedFirstSheet({ buffer: atLimit, extension: '.csv', maxRows: 10, maxColumns: 30, messages })
+  assert.equal(sheet?.rowCount, 11)
+})
+
+test('a CSV wider than the column limit is refused before any cell is built', async () => {
+  const ExcelJS = require('exceljs')
+  const { readBoundedFirstSheet, measureCsv } = require('../src/utils/boundedSheet')
+  const messages = { rows: 'too many rows', columns: 'too many columns' }
+  const built = []
+  const original = ExcelJS.Workbook.prototype.addWorksheet
+  ExcelJS.Workbook.prototype.addWorksheet = function (...args) { built.push(args); return original.apply(this, args) }
+  try {
+    await assert.rejects(
+      readBoundedFirstSheet({ buffer: Buffer.from('a,b,c\n1,2,3\n'), extension: '.csv', maxRows: 10, maxColumns: 2, messages }),
+      /too many columns/
+    )
+    await assert.rejects(
+      readBoundedFirstSheet({ buffer: Buffer.from(`a,b\n${'1,2\n'.repeat(12)}`), extension: '.csv', maxRows: 10, maxColumns: 2, messages }),
+      /too many rows/
+    )
+    assert.deepEqual(built, [])
+  } finally {
+    ExcelJS.Workbook.prototype.addWorksheet = original
+  }
+
+  // Commas and line breaks inside quoted fields are part of the value, and
+  // blank lines are not rows.
+  assert.deepEqual(measureCsv(Buffer.from('name,address\r\n"Asha","Ward 4, Kathmandu\nNepal"\r\n\r\n"Bikram ""B""",Pokhara\r\n'), { maxRows: 10, maxColumns: 5 }), { rows: 3, widest: 2 })
+  const sheet = await readBoundedFirstSheet({ buffer: Buffer.from('name,address\n"Asha","Ward 4, Kathmandu"\n'), extension: '.csv', maxRows: 10, maxColumns: 2, messages })
+  assert.equal(sheet?.getRow(2).getCell(2).text, 'Ward 4, Kathmandu')
 })

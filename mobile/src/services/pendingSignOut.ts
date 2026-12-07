@@ -7,54 +7,116 @@ import { logout as logoutRequest } from '@/src/services/auth.service';
 // secure storage only so the session can still be ended on the server later.
 type PendingSignOut = { refreshToken: string; pushToken: string | null };
 
-const STORAGE_KEY = 'trilearn-pending-signouts';
-const MAX_PENDING = 5;
+// Each sign-out is stored under its own key, listed in an index, so none is
+// ever dropped to make room and every stored value stays small.
+const INDEX_KEY = 'trilearn-pending-signouts-index';
+const ENTRY_KEY_PREFIX = 'trilearn-pending-signout.';
+// Earlier versions kept the whole list under one key; it is moved over once.
+const LEGACY_KEY = 'trilearn-pending-signouts';
 
-const readPending = async (): Promise<PendingSignOut[]> => {
+const entryKey = (id: string) => `${ENTRY_KEY_PREFIX}${id}`;
+const newEntryId = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+
+const isPendingSignOut = (value: unknown): value is PendingSignOut => (
+  typeof (value as PendingSignOut | null)?.refreshToken === 'string'
+);
+
+const parse = (stored: string | null): unknown => {
+  if (!stored) return null;
   try {
-    const stored = await SecureStore.getItemAsync(STORAGE_KEY);
-    const parsed: unknown = stored ? JSON.parse(stored) : [];
-    return Array.isArray(parsed)
-      ? parsed.filter((entry): entry is PendingSignOut => typeof entry?.refreshToken === 'string')
-      : [];
+    return JSON.parse(stored);
   } catch {
-    return [];
+    return null;
   }
 };
 
-const writePending = async (entries: PendingSignOut[]) => {
-  if (entries.length === 0) {
-    await SecureStore.deleteItemAsync(STORAGE_KEY).catch(() => undefined);
-    return;
-  }
-  await SecureStore.setItemAsync(STORAGE_KEY, JSON.stringify(entries.slice(-MAX_PENDING))).catch(() => undefined);
+const readIndex = async (): Promise<string[]> => {
+  const parsed = parse(await SecureStore.getItemAsync(INDEX_KEY));
+  return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
 };
 
-// Every change to the stored list is a read-modify-write. They run one after
-// another, so a sign-out recorded while a retry is finishing is not lost when
-// the retry writes back what is left.
-let queueTail: Promise<void> = Promise.resolve();
-const changePending = (change: (entries: PendingSignOut[]) => PendingSignOut[]): Promise<void> => {
-  const run = queueTail.then(async () => {
-    await writePending(change(await readPending()));
-  });
+const readStored = async (): Promise<{ id: string; entry: PendingSignOut }[]> => {
+  const stored: { id: string; entry: PendingSignOut }[] = [];
+  for (const id of await readIndex()) {
+    const entry = parse(await SecureStore.getItemAsync(entryKey(id)));
+    if (isPendingSignOut(entry)) stored.push({ id, entry });
+  }
+  return stored;
+};
+
+// Sign-outs that could not be written to secure storage. They are retried
+// for as long as the app runs.
+const memoryOnly = new Map<string, PendingSignOut>();
+
+// Every change to the stored sign-outs is a read-modify-write. They run one
+// after another, so a sign-out recorded while a retry is finishing is not
+// lost when the retry removes what it settled.
+let queueTail: Promise<unknown> = Promise.resolve();
+const serialized = <T>(change: () => Promise<T>): Promise<T> => {
+  const run = queueTail.then(change);
   queueTail = run.catch(() => undefined);
   return run;
 };
 
-/** Records a sign-out so it is retried until the server confirms it. */
-export const rememberPendingSignOut = (refreshToken: string | null, pushToken: string | null): Promise<void> => {
-  if (!refreshToken) return Promise.resolve();
-  return changePending((entries) => (
-    entries.some((entry) => entry.refreshToken === refreshToken)
-      ? entries
-      : [...entries, { refreshToken, pushToken }]
-  ));
+const addStored = async (entry: PendingSignOut) => {
+  const stored = await readStored();
+  if (stored.some((item) => item.entry.refreshToken === entry.refreshToken)) return;
+  const id = newEntryId();
+  // The entry is written before the index that lists it, so a failure in
+  // between leaves nothing half-recorded.
+  await SecureStore.setItemAsync(entryKey(id), JSON.stringify(entry));
+  await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify([...stored.map((item) => item.id), id]));
+};
+
+let legacyMoved = false;
+const moveLegacyList = async () => {
+  if (legacyMoved) return;
+  const legacy = parse(await SecureStore.getItemAsync(LEGACY_KEY));
+  if (Array.isArray(legacy)) {
+    for (const entry of legacy.filter(isPendingSignOut)) {
+      await addStored({ refreshToken: entry.refreshToken, pushToken: entry.pushToken ?? null });
+    }
+  }
+  await SecureStore.deleteItemAsync(LEGACY_KEY);
+  legacyMoved = true;
+};
+
+/**
+ * Records a sign-out so it is retried until the server confirms it.
+ * Resolves to false when secure storage could not keep it: it is then kept in
+ * memory and retried only while the app stays open.
+ */
+export const rememberPendingSignOut = (refreshToken: string | null, pushToken: string | null): Promise<boolean> => {
+  if (!refreshToken) return Promise.resolve(true);
+  const entry = { refreshToken, pushToken };
+  return serialized(async () => {
+    try {
+      await moveLegacyList();
+      await addStored(entry);
+      return true;
+    } catch {
+      memoryOnly.set(refreshToken, entry);
+      return false;
+    }
+  });
 };
 
 const forgetPendingSignOut = (refreshToken: string | null): Promise<void> => {
   if (!refreshToken) return Promise.resolve();
-  return changePending((entries) => entries.filter((entry) => entry.refreshToken !== refreshToken));
+  memoryOnly.delete(refreshToken);
+  return serialized(async () => {
+    try {
+      const stored = await readStored();
+      const settled = stored.filter((item) => item.entry.refreshToken === refreshToken);
+      if (settled.length === 0) return;
+      const remaining = stored.filter((item) => item.entry.refreshToken !== refreshToken).map((item) => item.id);
+      await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify(remaining));
+      for (const item of settled) await SecureStore.deleteItemAsync(entryKey(item.id));
+    } catch {
+      // Left in place, it is sent again; the server answers that it is gone
+      // and it is removed then.
+    }
+  });
 };
 
 // The server answered, so the session is gone or was never valid: nothing is
@@ -91,9 +153,17 @@ let retryInFlight: Promise<void> | null = null;
 export const retryPendingSignOuts = (): Promise<void> => {
   if (retryInFlight) return retryInFlight;
   retryInFlight = (async () => {
-    await queueTail;
-    const entries = await readPending();
-    for (const entry of entries) {
+    const stored = await serialized(async () => {
+      try {
+        await moveLegacyList();
+      } catch {
+        // The legacy list is read again on the next attempt.
+      }
+      return readStored().catch(() => []);
+    });
+    const entries = new Map<string, PendingSignOut>(memoryOnly);
+    for (const { entry } of stored) entries.set(entry.refreshToken, entry);
+    for (const entry of entries.values()) {
       await sendPendingSignOut({ accessToken: null, refreshToken: entry.refreshToken, pushToken: entry.pushToken });
     }
   })().finally(() => {
