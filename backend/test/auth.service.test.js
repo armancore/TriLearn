@@ -302,7 +302,7 @@ if (typeof jest === 'undefined') {
     }))
 
     expect(statusCodeOf(result)).toBe(200)
-    expect(result.body).toEqual({ message: 'Logged out successfully' })
+    expect(result.body).toEqual({ message: 'Logged out successfully', code: 'SIGNED_OUT' })
     expect(revokeAccessTokenFromRequest).toHaveBeenCalled()
     expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({
       where: {

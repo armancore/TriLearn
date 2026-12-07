@@ -112,14 +112,21 @@ const forgetPendingSignOut = (refreshToken: string | null): Promise<void> => {
   });
 };
 
-// The server answered, so the session is gone or was never valid: nothing is
-// left to retry. A network failure, a server error, a timeout or a rate
-// limit says nothing about the session, so those keep the entry.
-const isSettled = (error: unknown) => {
-  if (!isAxiosError(error)) return false;
-  const status = error.response?.status;
-  return typeof status === 'number' && status < 500 && status !== 408 && status !== 429;
+// Only the logout handler's own answers say what became of the session: it
+// confirms the sign-out, or refuses a malformed token that no retry could
+// revoke. Any other reply says nothing about the session: a refusal from
+// middleware before the handler (missing client headers, an unknown route),
+// a page from a proxy or captive portal, a server error, a timeout or a rate
+// limit. Those keep the entry, and it is sent again.
+const SETTLED_CODES = new Set(['SIGNED_OUT', 'INVALID_REFRESH_TOKEN']);
+
+const answerCode = (data: unknown): string | null => {
+  if (!data || typeof data !== 'object') return null;
+  const { code } = data as { code?: unknown };
+  return typeof code === 'string' ? code : null;
 };
+
+const isSettled = (code: string | null) => code !== null && SETTLED_CODES.has(code);
 
 /**
  * Asks the server to end a session already recorded with
@@ -131,11 +138,13 @@ export const sendPendingSignOut = async (session: {
   refreshToken: string | null;
   pushToken: string | null;
 }): Promise<boolean> => {
+  let code: string | null;
   try {
-    await logoutRequest(session.accessToken, session.refreshToken, session.pushToken);
+    code = answerCode(await logoutRequest(session.accessToken, session.refreshToken, session.pushToken));
   } catch (error) {
-    if (!isSettled(error)) return false;
+    code = isAxiosError(error) ? answerCode(error.response?.data) : null;
   }
+  if (!isSettled(code)) return false;
   await forgetPendingSignOut(session.refreshToken);
   return true;
 };

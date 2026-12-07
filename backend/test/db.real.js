@@ -244,3 +244,33 @@ test('the database keeps a student\'s earlier cohort and account status, but not
     await prisma.userStatusVersion.deleteMany({ where: { userId: user.id } })
   }
 })
+
+test('the database keeps a gate window\'s and a holiday\'s earlier values, deletions included', async () => {
+  const window = await prisma.gateScanWindow.create({
+    data: { title: 'History check', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1] }
+  })
+  const holiday = await prisma.attendanceHoliday.create({
+    data: { date: new Date('2099-01-02T00:00:00.000Z'), title: 'History check' }
+  })
+
+  try {
+    await prisma.gateScanWindow.update({ where: { id: window.id }, data: { title: 'Renamed' } })
+    assert.equal(await prisma.gateScanWindowVersion.count({ where: { windowId: window.id } }), 0)
+
+    await prisma.gateScanWindow.update({ where: { id: window.id }, data: { isActive: false } })
+    await prisma.gateScanWindow.delete({ where: { id: window.id } })
+    const windowVersions = await prisma.gateScanWindowVersion.findMany({ where: { windowId: window.id }, orderBy: { replacedAt: 'asc' } })
+    assert.deepEqual(windowVersions.map((version) => [version.isActive, version.removed]), [[true, false], [false, true]])
+    assert.deepEqual(windowVersions[0].allowedSemesters, [1])
+
+    await prisma.attendanceHoliday.delete({ where: { id: holiday.id } })
+    const [holidayVersion] = await prisma.attendanceHolidayVersion.findMany({ where: { holidayId: holiday.id } })
+    assert.equal(holidayVersion.title, 'History check')
+    assert.equal(holidayVersion.removed, true)
+  } finally {
+    await prisma.gateScanWindow.deleteMany({ where: { id: window.id } })
+    await prisma.attendanceHoliday.deleteMany({ where: { id: holiday.id } })
+    await prisma.gateScanWindowVersion.deleteMany({ where: { windowId: window.id } })
+    await prisma.attendanceHolidayVersion.deleteMany({ where: { holidayId: holiday.id } })
+  }
+})

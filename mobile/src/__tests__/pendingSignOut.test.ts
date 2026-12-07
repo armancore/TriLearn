@@ -13,14 +13,15 @@ jest.mock('expo-secure-store', () => ({
   deleteItemAsync: jest.fn(async (key: string) => { mockStore.delete(key); }),
 }));
 
-const mockLogout = jest.fn(async (_access: string | null, _refresh: string | null, _push: string | null) => undefined);
+const signedOut = { message: 'Logged out successfully', code: 'SIGNED_OUT' };
+const mockLogout = jest.fn(async (_access: string | null, _refresh: string | null, _push: string | null): Promise<unknown> => signedOut);
 jest.mock('@/src/services/auth.service', () => ({
   logout: (access: string | null, refresh: string | null, push: string | null) => mockLogout(access, refresh, push),
 }));
 
 const networkError = Object.assign(new Error('Network Error'), { isAxiosError: true });
-const rejectedError = Object.assign(new Error('Unauthorized'), { isAxiosError: true, response: { status: 401 } });
-const statusError = (status: number) => Object.assign(new Error(`HTTP ${status}`), { isAxiosError: true, response: { status } });
+const statusError = (status: number, data: unknown = {}) => Object.assign(new Error(`HTTP ${status}`), { isAxiosError: true, response: { status, data } });
+const invalidTokenError = statusError(400, { message: 'Invalid refresh token', code: 'INVALID_REFRESH_TOKEN' });
 const storedTokens = () => (JSON.parse(mockStore.get('trilearn-pending-signouts-index') ?? '[]') as string[])
   .map((id) => (JSON.parse(mockStore.get(`trilearn-pending-signout.${id}`) ?? '{}') as { refreshToken?: string }).refreshToken);
 
@@ -29,6 +30,7 @@ describe('pending sign-outs', () => {
     mockStore.clear();
     mockFailWrites = false;
     mockLogout.mockReset();
+    mockLogout.mockResolvedValue(signedOut);
   });
 
   it('ends a session the server could not be told about once it is reachable', async () => {
@@ -52,14 +54,39 @@ describe('pending sign-outs', () => {
     expect(mockLogout).toHaveBeenCalledTimes(2);
   });
 
-  it('drops a sign-out the server has already refused', async () => {
+  it('drops a sign-out the logout handler refused as an invalid token', async () => {
     await rememberPendingSignOut('refresh-1', null);
-    mockLogout.mockRejectedValueOnce(rejectedError);
+    mockLogout.mockRejectedValueOnce(invalidTokenError);
 
     await retryPendingSignOuts();
     await retryPendingSignOuts();
 
     expect(mockLogout).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a 400 for missing client headers', statusError(400, { message: 'Missing mobile client headers.' })],
+    ['a 401', statusError(401)],
+    ['a 403 from a CSRF check', statusError(403, { message: 'Invalid CSRF token' })],
+    ['a 404 for an unknown route', statusError(404, '<html>Not found</html>')],
+  ])('keeps the sign-out after %s, which never reached the logout handler', async (_label, error) => {
+    await rememberPendingSignOut('refresh-1', null);
+    mockLogout.mockRejectedValueOnce(error);
+
+    await retryPendingSignOuts();
+    expect(storedTokens()).toEqual(['refresh-1']);
+    await retryPendingSignOuts();
+
+    expect(mockLogout).toHaveBeenCalledTimes(2);
+    expect(storedTokens()).toEqual([]);
+  });
+
+  it("keeps the sign-out after a 200 that is not the logout handler's confirmation", async () => {
+    await rememberPendingSignOut('refresh-1', null);
+    mockLogout.mockResolvedValueOnce('<html>Sign in to the Wi-Fi</html>');
+
+    expect(await sendPendingSignOut({ accessToken: null, refreshToken: 'refresh-1', pushToken: null })).toBe(false);
+    expect(storedTokens()).toEqual(['refresh-1']);
   });
 
   it.each([429, 503, 408])('keeps retrying after a %i until the server confirms', async (status) => {
@@ -89,7 +116,7 @@ describe('pending sign-outs', () => {
   it('a sign-out recorded while a retry is running is not lost', async () => {
     await rememberPendingSignOut('refresh-1', null);
     let release: () => void = () => undefined;
-    mockLogout.mockImplementationOnce(() => new Promise<undefined>((resolve) => { release = () => resolve(undefined); }));
+    mockLogout.mockImplementationOnce(() => new Promise<unknown>((resolve) => { release = () => resolve(signedOut); }));
 
     const retry = retryPendingSignOuts();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -111,6 +138,7 @@ describe('pending sign-outs', () => {
     expect(storedTokens()).toHaveLength(8);
 
     mockLogout.mockReset();
+    mockLogout.mockResolvedValue(signedOut);
     await retryPendingSignOuts();
     expect(mockLogout).toHaveBeenCalledTimes(8);
     expect(storedTokens()).toEqual([]);

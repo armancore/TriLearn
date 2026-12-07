@@ -32,7 +32,7 @@ const respondAttendanceTicketUnavailable = (/** @type {import('../../utils/servi
   })
 )
 
-const getGateWindowRange = (/** @type {Date} */ baseDate, /** @type {import('@prisma/client').GateScanWindow} */ gateWindow) => ({
+const getGateWindowRange = (/** @type {Date} */ baseDate, /** @type {Pick<import('@prisma/client').GateScanWindow, 'startTime' | 'endTime'>} */ gateWindow) => ({
   startsAt: buildDateWithTime(baseDate, gateWindow.startTime),
   endsAt: buildDateWithTime(baseDate, gateWindow.endTime)
 })
@@ -56,20 +56,17 @@ const getHolidayForDate = async (referenceDate = new Date()) => {
   })
 }
 
-const getDailyGateWindows = async (referenceDate = new Date()) => {
-  const dayRange = getDayRange(referenceDate)
-  if (!dayRange) throw new Error("Invalid attendance date")
-  const dayOfWeek = getCurrentDayName(dayRange.start)
-  const holiday = await getHolidayForDate(dayRange.start)
-
-  const windows = await prisma.gateScanWindow.findMany({
-    where: {
-      dayOfWeek,
-      isActive: true
-    },
-    orderBy: { startTime: 'asc' }
-  })
-
+/**
+ * The windows of one campus day, placed on that date, with those open at
+ * `referenceDate`, the next to open and each semester's last closing time.
+ * @template {Pick<import('@prisma/client').GateScanWindow, 'startTime' | 'endTime' | 'allowedSemesters'>} W
+ * @param {Date} referenceDate
+ * @param {{ start: Date, end: Date }} dayRange
+ * @param {import("@prisma/client").DayOfWeek} dayOfWeek
+ * @param {any} holiday
+ * @param {W[]} windows
+ */
+const buildGateDay = (referenceDate, dayRange, dayOfWeek, holiday, windows) => {
   const enrichedWindows = windows.map((window) => {
     const range = getGateWindowRange(dayRange.start, window)
     return {
@@ -117,6 +114,87 @@ const getDailyGateWindows = async (referenceDate = new Date()) => {
     nextWindow,
     semesterCutoffMap
   }
+}
+
+const getDailyGateWindows = async (referenceDate = new Date()) => {
+  const dayRange = getDayRange(referenceDate)
+  if (!dayRange) throw new Error("Invalid attendance date")
+  const dayOfWeek = getCurrentDayName(dayRange.start)
+  const holiday = await getHolidayForDate(dayRange.start)
+
+  const windows = await prisma.gateScanWindow.findMany({
+    where: {
+      dayOfWeek,
+      isActive: true
+    },
+    orderBy: { startTime: 'asc' }
+  })
+
+  return buildGateDay(referenceDate, dayRange, dayOfWeek, holiday, windows)
+}
+
+/** The first version of each record replaced after the day holds its values on that day. @template {Record<string, any>} T @param {T[]} versions @param {keyof T} key */
+const earliestByKey = (versions, key) => {
+  /** @type {Map<string, T>} */
+  const earliest = new Map()
+  for (const version of versions) {
+    if (!earliest.has(version[key])) earliest.set(version[key], version)
+  }
+  return earliest
+}
+
+/**
+ * The gate windows and holiday of the campus day holding `referenceDate`, as
+ * they stood at the end of that day.
+ *
+ * For today this is the current records. For an earlier day, windows and
+ * holidays changed or deleted since then are taken back to their earlier
+ * values from the version tables, and those created after the day are left
+ * out. So disabling or deleting a window, or adding a holiday, while
+ * absences were not being settled does not decide an earlier day.
+ * @param {Date} referenceDate
+ */
+const getGateDayAsOf = async (referenceDate) => {
+  const dayRange = getDayRange(referenceDate)
+  if (!dayRange) throw new Error("Invalid attendance date")
+  const dayOfWeek = getCurrentDayName(dayRange.start)
+  const asOf = dayRange.end
+  const replacedAfter = { replacedAt: { gt: asOf } }
+  const withHolidays = hasPrismaDelegateMethod(prisma.attendanceHoliday, 'findMany')
+
+  const [windowVersions, holidayVersions] = await Promise.all([
+    prisma.gateScanWindowVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
+    withHolidays ? prisma.attendanceHolidayVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }) : []
+  ])
+  const windowAt = earliestByKey(windowVersions, 'windowId')
+  const holidayAt = earliestByKey(holidayVersions, 'holidayId')
+
+  const [currentWindows, currentHolidays] = await Promise.all([
+    prisma.gateScanWindow.findMany({
+      where: { OR: [{ dayOfWeek, createdAt: { lt: asOf } }, { id: { in: [...windowAt.keys()] } }] }
+    }),
+    withHolidays
+      ? prisma.attendanceHoliday.findMany({
+        where: { OR: [{ date: dayRange.start }, { id: { in: [...holidayAt.keys()] } }] }
+      })
+      : []
+  ])
+
+  /** @param {any[]} current @param {Map<string, any>} versions */
+  const stateAsOf = (current, versions) => {
+    const states = new Map(current.map((record) => [record.id, record]))
+    // A record deleted since the day still counts for it.
+    for (const [id, version] of versions) states.set(id, { ...states.get(id), ...version, id })
+    return [...states.values()].filter((record) => record.createdAt < asOf && record.isActive)
+  }
+
+  const windows = stateAsOf(currentWindows, windowAt)
+    .filter((window) => window.dayOfWeek === dayOfWeek)
+    .sort((a, b) => a.startTime.localeCompare(b.startTime))
+  const holiday = stateAsOf(currentHolidays, holidayAt)
+    .find((record) => new Date(record.date).getTime() === dayRange.start.getTime()) || null
+
+  return buildGateDay(referenceDate, dayRange, dayOfWeek, holiday, windows)
 }
 
 /** @template {{subjectId: string}} T @param {T[]} routines */
@@ -244,15 +322,6 @@ const getEligibleGateAttendanceForStudent = async (/** @type {Pick<import("@pris
  * @param {import("@prisma/client").DayOfWeek} dayOfWeek
  */
 const loadAbsenceInputsAsOf = async (asOf, dayOfWeek) => {
-  /** @template {Record<string, any>} T @param {T[]} versions @param {keyof T} key */
-  const earliestByKey = (versions, key) => {
-    /** @type {Map<string, T>} */
-    const earliest = new Map()
-    for (const version of versions) {
-      if (!earliest.has(version[key])) earliest.set(version[key], version)
-    }
-    return earliest
-  }
   const replacedAfter = { replacedAt: { gt: asOf } }
   const [cohortVersions, statusVersions, routineVersions] = await Promise.all([
     prisma.studentCohortVersion.findMany({ where: replacedAfter, orderBy: { replacedAt: 'asc' } }),
@@ -351,7 +420,8 @@ const loadAbsenceInputsAsOf = async (asOf, dayOfWeek) => {
 }
 
 const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
-  const gateDay = await getDailyGateWindows(referenceDate)
+  // The day's windows and holiday as they stood then, like its roster.
+  const gateDay = await getGateDayAsOf(referenceDate)
 
   if (gateDay.holiday || !gateDay.windows.length) {
     return
@@ -423,6 +493,7 @@ module.exports = {
   hasAbsenceTicketDelegate,
   respondAttendanceTicketUnavailable,
   getDailyGateWindows,
+  getGateDayAsOf,
   getStudentScheduledRoutinesForDay,
   filterRoutinesForSemesterWindows,
   getEligibleGateAttendanceForStudent,

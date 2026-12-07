@@ -205,13 +205,17 @@ test('earlier values replaced before the checkpoint are pruned', async () => {
     studentCohortVersion: table('cohort'),
     userStatusVersion: table('status'),
     routineVersion: table('routine'),
-    subjectEnrollmentRemoval: table('removal')
+    subjectEnrollmentRemoval: table('removal'),
+    gateScanWindowVersion: table('window'),
+    attendanceHolidayVersion: table('holiday')
   }, checkpoint)
 
   assert.deepEqual(calls, {
     cohort: { replacedAt: { lt: checkpoint } },
     status: { replacedAt: { lt: checkpoint } },
     routine: { replacedAt: { lt: checkpoint } },
-    removal: { removedAt: { lt: checkpoint } }
+    removal: { removedAt: { lt: checkpoint } },
+    window: { replacedAt: { lt: checkpoint } },
+    holiday: { replacedAt: { lt: checkpoint } }
   })
 })

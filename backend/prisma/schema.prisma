@@ -844,3 +844,33 @@ model SubjectEnrollmentRemoval {
 
   @@index([removedAt])
 }
+
+/// A gate scan window as it was until `replacedAt`; `removed` when it was deleted then.
+model GateScanWindowVersion {
+  id               String    @id @default(uuid())
+  windowId         String
+  dayOfWeek        DayOfWeek
+  startTime        String
+  endTime          String
+  allowedSemesters Int[]
+  isActive         Boolean
+  createdAt        DateTime
+  removed          Boolean
+  replacedAt       DateTime
+
+  @@index([replacedAt])
+}
+
+/// An attendance holiday as it was until `replacedAt`; `removed` when it was deleted then.
+model AttendanceHolidayVersion {
+  id         String   @id @default(uuid())
+  holidayId  String
+  date       DateTime
+  title      String
+  isActive   Boolean
+  createdAt  DateTime
+  removed    Boolean
+  replacedAt DateTime
+
+  @@index([replacedAt])
+}

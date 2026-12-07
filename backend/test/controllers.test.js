@@ -1515,7 +1515,7 @@ test('logout does not run token revocation when no refresh token is provided', a
   await logout(req, res)
 
   assert.equal(res.statusCode, 200)
-  assert.deepEqual(res.body, { message: 'Logged out successfully' })
+  assert.deepEqual(res.body, { message: 'Logged out successfully', code: 'SIGNED_OUT' })
   assert.equal(updateManyCalls.length, 0)
 })
 

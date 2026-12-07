@@ -132,6 +132,15 @@ const withAbsenceHistory = (prisma) => {
     userStatusVersion: { findMany: async () => [] },
     routineVersion: { findMany: async () => [] },
     subjectEnrollmentRemoval: { findMany: async () => [] },
+    gateScanWindowVersion: { findMany: async () => [] },
+    attendanceHolidayVersion: { findMany: async () => [] },
+    attendanceHoliday: { findMany: async () => [] },
+    gateScanWindow: {
+      findMany: async (args) => (await prisma.gateScanWindow.findMany(args)).map((window) => ({
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        ...window
+      }))
+    },
     student: {
       ...prisma.student,
       findMany: async (args) => (await studentsSource(args)).map((student) => ({

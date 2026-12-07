@@ -411,7 +411,9 @@ const logout = async (context, result = createServiceResponder()) => {
 
   const refreshToken = context.cookies?.refreshToken || (isMobileClient(context) ? context.body?.refreshToken : null)
   if (refreshToken != null && (typeof refreshToken !== 'string' || refreshToken.length > 4096)) {
-    return result.withStatus(400, { message: 'Invalid refresh token' })
+    // Marked as this handler's own answer: a mobile client drops its queued
+    // sign-out only on a code from here, never on a refusal from middleware.
+    return result.withStatus(400, { message: 'Invalid refresh token', code: 'INVALID_REFRESH_TOKEN' })
   }
   const pushToken = isMobileClient(context) ? context.body?.pushToken : null
   const devicePushToken = typeof pushToken === 'string' && pushToken.length > 0 && pushToken.length <= 4096 ? pushToken : null
@@ -517,7 +519,7 @@ const logout = async (context, result = createServiceResponder()) => {
     })
   }
 
-  result.ok({ message: 'Logged out successfully' })
+  result.ok({ message: 'Logged out successfully', code: 'SIGNED_OUT' })
 }
 
 

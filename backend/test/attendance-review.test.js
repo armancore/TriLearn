@@ -158,8 +158,10 @@ test('an earlier day is settled from the records as they were that day', async (
   const after = new Date(day.end.getTime() + 3600000)
   const created = []
   const prisma = {
-    attendanceHoliday: { findFirst: async () => null },
-    gateScanWindow: { findMany: async () => [{ id: 'w', title: 'Morning', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1, 2], isActive: true }] },
+    attendanceHoliday: { findMany: async () => [] },
+    attendanceHolidayVersion: { findMany: async () => [] },
+    gateScanWindow: { findMany: async () => [{ id: 'w', title: 'Morning', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1, 2], isActive: true, createdAt: before }] },
+    gateScanWindowVersion: { findMany: async () => [] },
     // Changed after the day: the student moved from semester 1 to 2, and the
     // second student's account was disabled.
     studentCohortVersion: { findMany: async () => [{ studentId: 'moved', semester: 1, section: 'A', department: 'CS', isGraduated: false, replacedAt: after }] },
@@ -208,4 +210,47 @@ test('an earlier day is settled from the records as they were that day', async (
     created.map((record) => `${record.studentId}:${record.subjectId}`).sort(),
     ['disabled:maths', 'disabled:physics', 'moved:maths', 'moved:physics']
   )
+})
+
+test('an earlier day keeps the gate windows and holiday it had', async () => {
+  const day = getDayRange('2026-12-04') // a Friday
+  const before = new Date(day.start.getTime() - 86400000)
+  const after = new Date(day.end.getTime() + 3600000)
+  const versionsOf = { window: [], holiday: [] }
+  const current = { windows: [], holidays: [] }
+  const prisma = {
+    gateScanWindow: { findMany: async () => current.windows },
+    gateScanWindowVersion: { findMany: async () => versionsOf.window },
+    attendanceHoliday: { findMany: async () => current.holidays },
+    attendanceHolidayVersion: { findMany: async () => versionsOf.holiday }
+  }
+  const { getGateDayAsOf } = loadWithMocks(src('services', 'attendance', 'gate-window.service.js'), { '../../utils/prisma': prisma })
+  const reference = new Date(day.end.getTime() - 1)
+
+  // The day's only window was disabled after it, and another deleted after it.
+  current.windows = [{ id: 'disabled', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1], isActive: false, createdAt: before }]
+  versionsOf.window = [
+    { windowId: 'disabled', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1], isActive: true, createdAt: before, removed: false, replacedAt: after },
+    { windowId: 'deleted', dayOfWeek: 'FRIDAY', startTime: '08:00', endTime: '09:00', allowedSemesters: [2], isActive: true, createdAt: before, removed: true, replacedAt: after }
+  ]
+  let gateDay = await getGateDayAsOf(reference)
+  assert.deepEqual(gateDay.windows.map((window) => window.id), ['disabled', 'deleted'])
+  assert.deepEqual([...gateDay.semesterCutoffMap.keys()].sort(), [1, 2])
+
+  // A window added after the day, or one moved to Friday after it, is not part of it.
+  current.windows = [
+    { id: 'new', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1], isActive: true, createdAt: after },
+    { id: 'moved', dayOfWeek: 'FRIDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1], isActive: true, createdAt: before }
+  ]
+  versionsOf.window = [{ windowId: 'moved', dayOfWeek: 'MONDAY', startTime: '06:00', endTime: '07:00', allowedSemesters: [1], isActive: true, createdAt: before, removed: false, replacedAt: after }]
+  gateDay = await getGateDayAsOf(reference)
+  assert.deepEqual(gateDay.windows, [])
+
+  // A holiday added after the day does not cancel it; one removed after it still does.
+  current.holidays = [{ id: 'late', date: day.start, title: 'Added later', isActive: true, createdAt: after }]
+  versionsOf.holiday = []
+  assert.equal((await getGateDayAsOf(reference)).holiday, null)
+  current.holidays = []
+  versionsOf.holiday = [{ holidayId: 'gone', date: day.start, title: 'Festival', isActive: true, createdAt: before, removed: true, replacedAt: after }]
+  assert.equal((await getGateDayAsOf(reference)).holiday?.title, 'Festival')
 })

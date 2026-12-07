@@ -157,8 +157,8 @@ const runClosedRoutineAbsenceSync = async (state, now = new Date()) => {
 }
 
 /**
- * Removes earlier values of students, classes and enrollments that were
- * replaced before `before`: no day still to be settled can need them.
+ * Removes earlier values of students, classes, enrollments, gate windows and
+ * holidays that were replaced before `before`: no day still to be settled can need them.
  * @param {any} client
  * @param {Date} before
  */
@@ -167,7 +167,9 @@ const pruneAbsenceHistory = async (client, before) => {
     client.studentCohortVersion?.deleteMany({ where: { replacedAt: { lt: before } } }),
     client.userStatusVersion?.deleteMany({ where: { replacedAt: { lt: before } } }),
     client.routineVersion?.deleteMany({ where: { replacedAt: { lt: before } } }),
-    client.subjectEnrollmentRemoval?.deleteMany({ where: { removedAt: { lt: before } } })
+    client.subjectEnrollmentRemoval?.deleteMany({ where: { removedAt: { lt: before } } }),
+    client.gateScanWindowVersion?.deleteMany({ where: { replacedAt: { lt: before } } }),
+    client.attendanceHolidayVersion?.deleteMany({ where: { replacedAt: { lt: before } } })
   ])
 }
 

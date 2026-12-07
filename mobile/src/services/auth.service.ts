@@ -48,12 +48,14 @@ export const refreshAccessToken = (refreshToken: string): Promise<RefreshTokenRe
 };
 
 // Use captured credentials, without the API client's refresh interceptor.
-export const logout = async (accessToken: string | null, refreshToken: string | null, pushToken: string | null): Promise<void> => {
+/** Resolves to the server's answer, so a caller can tell the logout handler's own confirmation from any other reply. */
+export const logout = async (accessToken: string | null, refreshToken: string | null, pushToken: string | null): Promise<unknown> => {
   const headers = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
   if (pushToken && accessToken) {
     await authClient.delete('/notifications/device-token', { data: { token: pushToken }, headers }).catch(() => {});
   }
   // The push token also rides with the logout itself, so the server removes it
   // even when there is no access token left (a refresh-only restored session).
-  await authClient.post('/auth/logout/mobile', pushToken ? { refreshToken, pushToken } : { refreshToken }, { headers });
+  const response = await authClient.post('/auth/logout/mobile', pushToken ? { refreshToken, pushToken } : { refreshToken }, { headers });
+  return response?.data;
 };
