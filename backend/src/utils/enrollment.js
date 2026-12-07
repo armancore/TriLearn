@@ -31,32 +31,52 @@ const getMatchingSubjectFilter = (/** @type {number} */ semester, /** @type {str
   ]
 })
 
-const enrollStudentInMatchingSubjects = async (/** @type {{studentId: string, semester: number, department?: string | null}} */ { studentId, semester, department }, /** @type {import('@prisma/client').Prisma.TransactionClient} */ client = prisma) => {
-  const matchingSubjects = await client.subject.findMany({
-    where: getMatchingSubjectFilter(/** @type {number} */ semester, /** @type {string | null | undefined} */ department),
-    select: { id: true }
-  })
+/**
+ * Subjects staff deliberately removed this student from.
+ * @param {TransactionClient} tx
+ * @param {string} studentId
+ */
+const getExcludedSubjectIds = async (tx, studentId) => {
+  if (!tx.subjectEnrollmentExclusion?.findMany) return new Set()
+  const rows = await tx.subjectEnrollmentExclusion.findMany({ where: { studentId }, select: { subjectId: true } })
+  return new Set(rows.map((row) => row.subjectId))
+}
 
-  if (matchingSubjects.length === 0) {
+/**
+ * Students staff deliberately removed from this subject.
+ * @param {TransactionClient} tx
+ * @param {string} subjectId
+ */
+const getExcludedStudentIds = async (tx, subjectId) => {
+  if (!tx.subjectEnrollmentExclusion?.findMany) return new Set()
+  const rows = await tx.subjectEnrollmentExclusion.findMany({ where: { subjectId }, select: { studentId: true } })
+  return new Set(rows.map((row) => row.studentId))
+}
+
+const enrollStudentInMatchingSubjects = (/** @type {{studentId: string, semester: number, department?: string | null}} */ { studentId, semester, department }, /** @type {TransactionClient | typeof prisma} */ client = prisma) => withEnrollmentLock(client, async (tx) => {
+  const [matchingSubjects, excluded] = await Promise.all([
+    tx.subject.findMany({
+      where: getMatchingSubjectFilter(/** @type {number} */ semester, /** @type {string | null | undefined} */ department),
+      select: { id: true }
+    }),
+    getExcludedSubjectIds(tx, studentId)
+  ])
+  const subjectIds = matchingSubjects.map((subject) => subject.id).filter((id) => !excluded.has(id))
+
+  if (subjectIds.length === 0) {
     return { enrolledCount: 0, subjectIds: [] }
   }
 
-  await client.subjectEnrollment.createMany({
-    data: matchingSubjects.map((subject) => ({
-      subjectId: subject.id,
-      studentId
-    })),
+  await tx.subjectEnrollment.createMany({
+    data: subjectIds.map((subjectId) => ({ subjectId, studentId })),
     skipDuplicates: true
   })
 
-  return {
-    enrolledCount: matchingSubjects.length,
-    subjectIds: matchingSubjects.map((subject) => subject.id)
-  }
-}
+  return { enrolledCount: subjectIds.length, subjectIds }
+})
 
 const syncStudentEnrollmentForSemester = (/** @type {{studentId: string, semester: number, department?: string | null}} */ { studentId, semester, department }, /** @type {TransactionClient | typeof prisma} */ client = prisma) => withEnrollmentLock(client, async (tx) => {
-  const [matchingSubjects, existingEnrollments] = await Promise.all([
+  const [matchingSubjects, existingEnrollments, excluded] = await Promise.all([
     tx.subject.findMany({
       where: getMatchingSubjectFilter(/** @type {number} */ semester, /** @type {string | null | undefined} */ department),
       select: { id: true }
@@ -72,10 +92,11 @@ const syncStudentEnrollmentForSemester = (/** @type {{studentId: string, semeste
           }
         }
       }
-    })
+    }),
+    getExcludedSubjectIds(tx, studentId)
   ])
 
-  const matchingSubjectIds = matchingSubjects.map((subject) => subject.id)
+  const matchingSubjectIds = matchingSubjects.map((subject) => subject.id).filter((id) => !excluded.has(id))
   const matchingSubjectIdSet = new Set(matchingSubjectIds)
   const obsoleteSubjectIds = existingEnrollments
     .filter((enrollment) => !matchingSubjectIdSet.has(enrollment.subjectId))
@@ -111,37 +132,40 @@ const getMatchingStudentFilter = (/** @type {number} */ semester, /** @type {str
   ...(department ? { department } : {})
 })
 
-const enrollMatchingStudentsInSubject = async (/** @type {{subjectId: string, semester: number, department?: string | null}} */ { subjectId, semester, department }) => {
-  const matchingStudents = await prisma.student.findMany({
-    where: getMatchingStudentFilter(/** @type {number} */ semester, /** @type {string | null | undefined} */ department),
-    select: { id: true }
-  })
+// The cohort is read under the enrollment lock, so a transfer committed just
+// before cannot be undone by enrolling from an older read.
+const enrollMatchingStudentsInSubject = (/** @type {{subjectId: string, semester: number, department?: string | null}} */ { subjectId, semester, department }, /** @type {TransactionClient | typeof prisma} */ client = prisma) => withEnrollmentLock(client, async (tx) => {
+  const [matchingStudents, excluded] = await Promise.all([
+    tx.student.findMany({
+      where: getMatchingStudentFilter(/** @type {number} */ semester, /** @type {string | null | undefined} */ department),
+      select: { id: true }
+    }),
+    getExcludedStudentIds(tx, subjectId)
+  ])
+  const studentIds = matchingStudents.map((student) => student.id).filter((id) => !excluded.has(id))
 
-  if (matchingStudents.length === 0) {
+  if (studentIds.length === 0) {
     return { enrolledCount: 0, studentIds: [] }
   }
 
-  await prisma.subjectEnrollment.createMany({
-    data: matchingStudents.map((student) => ({
-      subjectId,
-      studentId: student.id
-    })),
+  await tx.subjectEnrollment.createMany({
+    data: studentIds.map((studentId) => ({ subjectId, studentId })),
     skipDuplicates: true
   })
 
-  return {
-    enrolledCount: matchingStudents.length,
-    studentIds: matchingStudents.map((student) => student.id)
-  }
-}
+  return { enrolledCount: studentIds.length, studentIds }
+})
 
 const syncMatchingStudentsForSubject = (/** @type {{subjectId: string, semester: number, department?: string | null}} */ { subjectId, semester, department }, /** @type {TransactionClient | typeof prisma} */ client = prisma) => withEnrollmentLock(client, async (tx) => {
-  const matchingStudents = await tx.student.findMany({
-    where: getMatchingStudentFilter(/** @type {number} */ semester, /** @type {string | null | undefined} */ department),
-    select: { id: true }
-  })
+  const [matchingStudents, excluded] = await Promise.all([
+    tx.student.findMany({
+      where: getMatchingStudentFilter(/** @type {number} */ semester, /** @type {string | null | undefined} */ department),
+      select: { id: true }
+    }),
+    getExcludedStudentIds(tx, subjectId)
+  ])
 
-  const matchingStudentIds = matchingStudents.map((student) => student.id)
+  const matchingStudentIds = matchingStudents.map((student) => student.id).filter((id) => !excluded.has(id))
 
   if (matchingStudentIds.length === 0) {
     // No student matches the subject's cohort any more, so every existing
@@ -176,7 +200,30 @@ const syncMatchingStudentsForSubject = (/** @type {{subjectId: string, semester:
   }
 })
 
+/**
+ * Reconciles a student's subjects after their cohort may have changed. Only a
+ * real change (semester, department or graduation) touches the roster, so an
+ * edit to a name or phone number keeps staff's roster choices; a change clears
+ * the student's exclusions, which were decisions about the old cohort.
+ * Pass `before: null` when the cohort is known to have changed.
+ * @param {{ studentId: string, before: { semester: number, department?: string | null, isGraduated?: boolean } | null, after: { semester: number, department?: string | null, isGraduated?: boolean } }} change
+ * @param {TransactionClient | typeof prisma} [client]
+ */
+const reconcileStudentCohort = ({ studentId, before, after }, client = prisma) => {
+  const changed = !before ||
+    before.semester !== after.semester ||
+    (before.department || null) !== (after.department || null) ||
+    Boolean(before.isGraduated) !== Boolean(after.isGraduated)
+  if (!changed) return Promise.resolve(null)
+  return withEnrollmentLock(client, async (tx) => {
+    await tx.subjectEnrollmentExclusion.deleteMany({ where: { studentId } })
+    return syncStudentEnrollmentForSemester({ studentId, semester: after.semester, department: after.department }, tx)
+  })
+}
+
 module.exports = {
+  reconcileStudentCohort,
+  withEnrollmentLock,
   enrollStudentInMatchingSubjects,
   syncStudentEnrollmentForSemester,
   enrollMatchingStudentsInSubject,

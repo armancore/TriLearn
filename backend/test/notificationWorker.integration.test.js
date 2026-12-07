@@ -359,6 +359,36 @@ test('worker preserves retry input and cleans up on exhausted or unrecoverable f
   assert.equal(deleted.length, 2)
 })
 
+test('password-reset emails get a worker of their own, apart from import jobs', async () => {
+  const { EventEmitter } = require('node:events')
+  /** @type {Array<{ name: string, options: any }>} */
+  const workers = []
+  const { startNotificationWorker, closeNotificationWorker } = loadWithMocks(resolveFromTest('src', 'jobs', 'notificationWorker.js'), {
+    '../utils/prisma': {},
+    '../utils/logger': { info() {}, warn() {}, error() {} },
+    '../utils/monitoring': { captureException() {} },
+    '../utils/mailer': { sendMail: async () => {} },
+    '../utils/fcm': { sendPushNotification: async () => [] },
+    '../utils/fileStorage': { deleteFile: async () => {} },
+    '../utils/realtime': { emitNotificationCreated() {} },
+    './notificationQueue': { NOTIFICATION_QUEUE_NAME: 'notifications', AUTH_EMAIL_QUEUE_NAME: 'auth-emails', getNotificationQueueConnection: () => ({}) },
+    bullmq: {
+      Worker: class extends EventEmitter {
+        constructor (/** @type {string} */ name, /** @type {unknown} */ _processor, /** @type {any} */ options) {
+          super()
+          workers.push({ name, options })
+        }
+
+        async close () {}
+      }
+    }
+  })
+  startNotificationWorker()
+  assert.deepEqual(workers.map(worker => worker.name), ['notifications', 'auth-emails'])
+  assert.ok(workers[1].options.concurrency >= 1)
+  await closeNotificationWorker()
+})
+
 test('a queued notice notification uses the current notice, or nothing once it is deleted', async () => {
   const notified = []
   let stored = { id: 'notice-1', title: 'Corrected', content: 'Corrected text', audience: 'STUDENTS', targetDepartment: 'CS' }

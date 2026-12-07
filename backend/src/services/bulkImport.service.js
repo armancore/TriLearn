@@ -3,10 +3,8 @@ const { createServiceResponder } = require('../utils/serviceResult')
 const prisma = require('../utils/prisma')
 const crypto = require('crypto')
 const fs = require('fs')
-const { Readable } = require('stream')
 const { getFileBuffer } = require('../utils/fileStorage')
 const path = require('path')
-const ExcelJS = require('exceljs')
 const logger = require('../utils/logger')
 const { recordAuditLog } = require('../utils/audit')
 const { sendMail } = require('../utils/mailer')
@@ -27,7 +25,7 @@ const {
   releaseArchivedStudentIdentifiers
 } = require('../utils/adminHelpers')
 const { normalizeDepartmentList } = require('../utils/instructorDepartments')
-const { assertZipWithinLimits } = require('../utils/zipLimits')
+const { readBoundedFirstSheet, isSheetLimitError } = require('../utils/boundedSheet')
 const { disposeTemporaryUpload, STUDENT_IMPORT_UPLOAD } = require('../utils/temporaryUploads')
 
 /** @typedef {{rowNumber: number, name: string, email: string, studentId: string, phone: string, address: string, department: string, semester: string, section: string}} ImportRow */
@@ -117,19 +115,22 @@ const buildStudentImportRowsFromTable = (/** @type {unknown[]} */ headerValues =
   }, /** @type {ImportRow[]} */ ([]))
 }
 
+const TOO_MANY_IMPORT_ROWS_MESSAGE = `The uploaded file has too many rows. Split the import into files of at most ${MAX_IMPORT_ROWS} students.`
+const TOO_MANY_IMPORT_COLUMNS_MESSAGE = `The uploaded file has too many columns. Keep the import to at most ${MAX_IMPORT_COLUMNS} columns and remove stray cells to the right of the data.`
+
 const assertImportRowCountWithinLimit = (/** @type {number} */ rowCount) => {
   if (Number(rowCount) > MAX_IMPORT_ROWS + 1) {
-    throw new Error(`The uploaded file has too many rows. Split the import into files of at most ${MAX_IMPORT_ROWS} students.`)
+    throw new Error(TOO_MANY_IMPORT_ROWS_MESSAGE)
   }
 }
 
 const assertImportColumnCountWithinLimit = (/** @type {number} */ columnCount) => {
   if (Number(columnCount) > MAX_IMPORT_COLUMNS) {
-    throw new Error(`The uploaded file has too many columns. Keep the import to at most ${MAX_IMPORT_COLUMNS} columns and remove stray cells to the right of the data.`)
+    throw new Error(TOO_MANY_IMPORT_COLUMNS_MESSAGE)
   }
 }
 
-const buildStudentImportRowsFromExcelWorksheet = (/** @type {ExcelJS.Worksheet} */ worksheet) => {
+const buildStudentImportRowsFromExcelWorksheet = (/** @type {import('exceljs').Worksheet} */ worksheet) => {
   // rowCount is the last row number, populated or not, and includes the
   // header row, hence the +1 allowance in the guard.
   assertImportRowCountWithinLimit(Math.max(worksheet.rowCount || 0, worksheet.actualRowCount || 0))
@@ -150,36 +151,33 @@ const buildStudentImportRowsFromExcelWorksheet = (/** @type {ExcelJS.Worksheet} 
 
 const loadStudentImportRows = async (/** @type {string} */ filePath, /** @type {string} */ originalName, /** @type {string} */ fileName) => {
   const extension = path.extname(String(originalName || filePath)).toLowerCase()
-  const workbook = new ExcelJS.Workbook()
-  const storedBuffer = fileName && typeof getFileBuffer === 'function' ? await getFileBuffer(fileName) : null
-
-  if (extension === '.csv') {
-    if (storedBuffer) await workbook.csv.read(Readable.from([storedBuffer]))
-    else await workbook.csv.readFile(filePath)
-  } else if (extension === '.xlsx') {
-    // Reject compression bombs before any parser inflates the workbook.
-    assertZipWithinLimits(storedBuffer || await fs.promises.readFile(filePath))
-
-    try {
-      if (storedBuffer) await workbook.xlsx.load(Uint8Array.from(storedBuffer).buffer)
-      else await workbook.xlsx.readFile(filePath)
-    } catch (readFileError) {
-      try {
-        const workbookBuffer = storedBuffer || await fs.promises.readFile(filePath)
-        await workbook.xlsx.load(Uint8Array.from(workbookBuffer).buffer)
-      } catch {
-        logger.warn('Student import XLSX parse failed', {
-          message: errorInfo(readFileError).message,
-          fileName: originalName
-        })
-        throw new Error('Unable to read the XLSX file. Please save/export it as a real .xlsx workbook or use the CSV template from this import dialog.')
-      }
-    }
-  } else {
+  if (extension !== '.csv' && extension !== '.xlsx') {
     throw new Error('Please upload a CSV or XLSX file')
   }
+  const storedBuffer = fileName && typeof getFileBuffer === 'function' ? await getFileBuffer(fileName) : null
+  const buffer = storedBuffer || await fs.promises.readFile(filePath)
 
-  const worksheet = workbook.worksheets[0]
+  /** @type {import('exceljs').Worksheet | null} */
+  let worksheet
+  try {
+    // Compression bombs and oversized sheets are rejected before the
+    // workbook is built in memory.
+    worksheet = await readBoundedFirstSheet({
+      buffer,
+      extension,
+      maxRows: MAX_IMPORT_ROWS,
+      maxColumns: MAX_IMPORT_COLUMNS,
+      messages: { rows: TOO_MANY_IMPORT_ROWS_MESSAGE, columns: TOO_MANY_IMPORT_COLUMNS_MESSAGE }
+    })
+  } catch (readError) {
+    if (extension === '.csv' || isSheetLimitError(readError)) throw readError
+    logger.warn('Student import XLSX parse failed', {
+      message: errorInfo(readError).message,
+      fileName: originalName
+    })
+    throw new Error('Unable to read the XLSX file. Please save/export it as a real .xlsx workbook or use the CSV template from this import dialog.')
+  }
+
   if (!worksheet) {
     throw new Error('The uploaded file does not contain any worksheet data')
   }
@@ -280,6 +278,42 @@ const sendWelcomeEmailWithRetry = async ({ row, subject, html, text }) => {
   }
 
   return false
+}
+
+class ImportActorChangedError extends Error {}
+
+/**
+ * Checks, inside the transaction that creates the accounts, that the actor
+ * may still import into these departments. The rows are read FOR SHARE, so a
+ * role, suspension, deletion or department change waits for this import to
+ * commit instead of landing between the check and the writes. Parsing and
+ * password hashing happen before this, and can take long enough for that to
+ * matter.
+ * @param {import('@prisma/client').Prisma.TransactionClient} tx
+ * @param {any} context
+ */
+const assertImportActorUnderLock = async (tx, context) => {
+  const userId = context?.user?.id
+  const role = context?.user?.role
+  if (!userId || !tx.$queryRaw) return
+  const [account] = /** @type {{ role: string, isActive: boolean, deletedAt: Date | null }[]} */ (
+    await tx.$queryRaw`SELECT "role", "isActive", "deletedAt" FROM "User" WHERE "id" = ${userId} FOR SHARE`
+  )
+  if (!account || !account.isActive || account.deletedAt || account.role !== role) {
+    throw new ImportActorChangedError('Student import cancelled: the account that queued it is no longer allowed to import students')
+  }
+  if (role !== 'COORDINATOR') return
+  const [coordinator] = /** @type {{ department: string | null }[]} */ (
+    await tx.$queryRaw`SELECT "department" FROM "Coordinator" WHERE "userId" = ${userId} FOR SHARE`
+  )
+  const current = normalizeDepartmentValue(coordinator?.department || '')
+  const allowed = normalizeDepartmentList([
+    ...(Array.isArray(context.coordinator?.departments) ? context.coordinator.departments : []),
+    context.coordinator?.department
+  ])
+  if (!current || !allowed.includes(current)) {
+    throw new ImportActorChangedError('Student import cancelled: the coordinator has changed department since the import was queued')
+  }
 }
 
 /**
@@ -450,6 +484,7 @@ const processStudentImportFile = async (context, result = createServiceResponder
         }))
 
         const { createdRows, conflictFailures } = await prisma.$transaction(async (tx) => {
+          await assertImportActorUnderLock(tx, context)
           await releaseArchivedStudentIdentifiers(tx, {
             emails: preparedRows.map((row) => row.email),
             studentIds: preparedRows.map((row) => row.studentId),
@@ -505,6 +540,9 @@ const processStudentImportFile = async (context, result = createServiceResponder
             ])
           ).values())
 
+          // Read the subjects under the lock every roster writer takes, so a
+          // cohort change committed meanwhile is the one these rows join.
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('trilearn:enrollment'))`
           const subjectGroups = await Promise.all(uniqueSemesterDepartments.map(async ({ semester, department }) => {
             const subjects = await tx.subject.findMany({
               where: getStudentImportSubjectFilter(semester, department),
@@ -598,6 +636,8 @@ const processStudentImportFile = async (context, result = createServiceResponder
           }
         }
       } catch (error) {
+        // A cancelled import fails the job, as the check before parsing does.
+        if (error instanceof ImportActorChangedError) throw error
         rowsToCreate.forEach((row) => {
           failures.push(buildStudentImportError(row.rowNumber, errorInfo(error).message || 'Unable to create the student accounts', row))
         })
@@ -718,11 +758,12 @@ const loadCurrentImportActor = async (payload) => {
   const account = queuedBy?.id
     ? await prisma.user.findUnique({
         where: { id: queuedBy.id },
-        select: { id: true, role: true, isActive: true, coordinator: { select: { id: true, department: true } } }
+        select: { id: true, role: true, isActive: true, deletedAt: true, coordinator: { select: { id: true, department: true } } }
       })
     : null
 
-  if (!account || !account.isActive || account.role !== queuedBy?.role) {
+  // A deleted account keeps isActive, so deletedAt is checked as well.
+  if (!account || !account.isActive || account.deletedAt || account.role !== queuedBy?.role) {
     throw new Error('Student import cancelled: the account that queued it is no longer allowed to import students')
   }
 

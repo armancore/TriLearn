@@ -4,7 +4,7 @@ const prisma = require('../utils/prisma')
 const logger = require('../utils/logger')
 const { sendMail } = require('../utils/mailer')
 const { passwordResetTemplate } = require('../utils/emailTemplates')
-const { PASSWORD_RESET_EMAIL_JOB, notificationQueue } = require('../jobs/notificationQueue')
+const { PASSWORD_RESET_EMAIL_JOB, authEmailQueue } = require('../jobs/notificationQueue')
 const {
   createEmailVerificationToken,
   hashEmailVerificationToken,
@@ -28,7 +28,7 @@ const getResetTokenExpiry = () => {
 
 /** @param {{user: {id: string, email: string}, subject: string, html: string, text: string, requestId?: string | null}} options */
 const queuePasswordResetEmail = async ({ user, subject, html, text, requestId = null }) => {
-  const job = await notificationQueue.add(PASSWORD_RESET_EMAIL_JOB, {
+  const job = await authEmailQueue.add(PASSWORD_RESET_EMAIL_JOB, {
     userId: user.id,
     to: user.email,
     subject,

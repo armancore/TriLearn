@@ -4,7 +4,7 @@ const ExcelJS = require('exceljs')
 const fs = require('fs')
 const path = require('path')
 const prisma = require('../utils/prisma')
-const { enrollStudentInMatchingSubjects, syncStudentEnrollmentForSemester } = require('../utils/enrollment')
+const { enrollStudentInMatchingSubjects, reconcileStudentCohort } = require('../utils/enrollment')
 const { getPagination } = require('../utils/pagination')
 const logger = require('../utils/logger')
 const { ensureDepartmentExists } = require('./department.service')
@@ -25,9 +25,8 @@ const {
   releaseArchivedStudentIdentifiers
 } = require('../utils/adminHelpers')
 const { disposeTemporaryUpload } = require('../utils/temporaryUploads')
-const { assertZipWithinLimits } = require('../utils/zipLimits')
 const { getFileBuffer } = require('../utils/fileStorage')
-const { Readable } = require('stream')
+const { readBoundedFirstSheet } = require('../utils/boundedSheet')
 const {
   getInstructorDepartments,
   normalizeDepartmentList
@@ -151,6 +150,7 @@ const createStudentAccountRecord = async ({
   })
 
   if (!user.student) throw new Error("Created student profile is missing")
+  // Takes the enrollment lock, so the subjects read are the committed ones.
   await enrollStudentInMatchingSubjects({
     studentId: user.student.id,
     semester: user.student.semester,
@@ -795,15 +795,17 @@ const resolveStudentIdUpdateColumns = (/** @type {unknown[]} */ headers = []) =>
 // loops below visit millions of empty rows or cells.
 const MAX_STUDENT_ID_UPDATE_ROWS = 5000
 const MAX_STUDENT_ID_UPDATE_COLUMNS = 50
+const TOO_MANY_ID_UPDATE_ROWS_MESSAGE = `The uploaded file has too many rows. Split it into files of at most ${MAX_STUDENT_ID_UPDATE_ROWS} updates.`
+const TOO_MANY_ID_UPDATE_COLUMNS_MESSAGE = 'The uploaded file has too many columns. Remove stray cells to the right of the data.'
 
 const buildStudentIdUpdateRowsFromWorksheet = (/** @type {ExcelJS.Worksheet} */ worksheet) => {
   if (Math.max(worksheet.rowCount || 0, worksheet.actualRowCount || 0) > MAX_STUDENT_ID_UPDATE_ROWS + 1) {
-    throw new Error(`The uploaded file has too many rows. Split it into files of at most ${MAX_STUDENT_ID_UPDATE_ROWS} updates.`)
+    throw new Error(TOO_MANY_ID_UPDATE_ROWS_MESSAGE)
   }
 
   const headerRow = worksheet.getRow(1)
   if (headerRow.cellCount > MAX_STUDENT_ID_UPDATE_COLUMNS) {
-    throw new Error(`The uploaded file has too many columns. Remove stray cells to the right of the data.`)
+    throw new Error(TOO_MANY_ID_UPDATE_COLUMNS_MESSAGE)
   }
   const headers = Array.from({ length: headerRow.cellCount }, (_, index) => headerRow.getCell(index + 1).text)
   const columns = resolveStudentIdUpdateColumns(headers)
@@ -839,20 +841,19 @@ const readUploadedSpreadsheet = async (filePath, fileName) => {
 
 const loadStudentIdUpdateRows = async (/** @type {string} */ filePath, /** @type {string} */ originalName, /** @type {string | undefined} */ fileName) => {
   const extension = path.extname(String(originalName || filePath)).toLowerCase()
-  const workbook = new ExcelJS.Workbook()
-
-  if (extension === '.csv') {
-    await workbook.csv.read(Readable.from([await readUploadedSpreadsheet(filePath, fileName)]))
-  } else if (extension === '.xlsx') {
-    const workbookBuffer = await readUploadedSpreadsheet(filePath, fileName)
-    // Reject compression bombs before ExcelJS inflates the workbook.
-    assertZipWithinLimits(workbookBuffer)
-    await workbook.xlsx.load(Uint8Array.from(workbookBuffer).buffer)
-  } else {
+  if (extension !== '.csv' && extension !== '.xlsx') {
     throw new Error('Please upload a CSV or XLSX file')
   }
-
-  const worksheet = workbook.worksheets[0]
+  const buffer = await readUploadedSpreadsheet(filePath, fileName)
+  // Compression bombs and oversized sheets are rejected before the workbook
+  // is built in memory.
+  const worksheet = await readBoundedFirstSheet({
+    buffer,
+    extension,
+    maxRows: MAX_STUDENT_ID_UPDATE_ROWS,
+    maxColumns: MAX_STUDENT_ID_UPDATE_COLUMNS,
+    messages: { rows: TOO_MANY_ID_UPDATE_ROWS_MESSAGE, columns: TOO_MANY_ID_UPDATE_COLUMNS_MESSAGE }
+  })
   if (!worksheet) {
     throw new Error('The uploaded file does not contain any worksheet data')
   }
@@ -1405,7 +1406,8 @@ const updateUser = async (context, result = createServiceResponder()) => {
           rollNumber: true,
           semester: true,
           section: true,
-          department: true
+          department: true,
+          isGraduated: true
         }
       },
       instructor: {
@@ -1425,6 +1427,10 @@ const updateUser = async (context, result = createServiceResponder()) => {
         select: {
           department: true
         }
+      },
+      // The department scope check needs it for gatekeeper accounts.
+      gatekeeper: {
+        select: { department: true }
       }
     }
   })
@@ -1584,10 +1590,10 @@ const updateUser = async (context, result = createServiceResponder()) => {
         })
       })
 
-      await syncStudentEnrollmentForSemester({
+      await reconcileStudentCohort({
         studentId: updatedStudent.id,
-        semester: updatedStudent.semester,
-        department: updatedStudent.department
+        before: user.student,
+        after: updatedStudent
       }, tx)
     })
   }
@@ -1648,6 +1654,9 @@ const toggleUserStatus = async (context, result = createServiceResponder()) => {
         }
       },
       coordinator: {
+        select: { department: true }
+      },
+      gatekeeper: {
         select: { department: true }
       }
     }
@@ -1857,7 +1866,8 @@ const bulkAssignStudentSection = async (context, result = createServiceResponder
           id: true,
           department: true,
           semester: true,
-          section: true
+          section: true,
+          isGraduated: true
         }
       }
     }
@@ -1895,10 +1905,10 @@ const bulkAssignStudentSection = async (context, result = createServiceResponder
         }
       })
 
-      await syncStudentEnrollmentForSemester({
+      await reconcileStudentCohort({
         studentId: updatedStudent.id,
-        semester: updatedStudent.semester,
-        department: updatedStudent.department
+        before: targetUser.student,
+        after: { ...updatedStudent, isGraduated: false }
       }, tx)
 
       updates.push(updatedStudent)
@@ -2029,10 +2039,10 @@ const promoteStudentSemester = async (context, result = createServiceResponder()
       }
     })
 
-    await syncStudentEnrollmentForSemester({
+    await reconcileStudentCohort({
       studentId: promoted.id,
-      semester: promoted.semester,
-      department: promoted.department
+      before: null,
+      after: promoted
     }, tx)
     return promoted
   })

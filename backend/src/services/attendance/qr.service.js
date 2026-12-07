@@ -20,6 +20,21 @@ const {
   recordAuditLog
 } = require('./shared.service')
 
+const GRADUATED_MESSAGE = 'Graduated students cannot record new attendance.'
+
+/**
+ * Whether the student has graduated, read from the database when the profile
+ * at hand does not say. Their enrollments stay as a record, so enrollment
+ * alone does not keep them from new attendance.
+ * @param {{ id: string, isGraduated?: boolean | null }} student
+ */
+const hasGraduated = async (student) => {
+  if (typeof student.isGraduated === 'boolean') return student.isGraduated
+  if (!prisma.student?.findUnique) return false
+  const current = await prisma.student.findUnique({ where: { id: student.id }, select: { isGraduated: true } })
+  return Boolean(current?.isGraduated)
+}
+
 /** @param {{studentId: string, qrData?: string}} options */
 const getStudentIdQrReplayKey = ({ studentId, qrData }) => {
   if (!studentId || typeof qrData !== 'string' || !qrData.trim()) {
@@ -87,11 +102,16 @@ const generateQR = async (context, result = createServiceResponder()) => {
   const instructorId = access.instructor?.id || access.subject.instructorId
   if (!instructorId) return result.withStatus(400, { message: 'Assign an instructor to this subject before managing attendance' })
 
+  // The signed date is the campus day the attendance is for, chosen here, so
+  // a scan of yesterday's code, or one made after campus midnight, is recorded
+  // on that day rather than on the day of scanning.
+  const attendanceDay = getDayRange(date || new Date())
+  if (!attendanceDay) return result.withStatus(400, { message: 'Please provide a valid attendance date.' })
   const expiresAt = new Date(Date.now() + (qrValidityMinutes * 60 * 1000)).toISOString()
   const qrData = createSignedQrPayload({
     subjectId,
     instructorId,
-    date: new Date().toISOString(),
+    date: attendanceDay.start.toISOString(),
     expiresAt
   })
 
@@ -123,6 +143,7 @@ const markAttendanceQR = async (context, result = createServiceResponder()) => {
   const expiresAt = new Date(parsedQR.expiresAt)
   const now = new Date()
   if (now > expiresAt) return result.withStatus(400, { message: 'QR code has expired' })
+  if (await hasGraduated(student)) return result.withStatus(403, { message: GRADUATED_MESSAGE })
 
   const qrHash = crypto.createHash('sha256').update(qrData).digest('hex')
   const qrReplayKey = `qr-used:${student.id}:${qrHash}`
@@ -150,8 +171,9 @@ const markAttendanceQR = async (context, result = createServiceResponder()) => {
   })
   if (!enrollment) return result.withStatus(403, { message: 'You are not eligible to mark attendance for this subject' })
 
-  const todayRange = getDayRange()
-  if (!todayRange) throw new Error("Invalid attendance date")
+  // The day the code was issued for (signed), not the day of scanning.
+  const todayRange = getDayRange(parsedQR.date ? new Date(parsedQR.date) : new Date())
+  if (!todayRange) return result.withStatus(400, { message: 'Invalid QR code' })
   const existingAttendance = await prisma.attendance.findUnique({
     where: {
       studentId_subjectId_date: {
@@ -221,6 +243,7 @@ const markDailyAttendanceQR = async (context, result = createServiceResponder())
 
   const now = new Date()
   if (new Date(parsedQR.expiresAt) <= now) return result.withStatus(400, { message: 'This gate QR has already rotated. Please scan the latest QR.' })
+  if (await hasGraduated(student)) return result.withStatus(403, { message: GRADUATED_MESSAGE })
 
   const gateDay = await getDailyGateWindows(now)
   if (gateDay.holiday) return result.withStatus(400, { message: `Today is marked as a holiday: ${gateDay.holiday.title}` })
@@ -384,12 +407,19 @@ const generateDailyAttendanceQR = async (context, result = createServiceResponde
 const scanStudentIdAttendance = async (context, result = createServiceResponder()) => {
     const { qrData, rollNumber, subjectId, attendanceDate } = context.body
   const { role } = context.user
+  // At the gate, attendance comes only from the signed student ID card, which
+  // is what proves the student is there and what the replay guard keys on.
+  // A typed roll number proves neither.
+  if (role === 'GATEKEEPER' && (rollNumber || !qrData)) {
+    return result.withStatus(400, { message: "Scan the student's ID card. Roll numbers cannot be used at the gate." })
+  }
   const scanned = rollNumber
     ? await getStudentByRollNumber(rollNumber)
     : await getStudentByIdCardQr(qrData)
   if (scanned.error) return result.withStatus(scanned.error.status, { message: scanned.error.message })
   const { student } = scanned
   const parsedQr = "parsedQr" in scanned ? scanned.parsedQr : undefined
+  if (await hasGraduated(student)) return result.withStatus(403, { message: GRADUATED_MESSAGE })
 
   if (role === 'GATEKEEPER') {
     const eligibility = await getEligibleGateAttendanceForStudent(student, new Date())

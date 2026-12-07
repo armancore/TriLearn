@@ -178,6 +178,13 @@ const getOverlapFilter = ({ dayOfWeek, startTime, endTime, section, room, depart
     { startTime: { gte: startTime }, endTime: { lte: endTime } }
   ]
 
+  // Entries of the same combined class share a room and an instructor by
+  // design, so they are not conflicts. "Not in this group" must include
+  // ordinary classes, whose group is NULL: `<>` alone never matches NULL.
+  const outsideCombinedGroup = combinedGroupId
+    ? [{ OR: [{ combinedGroupId: null }, { combinedGroupId: { not: combinedGroupId } }] }]
+    : []
+
   return {
     dayOfWeek,
     id: excludeId ? { not: excludeId } : undefined,
@@ -185,8 +192,7 @@ const getOverlapFilter = ({ dayOfWeek, startTime, endTime, section, room, depart
       room
         ? {
             room,
-            combinedGroupId: combinedGroupId ? { not: combinedGroupId } : undefined,
-            OR: overlapConditions
+            AND: [{ OR: overlapConditions }, ...outsideCombinedGroup]
           }
         : null,
       // A class with no section is for every section, so it clashes with any
@@ -201,8 +207,7 @@ const getOverlapFilter = ({ dayOfWeek, startTime, endTime, section, room, depart
       },
       {
         instructorId,
-        combinedGroupId: combinedGroupId ? { not: combinedGroupId } : undefined,
-        OR: overlapConditions
+        AND: [{ OR: overlapConditions }, ...outsideCombinedGroup]
       }
     ].filter(entry => entry !== null)
   }

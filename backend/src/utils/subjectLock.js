@@ -14,4 +14,23 @@ const lockSubjectAuthority = async (tx, subjectId) => {
   return rows[0] || null
 }
 
-module.exports = { lockSubjectAuthority }
+/**
+ * Whether the actor may still change the subject's records, read under the
+ * share lock: an instructor must still teach it, a coordinator must still have
+ * its department. Call inside the transaction that writes, so a handover that
+ * commits first is seen and one that comes later waits.
+ * @param {any} tx
+ * @param {any} context
+ * @param {string} subjectId
+ */
+const stillManagesSubject = async (tx, context, subjectId) => {
+  const subject = await lockSubjectAuthority(tx, subjectId)
+  if (!subject) return false
+  const role = context?.user?.role
+  if (role === 'ADMIN') return true
+  if (role === 'INSTRUCTOR') return Boolean(context.instructor?.id) && subject.instructorId === context.instructor.id
+  if (role === 'COORDINATOR') return Boolean(context.coordinator?.department) && subject.department === context.coordinator.department
+  return false
+}
+
+module.exports = { lockSubjectAuthority, stillManagesSubject }

@@ -139,3 +139,27 @@ test('a failed day stays unsettled and is retried on the next run', async () => 
     else process.env.ATTENDANCE_TIMEZONE = previousTimezone
   }
 })
+
+test('a restarted process resumes from the saved absence checkpoint', async () => {
+  const previousTimezone = process.env.ATTENDANCE_TIMEZONE
+  process.env.ATTENDANCE_TIMEZONE = 'Asia/Kathmandu'
+  try {
+    const { runClosedRoutineAbsenceSync, references } = loadAbsenceCatchUp()
+    const saved = []
+    // A new process: nothing in memory, but 3 December was saved as settled.
+    const state = {
+      settledThrough: null,
+      load: async () => new Date('2026-12-02T18:15:00.000Z'),
+      save: async (day) => { saved.push(day.toISOString()) }
+    }
+
+    await runClosedRoutineAbsenceSync(state, new Date('2026-12-06T04:00:00.000Z'))
+
+    // 4 and 5 December are settled, not just yesterday.
+    assert.equal(references.length, 3)
+    assert.deepEqual(saved, ['2026-12-03T18:15:00.000Z', '2026-12-04T18:15:00.000Z'])
+  } finally {
+    if (previousTimezone === undefined) delete process.env.ATTENDANCE_TIMEZONE
+    else process.env.ATTENDANCE_TIMEZONE = previousTimezone
+  }
+})

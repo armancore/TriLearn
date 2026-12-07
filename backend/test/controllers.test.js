@@ -148,7 +148,7 @@ const authControllerMocks = (overrides = {}) => ({
   },
   '../jobs/notificationQueue': {
     PASSWORD_RESET_EMAIL_JOB: 'password-reset-email',
-    notificationQueue: {
+    authEmailQueue: {
       add: async () => null
     }
   },
@@ -652,7 +652,7 @@ test('forgotPassword returns the same generic response when account exists and q
     },
     '../jobs/notificationQueue': {
       PASSWORD_RESET_EMAIL_JOB: 'password-reset-email',
-      notificationQueue: {
+      authEmailQueue: {
         add: async (...args) => {
           queueCalls.push(args)
           return { id: 'job-1' }
@@ -711,7 +711,7 @@ test('forgotPassword falls back to awaited send when notification queue is unava
     },
     '../jobs/notificationQueue': {
       PASSWORD_RESET_EMAIL_JOB: 'password-reset-email',
-      notificationQueue: {
+      authEmailQueue: {
         add: async () => null
       }
     }
@@ -2187,7 +2187,8 @@ test('getAdminStats returns fresh server-side aggregate counts', async () => {
     },
     '../utils/enrollment': {
       enrollStudentInMatchingSubjects: async () => {},
-      syncStudentEnrollmentForSemester: async () => {}
+      syncStudentEnrollmentForSemester: async () => {},
+      reconcileStudentCohort: async () => {}
     },
     '../utils/logger': {
       error: () => {}
@@ -2278,7 +2279,8 @@ test('updateUser does not wipe coordinator department when no department is prov
     },
     '../utils/enrollment': {
       enrollStudentInMatchingSubjects: async () => {},
-      syncStudentEnrollmentForSemester: async () => {}
+      syncStudentEnrollmentForSemester: async () => {},
+      reconcileStudentCohort: async () => {}
     },
     '../utils/logger': {
       error: () => {}
@@ -2353,7 +2355,8 @@ test('updateUser does not wipe student department when no department is provided
     },
     '../utils/enrollment': {
       enrollStudentInMatchingSubjects: async () => {},
-      syncStudentEnrollmentForSemester: async () => {}
+      syncStudentEnrollmentForSemester: async () => {},
+      reconcileStudentCohort: async () => {}
     },
     '../utils/logger': {
       error: () => {}
@@ -2436,7 +2439,8 @@ test('updateUser skips base user update when only student details are provided',
     },
     '../utils/enrollment': {
       enrollStudentInMatchingSubjects: async () => {},
-      syncStudentEnrollmentForSemester: async () => {}
+      syncStudentEnrollmentForSemester: async () => {},
+      reconcileStudentCohort: async () => {}
     },
     '../utils/logger': {
       error: () => {}
@@ -2526,7 +2530,8 @@ test('updateUser assigns an existing instructor to multiple departments', async 
     },
     '../utils/enrollment': {
       enrollStudentInMatchingSubjects: async () => {},
-      syncStudentEnrollmentForSemester: async () => {}
+      syncStudentEnrollmentForSemester: async () => {},
+      reconcileStudentCohort: async () => {}
     },
     '../utils/logger': {
       error: () => {}
@@ -2602,8 +2607,8 @@ test('promoteStudentSemester increments the student semester and syncs enrollmen
     },
     '../utils/enrollment': {
       enrollStudentInMatchingSubjects: async () => {},
-      syncStudentEnrollmentForSemester: async (payload) => {
-        enrollmentSyncCalls.push(payload)
+      reconcileStudentCohort: async ({ studentId, after }) => {
+        enrollmentSyncCalls.push({ studentId, semester: after.semester, department: after.department })
       }
     },
     '../utils/logger': {
@@ -3476,7 +3481,8 @@ test('soft-deleted user cannot refresh with the prior session token', async () =
     },
     '../utils/enrollment': {
       enrollStudentInMatchingSubjects: async () => {},
-      syncStudentEnrollmentForSemester: async () => {}
+      syncStudentEnrollmentForSemester: async () => {},
+      reconcileStudentCohort: async () => {}
     },
     '../utils/logger': {
       info: () => {},
@@ -6020,14 +6026,17 @@ test('getMarksReview counts published results across every page, not just the cu
 
 test('updateMarks refuses a score above the stored total', async () => {
   const updates = []
-  const { updateMarks } = loadWithMocks(resolveFromTest('src', 'controllers', 'marks.controller.js'), {
-    '../utils/prisma': {
-      mark: {
-        findUnique: async () => ({ id: 'mark-1', subjectId: 'subject-1', totalMarks: 100 }),
-        update: async (payload) => { updates.push(payload); return { id: 'mark-1', ...payload.data, totalMarks: 100 } }
-      },
-      subject: { findUnique: async () => ({ id: 'subject-1', department: 'BCA', instructor: null }) }
+  const marksPrisma = {
+    mark: {
+      findUnique: async () => ({ id: 'mark-1', subjectId: 'subject-1', totalMarks: 100 }),
+      update: async (payload) => { updates.push(payload); return { id: 'mark-1', ...payload.data, totalMarks: 100 } }
     },
+    subject: { findUnique: async () => ({ id: 'subject-1', department: 'BCA', instructor: null }) },
+    $queryRaw: async () => [{ instructorId: null, department: 'BCA' }]
+  }
+  marksPrisma.$transaction = async (work) => work(marksPrisma)
+  const { updateMarks } = loadWithMocks(resolveFromTest('src', 'controllers', 'marks.controller.js'), {
+    '../utils/prisma': marksPrisma,
     '../utils/audit': { recordAuditLog: async () => {} },
     '../utils/notifications': { createNotifications: async () => {} },
     pdfkit: class MockPdfDocument {}
@@ -6182,8 +6191,29 @@ test('createRoutine allows combined classes sharing the same room and combinedGr
   await createRoutine(req, res)
 
   assert.equal(res.statusCode, 201)
-  assert.equal(findFirstCalls[0].where.OR[0].combinedGroupId.not, '123e4567-e89b-12d3-a456-426614174000')
+  // Only the same group is let through: ordinary classes (NULL group) and other
+  // groups still clash on the room and on the instructor.
+  const outsideGroup = { OR: [{ combinedGroupId: null }, { combinedGroupId: { not: '123e4567-e89b-12d3-a456-426614174000' } }] }
+  const roomBranch = findFirstCalls[0].where.OR.find((/** @type {any} */ branch) => branch.room)
+  const instructorBranch = findFirstCalls[0].where.OR.find((/** @type {any} */ branch) => branch.instructorId)
+  assert.deepEqual(roomBranch.AND[1], outsideGroup)
+  assert.deepEqual(instructorBranch.AND[1], outsideGroup)
   assert.equal(createCalls[0].data.combinedGroupId, '123e4567-e89b-12d3-a456-426614174000')
+})
+
+test('getOverlapFilter lets an ordinary class clash with a combined class', () => {
+  const { getOverlapFilter } = loadWithMocks(resolveFromTest('src', 'services', 'routine.service.js'), {
+    '../utils/prisma': {}
+  })
+  const filter = getOverlapFilter({
+    dayOfWeek: 'SUNDAY', startTime: '10:00', endTime: '11:00', semester: 3, department: 'BCA',
+    room: 'Room 101', instructorId: 'instructor-1', combinedGroupId: null
+  })
+  // No group filter at all: every overlapping class in the room or of the
+  // instructor counts, combined or not.
+  for (const branch of filter.OR) {
+    assert.equal(JSON.stringify(branch).includes('combinedGroupId'), false)
+  }
 })
 
 test('createRoutine stores workshop class type with laptop note', async () => {
@@ -6742,7 +6772,8 @@ test('updateUser sanitizes plain-text profile fields before persisting', async (
     },
     '../utils/enrollment': {
       enrollStudentInMatchingSubjects: async () => {},
-      syncStudentEnrollmentForSemester: async () => {}
+      syncStudentEnrollmentForSemester: async () => {},
+      reconcileStudentCohort: async () => {}
     },
     '../utils/logger': {
       error: () => {}
@@ -6887,7 +6918,8 @@ test('controller adapter handles non-Error integration failures without exposing
 
 const loadUpdateUserWith = (prismaOverrides) => loadWithMocks(resolveFromTest('src', 'controllers', 'admin.controller.js'), {
   '../utils/prisma': prismaOverrides,
-  '../utils/enrollment': { enrollStudentInMatchingSubjects: async () => {}, syncStudentEnrollmentForSemester: async () => {} },
+  '../utils/enrollment': { enrollStudentInMatchingSubjects: async () => {}, syncStudentEnrollmentForSemester: async () => {},
+      reconcileStudentCohort: async () => {} },
   '../utils/logger': { error: () => {} },
   '../services/department.service': { ensureDepartmentExists: async () => true },
   '../utils/audit': { recordAuditLog: async () => {} },
@@ -6941,4 +6973,43 @@ test('updateUser refuses contact edits on an out-of-department instructor before
 
   assert.equal(res.statusCode, 403)
   assert.deepEqual(writes, [])
+})
+
+test('a coordinator passes the department check when suspending their own gatekeeper', async () => {
+  const { toggleUserStatus } = loadWithMocks(resolveFromTest('src', 'controllers', 'admin.controller.js'), {
+    '../utils/prisma': {
+      user: {
+        // The gatekeeper's department is only there when the query asks for it.
+        findFirst: async ({ select } = {}) => ({
+          id: 'gate-1',
+          role: 'GATEKEEPER',
+          isActive: true,
+          email: 'gate@example.com',
+          student: null,
+          instructor: null,
+          coordinator: null,
+          ...(select?.gatekeeper ? { gatekeeper: { department: 'BCA' } } : {})
+        }),
+        // Another request changed the status first: reaching this proves the
+        // scope check let the coordinator through.
+        updateMany: async () => ({ count: 0 })
+      }
+    },
+    bcryptjs: { hash: async () => 'hashed' },
+    '../utils/enrollment': { enrollStudentInMatchingSubjects: async () => {} },
+    '../utils/logger': { error: () => {} },
+    '../services/department.service': { ensureDepartmentExists: async () => true },
+    '../utils/audit': { recordAuditLog: async () => {} },
+    '../utils/mailer': { sendMail: async () => {} },
+    '../utils/emailTemplates': { welcomeTemplate: () => ({ subject: 'Welcome', html: '', text: '' }) }
+  })
+  const res = createResponse()
+
+  await toggleUserStatus({
+    params: { id: 'gate-1' },
+    user: { id: 'coordinator-1', role: 'COORDINATOR' },
+    coordinator: { department: 'BCA', departments: ['BCA'] }
+  }, res)
+
+  assert.equal(res.statusCode, 409)
 })

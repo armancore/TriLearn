@@ -5,47 +5,33 @@ const { hashQrPayload } = require('./qr-payload.helpers')
 /** @param {{student: {id: string}, routines: (import('@prisma/client').Routine & {subject: {name: string, code: string}})[], attendanceDate: {start: Date, end: Date}, qrData: string, actorRole: import('@prisma/client').Role, actorId: string}} options */
 const upsertPresentAttendanceForRoutines = async ({ student, routines, attendanceDate, qrData, actorRole, actorId }) => {
   const qrCodeHash = hashQrPayload(qrData)
-  const existingAttendance = await prisma.attendance.findMany({
-    where: {
+  // One insert that skips any class already recorded for the day. A row staff
+  // entered (ABSENT, LATE) is never overwritten, even one committed between a
+  // read and this write, and only the rows actually inserted are reported.
+  const seenSubjects = new Set()
+  const candidates = routines.filter((routine) => {
+    if (seenSubjects.has(routine.subjectId)) return false
+    seenSubjects.add(routine.subjectId)
+    return true
+  })
+  const records = await prisma.attendance.createManyAndReturn({
+    data: candidates.map((routine) => ({
       studentId: student.id,
-      subjectId: { in: routines.map((routine) => routine.subjectId) },
-      date: { gte: attendanceDate.start, lt: attendanceDate.end }
-    }
+      subjectId: routine.subjectId,
+      instructorId: routine.instructorId,
+      status: 'PRESENT',
+      qrCode: qrCodeHash,
+      date: attendanceDate.start
+    })),
+    skipDuplicates: true
   })
 
-  const existingMap = new Map(existingAttendance.map((record) => [record.subjectId, record]))
-  const routinesToMark = routines.filter((/** @type {{ subjectId: string; }} */ routine) => !existingMap.has(routine.subjectId))
-
-  if (!routinesToMark.length) {
+  if (!records.length) {
     return { error: { status: 400, message: 'Attendance has already been recorded for the applicable class entries.' } }
   }
 
-  const records = await prisma.$transaction(
-    routinesToMark.map((routine) => (
-      prisma.attendance.upsert({
-        where: {
-          studentId_subjectId_date: {
-            studentId: student.id,
-            subjectId: routine.subjectId,
-            date: attendanceDate.start
-          }
-        },
-        update: {
-          instructorId: routine.instructorId,
-          status: 'PRESENT',
-          qrCode: qrCodeHash
-        },
-        create: {
-          studentId: student.id,
-          subjectId: routine.subjectId,
-          instructorId: routine.instructorId,
-          status: 'PRESENT',
-          qrCode: qrCodeHash,
-          date: attendanceDate.start
-        }
-      })
-    ))
-  )
+  const insertedSubjects = new Set(records.map((record) => record.subjectId))
+  const routinesToMark = candidates.filter((routine) => insertedSubjects.has(routine.subjectId))
 
   await recordAuditLog({
     actorId,

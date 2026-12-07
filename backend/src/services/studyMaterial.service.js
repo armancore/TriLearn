@@ -4,6 +4,7 @@ const { getPagination } = require('../utils/pagination')
 const { buildUploadedFileUrl } = require('../utils/fileStorage')
 const { attachUploadedFileToEntity } = require('../utils/uploadRecords')
 const { sanitizePlainText } = require('../utils/sanitize')
+const { stillManagesSubject } = require('../utils/subjectLock')
 
 const resolveMaterialManager = async (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, /** @type {string} */ subjectId) => {
   const { user, instructor } = context
@@ -223,7 +224,16 @@ const deleteMaterial = async (context, result = createServiceResponder()) => {
     }
   }
 
-  await prisma.studyMaterial.delete({ where: { id } })
+  // Rechecked under the subject lock, so a reassignment that commits after
+  // the check above cannot let the former instructor delete the material.
+  const deleted = await prisma.$transaction(async (tx) => {
+    if (!await stillManagesSubject(tx, context, material.subjectId)) return false
+    await tx.studyMaterial.delete({ where: { id } })
+    return true
+  })
+  if (!deleted) {
+    return result.withStatus(403, { message: 'You can no longer manage materials for this subject' })
+  }
 
   result.ok({ message: 'Material deleted successfully!' })
 }

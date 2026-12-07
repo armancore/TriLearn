@@ -23,10 +23,13 @@ const findEndOfCentralDirectory = (/** @type {Buffer} */ buffer) => {
  * materializes it. Entries are actually inflated with a hard output cap, so a
  * compression bomb is rejected even if its headers under-report sizes.
  *
+ * `inspectEntry`, when given, sees each entry's name and inflated bytes as
+ * they are checked, so a caller can look inside without inflating twice.
+ *
  * @param {Buffer} buffer
- * @param {{maxEntries?: number, maxTotalUncompressedBytes?: number}} [limits]
+ * @param {{maxEntries?: number, maxTotalUncompressedBytes?: number, inspectEntry?: (name: string, data: Buffer) => void}} [limits]
  */
-const assertZipWithinLimits = (buffer, { maxEntries = 500, maxTotalUncompressedBytes = 50 * 1024 * 1024 } = {}) => {
+const assertZipWithinLimits = (buffer, { maxEntries = 500, maxTotalUncompressedBytes = 50 * 1024 * 1024, inspectEntry } = {}) => {
   if (!Buffer.isBuffer(buffer) || buffer.length < EOCD_MIN_SIZE) {
     throw createLimitError('The uploaded workbook is not a valid ZIP archive')
   }
@@ -85,12 +88,13 @@ const assertZipWithinLimits = (buffer, { maxEntries = 500, maxTotalUncompressedB
       buffer.readUInt16LE(localHeaderOffset + 28)
     const data = buffer.subarray(dataStart, dataStart + compressedSize)
 
-    let uncompressedLength
+    /** @type {Buffer} */
+    let inflated
     if (method === 0) {
-      uncompressedLength = data.length
+      inflated = data
     } else if (method === 8) {
       try {
-        uncompressedLength = zlib.inflateRawSync(data, { maxOutputLength: Math.max(1, remainingBytes) }).length
+        inflated = zlib.inflateRawSync(data, { maxOutputLength: Math.max(1, remainingBytes) })
       } catch (error) {
         if (error instanceof RangeError || /** @type {NodeJS.ErrnoException} */ (error).code === 'ERR_BUFFER_TOO_LARGE') {
           throw createLimitError('The uploaded workbook is too large once decompressed')
@@ -101,10 +105,11 @@ const assertZipWithinLimits = (buffer, { maxEntries = 500, maxTotalUncompressedB
       throw createLimitError('The uploaded workbook uses an unsupported compression method')
     }
 
-    remainingBytes -= uncompressedLength
+    remainingBytes -= inflated.length
     if (remainingBytes < 0) {
       throw createLimitError('The uploaded workbook is too large once decompressed')
     }
+    inspectEntry?.(buffer.toString('utf8', cursor + 46, cursor + 46 + nameLength), inflated)
 
     cursor += 46 + nameLength + extraLength + commentLength
   }

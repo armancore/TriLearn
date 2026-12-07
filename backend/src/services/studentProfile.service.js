@@ -2,6 +2,7 @@ const { createServiceResponder } = require('../utils/serviceResult')
 const prisma = require('../utils/prisma')
 const { recordAuditLog } = require('../utils/audit')
 const { departmentsMatch } = require('../utils/departments')
+const { getAttendanceRate } = require('./attendance/subject.helpers')
 const coordinatorCanViewStudent = (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, /** @type {{department: string | null}} */ student) => departmentsMatch(context.coordinator?.department, student.department)
 
 const roundTo = (/** @type {number} */ value, /** @type {number} */ decimals) => {
@@ -39,9 +40,7 @@ const buildAttendanceSummary = (/** @type {(import('@prisma/client').Attendance 
 
   return Array.from(bySubject.values()).map((subjectAttendance) => ({
     ...subjectAttendance,
-    percentage: subjectAttendance.total > 0
-      ? Math.round((subjectAttendance.present / subjectAttendance.total) * 100)
-      : 0
+    percentage: Math.round(getAttendanceRate(subjectAttendance))
   }))
 }
 

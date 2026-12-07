@@ -1560,49 +1560,43 @@ test('importStudents sanitizes spreadsheet row values before reporting validatio
         add: async () => null
       }
     },
-    exceljs: {
-      Workbook: class MockWorkbook {
-        constructor() {
-          this.worksheets = [{
-            rowCount: 2,
-            getRow: (rowNumber) => {
-              if (rowNumber === 1) {
-                return {
-                  cellCount: 6,
-                  getCell: (index) => ({
-                    text: ['Name', 'Email', 'Student ID', 'Department', 'Semester', 'Section'][index - 1]
-                  })
-                }
-              }
-
-              return {
-                getCell: (index) => ({
-                  text: [
-                    '<img src=x onerror=1>=A',
-                    'student@example.com',
-                    'stu-001',
-                    'BCA',
-                    '99',
-                    '<b>A</b>'
-                  ][index - 1]
-                })
-              }
+    '../utils/boundedSheet': {
+      isSheetLimitError: () => false,
+      readBoundedFirstSheet: async () => ({
+        rowCount: 2,
+        getRow: (rowNumber) => {
+          if (rowNumber === 1) {
+            return {
+              cellCount: 6,
+              getCell: (index) => ({
+                text: ['Name', 'Email', 'Student ID', 'Department', 'Semester', 'Section'][index - 1]
+              })
             }
-          }]
-          this.csv = {
-            readFile: async () => {}
           }
-          this.xlsx = {
-            readFile: async () => {}
+
+          return {
+            getCell: (index) => ({
+              text: [
+                '<img src=x onerror=1>=A',
+                'student@example.com',
+                'stu-001',
+                'BCA',
+                '99',
+                '<b>A</b>'
+              ][index - 1]
+            })
           }
         }
-      }
+      })
     }
   })
 
+  // The sheet itself comes from the mock above; the file only has to exist.
+  const csvPath = path.join(require('node:os').tmpdir(), `students-${Date.now()}.csv`)
+  await require('node:fs').promises.writeFile(csvPath, 'Name')
   const req = {
     file: {
-      path: 'students.csv',
+      path: csvPath,
       originalname: 'students.csv'
     },
     user: { id: 'admin-1', role: 'ADMIN' }
@@ -1615,6 +1609,7 @@ test('importStudents sanitizes spreadsheet row values before reporting validatio
   assert.equal(res.body.summary.failed, 1)
   assert.equal(res.body.failures[0].name, "'=A")
   assert.equal(res.body.failures[0].message, 'Semester must be a number between 1 and 8')
+  await require('node:fs').promises.rm(csvPath, { force: true })
 })
 
 test('uploadImage rejects files with image-looking filenames when the MIME type is not an image', async () => {

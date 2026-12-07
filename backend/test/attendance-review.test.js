@@ -1,0 +1,153 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const path = require('node:path')
+const { createRequire } = require('node:module')
+
+const src = (...parts) => path.resolve(__dirname, '..', 'src', ...parts)
+
+const loadWithMocks = (targetPath, mocks) => {
+  const modulePath = path.resolve(targetPath)
+  const localRequire = createRequire(modulePath)
+  const touched = []
+  for (const [request, exports] of Object.entries(mocks)) {
+    const resolved = localRequire.resolve(request)
+    touched.push({ resolved, previous: require.cache[resolved] })
+    require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports }
+  }
+  delete require.cache[modulePath]
+  try {
+    return require(modulePath)
+  } finally {
+    delete require.cache[modulePath]
+    for (const { resolved, previous } of touched) {
+      if (previous) require.cache[resolved] = previous
+      else delete require.cache[resolved]
+    }
+  }
+}
+
+const createResponder = () => {
+  const responder = {
+    result: null,
+    withStatus: (statusCode, body) => { responder.result = { statusCode, body }; return responder.result },
+    ok: (body) => { responder.result = { statusCode: 200, body }; return responder.result }
+  }
+  return responder
+}
+
+const { getDayRange } = require('../src/services/attendance/time.helpers')
+
+const loadQrService = (overrides = {}) => {
+  const signed = []
+  const shared = {
+    QR_VALIDITY_MINUTES: 15,
+    prisma: {},
+    getDayRange,
+    getOwnedSubject: async () => ({ subject: { id: 'subject-1', instructorId: 'instructor-1', name: 'Maths' }, instructor: { id: 'instructor-1' } }),
+    createSignedQrPayload: (payload) => { signed.push(payload); return JSON.stringify(payload) },
+    parseQrPayload: (value) => { try { return JSON.parse(value) } catch { return null } },
+    hashQrPayload: () => 'hash',
+    getDailyGateWindows: async () => ({ holiday: null, active: [] }),
+    normalizeSemesterList: (values) => values,
+    getEligibleGateAttendanceForStudent: async () => ({ error: { status: 400, message: 'not reached' } }),
+    upsertPresentAttendanceForRoutines: async () => ({ error: { status: 400, message: 'not reached' } }),
+    getStudentByIdCardQr: async () => ({ student: { id: 'student-1', isGraduated: false, user: { name: 'Asha' } }, parsedQr: {} }),
+    getStudentByRollNumber: async () => ({ student: { id: 'student-1', isGraduated: false, user: { name: 'Asha' } } }),
+    recordAuditLog: async () => {},
+    ...overrides
+  }
+  const service = loadWithMocks(src('services', 'attendance', 'qr.service.js'), {
+    './shared.service': shared,
+    qrcode: { toDataURL: async () => 'data:image/png;base64,' },
+    '../../utils/redis': { getReadyRedisClient: async () => ({ set: async () => 'OK' }) }
+  })
+  return { ...service, signed, shared }
+}
+
+test('a gatekeeper cannot record attendance from a typed roll number', async () => {
+  const { scanStudentIdAttendance } = loadQrService()
+  const responder = createResponder()
+
+  await scanStudentIdAttendance({ user: { id: 'gate', role: 'GATEKEEPER' }, body: { rollNumber: 'CS-001' } }, responder)
+
+  assert.equal(responder.result.statusCode, 400)
+  assert.match(responder.result.body.message, /ID card/)
+})
+
+test('a graduate cannot record new attendance from their ID card', async () => {
+  const { scanStudentIdAttendance } = loadQrService({
+    getStudentByIdCardQr: async () => ({ student: { id: 'student-1', isGraduated: true, user: { name: 'Asha' } }, parsedQr: {} })
+  })
+  const responder = createResponder()
+
+  await scanStudentIdAttendance({ user: { id: 'gate', role: 'GATEKEEPER' }, body: { qrData: '{"card":1}' } }, responder)
+
+  assert.equal(responder.result.statusCode, 403)
+})
+
+test('a subject QR made for yesterday records attendance on yesterday', async () => {
+  const created = []
+  const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000)
+  const yesterdayKey = new Intl.DateTimeFormat('en-CA', { timeZone: process.env.ATTENDANCE_TIMEZONE || 'Asia/Kathmandu' }).format(yesterday)
+  const prisma = {
+    subject: { findUnique: async () => ({ id: 'subject-1' }) },
+    subjectEnrollment: { findUnique: async () => ({ id: 'enrollment' }) },
+    attendance: {
+      findUnique: async () => null,
+      create: async ({ data }) => { created.push(data); return { id: 'a-1', ...data, subject: { name: 'Maths' }, student: { user: { name: 'Asha' } } } }
+    }
+  }
+  const { generateQR, markAttendanceQR, signed } = loadQrService({ prisma })
+
+  await generateQR({ user: { id: 'i', role: 'INSTRUCTOR' }, body: { subjectId: 'subject-1', date: yesterdayKey } }, createResponder())
+  assert.equal(signed[0].date, getDayRange(yesterdayKey).start.toISOString())
+
+  const responder = createResponder()
+  await markAttendanceQR({
+    user: { id: 'u', role: 'STUDENT' },
+    student: { id: 'student-1', isGraduated: false },
+    body: { qrData: JSON.stringify(signed[0]) }
+  }, responder)
+
+  assert.equal(responder.result.statusCode, 201)
+  assert.equal(created[0].date.toISOString(), getDayRange(yesterdayKey).start.toISOString())
+})
+
+test('a gate scan never overwrites attendance staff already recorded', async () => {
+  const inserts = []
+  const { upsertPresentAttendanceForRoutines } = loadWithMocks(src('services', 'attendance', 'attendance-write.service.js'), {
+    '../../utils/prisma': {
+      attendance: {
+        // The database keeps the staff-entered row for maths and inserts physics only.
+        createManyAndReturn: async ({ data, skipDuplicates }) => {
+          inserts.push({ data, skipDuplicates })
+          return data.filter((row) => row.subjectId === 'physics').map((row) => ({ id: 'new', ...row }))
+        },
+        upsert: async () => { throw new Error('must not upsert') }
+      }
+    },
+    '../../utils/audit': { recordAuditLog: async () => {} }
+  })
+  const day = getDayRange(new Date())
+
+  const outcome = await upsertPresentAttendanceForRoutines({
+    student: { id: 'student-1' },
+    routines: [
+      { subjectId: 'maths', instructorId: 'i1', subject: { name: 'Maths', code: 'M' }, startTime: '09:00', endTime: '10:00' },
+      { subjectId: 'physics', instructorId: 'i2', subject: { name: 'Physics', code: 'P' }, startTime: '10:00', endTime: '11:00' }
+    ],
+    attendanceDate: day,
+    qrData: 'card',
+    actorRole: 'GATEKEEPER',
+    actorId: 'gate'
+  })
+
+  assert.equal(inserts[0].skipDuplicates, true)
+  assert.deepEqual(outcome.markedSubjects.map((subject) => subject.id), ['physics'])
+})
+
+test('every attendance report counts a late arrival as attended', () => {
+  const { getAttendanceRate } = require('../src/services/attendance/subject.helpers')
+  assert.equal(getAttendanceRate({ present: 6, late: 2, total: 10 }), 80)
+  assert.equal(getAttendanceRate({ present: 0, late: 0, total: 0 }), 0)
+})

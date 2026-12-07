@@ -5,6 +5,24 @@ const { createRequire } = require('node:module')
 const { createServiceResponder } = require('../src/utils/serviceResult')
 
 const load = (name, prisma, extras = {}) => {
+  // Services now run roster writes in a callback transaction under the
+  // enrollment lock; mocks written for the array form get both.
+  if (prisma && typeof prisma === 'object') {
+    const arrayTransaction = prisma.$transaction
+    if (arrayTransaction) {
+      prisma.$transaction = async (work, ...rest) => {
+        const out = await arrayTransaction(work, ...rest)
+        // An array-only mock hands a callback straight back; run it.
+        return typeof work === 'function' && out === work ? work(prisma) : out
+      }
+    }
+    prisma.$executeRaw = prisma.$executeRaw || (async () => 1)
+    prisma.subjectEnrollmentExclusion = prisma.subjectEnrollmentExclusion || {
+      findMany: async () => [],
+      deleteMany: async () => ({ count: 0 }),
+      createMany: async () => ({ count: 0 })
+    }
+  }
   const file = path.resolve(__dirname, '../src/services', name + '.js')
   const localRequire = createRequire(file)
   const before = new Map(Object.entries(require.cache))
@@ -83,6 +101,7 @@ test('material create/delete and both list routes use the parent subject departm
     }
   }
   materialPrisma.$transaction = async (fn) => fn(materialPrisma)
+  materialPrisma.$queryRaw = async () => [{ department, instructorId: 'teacher' }]
   const svc = load('studyMaterial.service', materialPrisma)
   const context = { ...coordinator, body: { subjectId: 'subject', title: 'Title', description: 'Description' }, params: { id: 'material', subjectId: 'subject' } }
   assert.equal((await call(svc.createMaterial, context)).statusCode, 403)
@@ -672,7 +691,7 @@ test('forgot password answers the same when the reset email cannot be sent', asy
       user: { findUnique: async () => ({ id: 'user', name: 'Student', email: 'student@example.com' }), update: async () => ({}) }
     }, {
       '../utils/mailer': { sendMail: async () => { throw new Error('smtp down') } },
-      '../jobs/notificationQueue': { PASSWORD_RESET_EMAIL_JOB: 'password-reset-email', notificationQueue: null },
+      '../jobs/notificationQueue': { PASSWORD_RESET_EMAIL_JOB: 'password-reset-email', authEmailQueue: null },
       './auth.shared.service': { waitForMinimumDuration: async () => {} }
     })
     const known = await call(svc.forgotPassword, { body: { email: 'student@example.com' } })

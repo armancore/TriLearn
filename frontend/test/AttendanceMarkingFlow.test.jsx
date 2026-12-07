@@ -13,8 +13,9 @@ vi.mock('../src/utils/api', () => ({
   }
 }))
 
+let mockRole = 'INSTRUCTOR'
 vi.mock('../src/context/AuthContext', () => ({
-  useAuth: () => ({ user: { id: 'inst-1', role: 'INSTRUCTOR', name: 'Instructor' } })
+  useAuth: () => ({ user: { id: 'inst-1', role: mockRole, name: 'Staff' } })
 }))
 
 vi.mock('../src/layouts/InstructorLayout', () => ({
@@ -26,7 +27,7 @@ vi.mock('../src/layouts/CoordinatorLayout', () => ({
 }))
 
 vi.mock('../src/components/QrScanPanel', () => ({
-  default: () => null
+  default: ({ onSubmit }) => <button type="button" onClick={() => onSubmit('student-qr')}>Scan test card</button>
 }))
 
 vi.mock('../src/utils/logger', () => ({
@@ -70,6 +71,10 @@ const mockWorkspaceRequests = () => {
       return Promise.resolve({ data: { attendance: [], summary: { total: 2, present: 2, absent: 0, late: 0 } } })
     }
 
+    if (url === '/attendance/coordinator/department-report') {
+      return Promise.resolve({ data: { students: [], records: [], monthLabel: 'December', totalStudents: 0, department: 'BIT', semester: 1, section: '', summary: { total: 0, present: 0, absent: 0, late: 0 } } })
+    }
+
     return Promise.resolve({ data: {} })
   })
 }
@@ -83,6 +88,7 @@ const renderAttendance = () => render(
 describe('Attendance marking flow', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mockRole = 'INSTRUCTOR'
     mockWorkspaceRequests()
     postMock.mockResolvedValue({ data: { message: 'Saved' } })
   })
@@ -132,5 +138,57 @@ describe('Attendance marking flow', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save Attendance' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Unable to save attendance')
+  })
+
+  test('Save waits for the class list of a newly chosen section', async () => {
+    renderAttendance()
+    await screen.findByText('Asha Student')
+    expect(screen.getByRole('button', { name: 'Save Attendance' })).toBeEnabled()
+
+    // Section B's list never arrives: section A's list stays on screen but
+    // must not be saved as section B.
+    getMock.mockImplementation((url, config) => (
+      config?.params?.section === 'B' ? new Promise(() => {}) : Promise.resolve({ data: { subjects: [] } })
+    ))
+    fireEvent.change(screen.getByPlaceholderText('A / B / C'), { target: { value: 'B' } })
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save Attendance' })).toBeDisabled())
+    expect(postMock).not.toHaveBeenCalled()
+  })
+
+  test('a coordinator scan sends the chosen subject and date', async () => {
+    mockRole = 'COORDINATOR'
+    render(
+      <MemoryRouter initialEntries={['/coordinator/attendance']}>
+        <Attendance />
+      </MemoryRouter>
+    )
+
+    const subjectSelect = await screen.findByLabelText('Subject for ID card scans')
+    await screen.findByRole('option', { name: 'Math - MTH101' })
+    fireEvent.change(subjectSelect, { target: { value: 'sub-1' } })
+    fireEvent.change(screen.getByLabelText('Attendance Date'), { target: { value: '2026-12-06' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Scan test card' }))
+
+    await waitFor(() => {
+      expect(postMock).toHaveBeenCalledWith('/attendance/scan-student-id', {
+        qrData: 'student-qr',
+        subjectId: 'sub-1',
+        attendanceDate: '2026-12-06'
+      })
+    })
+  })
+
+  test('a coordinator scan without a subject is not sent', async () => {
+    mockRole = 'COORDINATOR'
+    render(
+      <MemoryRouter initialEntries={['/coordinator/attendance']}>
+        <Attendance />
+      </MemoryRouter>
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Scan test card' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('select a subject')
+    expect(postMock).not.toHaveBeenCalled()
   })
 })

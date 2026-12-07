@@ -30,6 +30,7 @@ const SOCKET_EVENT_RATE_LIMIT_MAX = parsePositiveInteger(process.env.SOCKET_EVEN
 const SOCKET_EVENT_RATE_LIMIT_WINDOW_MS = parsePositiveInteger(process.env.SOCKET_EVENT_RATE_LIMIT_WINDOW_MS, 10_000)
 const SOCKET_MAX_HTTP_BUFFER_SIZE = parsePositiveInteger(process.env.SOCKET_MAX_HTTP_BUFFER_SIZE, 1_000_000)
 const SOCKET_ADAPTER_RETRY_MS = parsePositiveInteger(process.env.SOCKET_ADAPTER_RETRY_MS, 15_000)
+const SOCKET_ADAPTER_CONNECT_TIMEOUT_MS = parsePositiveInteger(process.env.SOCKET_ADAPTER_CONNECT_TIMEOUT_MS, 5_000)
 
 const getRoomName = (/** @type {string} */ userId) => `user:${userId}`
 
@@ -257,8 +258,19 @@ const attachRedisAdapter = async (socketServer) => {
     logger.warn(`Warning: Socket.io Redis adapter subscriber error (${error.message})`)
   })
 
+  /** @type {NodeJS.Timeout | undefined} */
+  let deadline
   try {
-    await subClient.connect()
+    // A subscriber that never connects must not hold the attempt open: the
+    // retry would never be scheduled.
+    await Promise.race([
+      subClient.connect(),
+      new Promise((_resolve, reject) => {
+        deadline = setTimeout(() => reject(new Error(`subscriber did not connect within ${SOCKET_ADAPTER_CONNECT_TIMEOUT_MS}ms`)), SOCKET_ADAPTER_CONNECT_TIMEOUT_MS)
+        deadline.unref?.()
+      })
+    ])
+    clearTimeout(deadline)
     if (io !== socketServer) {
       // The server closed while this attempt was connecting.
       await subClient.quit().catch(() => subClient.destroy())
@@ -269,11 +281,13 @@ const attachRedisAdapter = async (socketServer) => {
     logger.info('Socket.io Redis adapter installed')
     return true
   } catch (error) {
+    clearTimeout(deadline)
     logger.warn(`Warning: Socket.io Redis adapter unavailable, falling back to in-memory adapter (${errorInfo(error).message})`)
+    // quit() waits on a connection that may never open; destroy() does not.
     try {
-      await subClient.quit()
-    } catch {
       subClient.destroy()
+    } catch {
+      // Already closed.
     }
     return false
   }
@@ -331,7 +345,9 @@ const initRealtime = async ({ server, allowedOrigins = [] }) => {
     }
   })
 
-  await installRedisAdapter(io)
+  // Installed in the background, with retries: HTTP starts listening without
+  // waiting on Redis, and this instance delivers locally until it is in.
+  void installRedisAdapter(io)
   io.on(AUTHORIZED_DELIVERY_EVENT, (userId, eventName, payload) => {
     void deliverToLocalUser(userId, eventName, payload)
   })

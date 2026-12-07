@@ -76,6 +76,17 @@ let signOutGeneration = 0
 
 export const getSignOutGeneration = () => signOutGeneration
 
+// A sign-out in another tab ends the shared cookie session even when this tab
+// holds no signed-in state yet (it is still restoring its session on load),
+// so it counts here too and a refresh already in flight is dropped.
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key === null || (event.key === AUTH_ACCOUNT_STORAGE_KEY && !event.newValue)) {
+      signOutGeneration += 1
+    }
+  })
+}
+
 /** The account last signed in by any tab of this browser ('' when none). */
 export const readStoredAccount = () => {
   if (typeof window === 'undefined') {

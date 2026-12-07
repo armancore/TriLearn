@@ -4,7 +4,8 @@ const { getPagination } = require('../utils/pagination')
 const { ensureDepartmentExists } = require('./department.service')
 const {
   enrollMatchingStudentsInSubject,
-  syncMatchingStudentsForSubject
+  syncMatchingStudentsForSubject,
+  withEnrollmentLock
 } = require('../utils/enrollment')
 
 const activeStudentEnrollmentWhere = {
@@ -192,22 +193,26 @@ const createSubject = async (context, result = createServiceResponder()) => {
     return
   }
 
-  const subject = await prisma.subject.create({
-    data: {
-      name,
-      code,
-      description,
+  // The subject and its first roster commit together, with the cohort read
+  // under the enrollment lock that transfers take.
+  const subject = await prisma.$transaction(async (tx) => {
+    const created = await tx.subject.create({
+      data: {
+        name,
+        code,
+        description,
+        semester,
+        department: normalizedDepartment,
+        instructorId
+      },
+      include: subjectListInclude
+    })
+    await enrollMatchingStudentsInSubject({
+      subjectId: created.id,
       semester,
-      department: normalizedDepartment,
-      instructorId
-    },
-    include: subjectListInclude
-  })
-
-  await enrollMatchingStudentsInSubject({
-    subjectId: subject.id,
-    semester,
-    department: normalizedDepartment
+      department: normalizedDepartment
+    }, tx)
+    return created
   })
 
   result.withStatus(201, {
@@ -373,17 +378,24 @@ const updateSubject = async (context, result = createServiceResponder()) => {
 
   // The cohort change and the roster it implies commit together: students no
   // longer in the cohort cannot keep access because reconciliation failed.
+  // Only a change of cohort rebuilds the roster; an edit to the name or
+  // description leaves staff's roster choices alone.
   const updatedSubject = await prisma.$transaction(async (tx) => {
     const saved = await tx.subject.update({
       where: { id },
       data: { name, description, semester, department: normalizedDepartment, instructorId },
       include: subjectListInclude
     })
-    await syncMatchingStudentsForSubject({
-      subjectId: saved.id,
-      semester: saved.semester,
-      department: saved.department
-    }, tx)
+    if (saved.semester !== subject.semester || (saved.department || null) !== (subject.department || null)) {
+      // A new cohort starts from a clean roster: earlier exclusions were
+      // decisions about the old one.
+      await tx.subjectEnrollmentExclusion.deleteMany({ where: { subjectId: saved.id } })
+      await syncMatchingStudentsForSubject({
+        subjectId: saved.id,
+        semester: saved.semester,
+        department: saved.department
+      }, tx)
+    }
     return saved
   })
 
@@ -667,18 +679,43 @@ const updateSubjectEnrollments = async (context, result = createServiceResponder
     return result.withStatus(400, { message: 'One or more selected students were not found in the department of this subject' })
   }
 
-  await prisma.$transaction([
-    prisma.subjectEnrollment.deleteMany({
-      where: { subjectId: id }
-    }),
-    prisma.subjectEnrollment.createMany({
-      data: uniqueStudentIds.map((studentId) => ({
-        subjectId: id,
-        studentId
-      })),
+  // The roster staff set is final for this cohort: a student left off it is
+  // recorded as excluded, so later reconciliation does not enroll them again.
+  await withEnrollmentLock(prisma, async (tx) => {
+    const selected = new Set(uniqueStudentIds)
+    const [previous, current] = await Promise.all([
+      tx.subjectEnrollment.findMany({ where: { subjectId: id }, select: { studentId: true } }),
+      tx.subject.findUnique({ where: { id }, select: { semester: true, department: true } })
+    ])
+    const cohort = current
+      ? await tx.student.findMany({
+        where: {
+          semester: current.semester,
+          isGraduated: false,
+          user: { isActive: true, deletedAt: null },
+          ...(current.department ? { department: current.department } : {})
+        },
+        select: { id: true }
+      })
+      : []
+    const excludedIds = [...new Set([
+      ...previous.map((entry) => entry.studentId),
+      ...cohort.map((student) => student.id)
+    ])].filter((studentId) => !selected.has(studentId))
+
+    await tx.subjectEnrollmentExclusion.deleteMany({ where: { subjectId: id } })
+    if (excludedIds.length > 0) {
+      await tx.subjectEnrollmentExclusion.createMany({
+        data: excludedIds.map((studentId) => ({ subjectId: id, studentId })),
+        skipDuplicates: true
+      })
+    }
+    await tx.subjectEnrollment.deleteMany({ where: { subjectId: id } })
+    await tx.subjectEnrollment.createMany({
+      data: uniqueStudentIds.map((studentId) => ({ subjectId: id, studentId })),
       skipDuplicates: true
     })
-  ])
+  })
 
   const enrollmentCount = await prisma.subjectEnrollment.count({
     where: {

@@ -6,6 +6,7 @@ const {
   formatMonthLabel
 } = require('./time.helpers')
 const {
+  getAttendanceRate,
   getOwnedSubject,
   buildAttendanceSummary,
   buildStatusSummary
@@ -160,7 +161,7 @@ const getCoordinatorDepartmentReportPayload = async ({ coordinator, month, semes
       absent: counts.ABSENT,
       late: counts.LATE,
       totalRecords: counts.total,
-      monthlyAverage: counts.total > 0 ? ((counts.PRESENT / counts.total) * 100).toFixed(1) : '0.0'
+      monthlyAverage: getAttendanceRate({ present: counts.PRESENT, late: counts.LATE, total: counts.total }).toFixed(1)
     }
   })
 

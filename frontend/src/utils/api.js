@@ -624,16 +624,31 @@ export const refreshSession = async () => {
 
   if (!refreshPromise) {
     const generationAtStart = getSignOutGeneration()
+    const accountAtStart = readStoredAccount()
     refreshPromise = runWithRefreshLock(async () => {
       try {
         const refreshConfig = await attachCsrfToken({ method: 'post' })
         const response = await refreshClient.post('/auth/refresh', undefined, refreshConfig)
-        if (getSignOutGeneration() !== generationAtStart) {
-          // Signed out while this refresh was in flight: drop its result. The
-          // server revoked the whole session family at logout.
+        const storedAccount = readStoredAccount()
+        if (
+          getSignOutGeneration() !== generationAtStart ||
+          (accountAtStart && !storedAccount)
+        ) {
+          // Signed out, here or in another tab, while this refresh was in
+          // flight: drop its result. The server revoked the whole session
+          // family at logout.
           throw Object.assign(new Error('Signed out during session refresh'), { code: 'SIGNED_OUT' })
         }
         const { user } = response.data
+        if (
+          storedAccount !== accountAtStart ||
+          (storedAccount && user?.id && String(user.id) !== storedAccount)
+        ) {
+          // Another account signed in meanwhile. The reply belongs to
+          // whichever cookies answered, so it is not taken; the account
+          // change reloads this tab.
+          throw Object.assign(new Error('The signed-in account changed during session refresh'), { code: 'ACCOUNT_CHANGED' })
+        }
         clearRefreshCooldown()
         setAuthState({ user })
         return response.data

@@ -7,6 +7,7 @@ const { getPagination } = require('../utils/pagination')
 const { recordAuditLog } = require('../utils/audit')
 const { createNotifications } = require('../utils/notifications')
 const { sanitizePlainText } = require('../utils/sanitize')
+const { stillManagesSubject } = require('../utils/subjectLock')
 const {
   buildStudentResultSheet,
   decorateMark,
@@ -847,17 +848,25 @@ const updateMarks = async (context, result = createServiceResponder()) => {
     return result.withStatus(400, { message: `Obtained marks cannot exceed total marks (${mark.totalMarks})` })
   }
 
-  const updated = await prisma.mark.update({
-    where: { id },
-    data: {
-      ...getGradeSnapshot(obtainedMarks, mark.totalMarks),
-      obtainedMarks,
-      remarks: sanitizePlainText(remarks),
-      isPublished: false,
-      publishedAt: null,
-      publishedBy: null
-    }
+  // Rechecked under the subject lock: a handover that commits after the check
+  // above must not let the former instructor change the result.
+  const updated = await prisma.$transaction(async (tx) => {
+    if (!await stillManagesSubject(tx, context, mark.subjectId)) return null
+    return tx.mark.update({
+      where: { id },
+      data: {
+        ...getGradeSnapshot(obtainedMarks, mark.totalMarks),
+        obtainedMarks,
+        remarks: sanitizePlainText(remarks),
+        isPublished: false,
+        publishedAt: null,
+        publishedBy: null
+      }
+    })
   })
+  if (!updated) {
+    return result.withStatus(403, { message: 'You can no longer manage marks for this subject' })
+  }
 
   result.ok({
     message: 'Marks updated successfully! The result is now unpublished until an admin publishes it again.',

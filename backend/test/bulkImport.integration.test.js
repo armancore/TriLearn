@@ -103,6 +103,7 @@ const createPrismaMock = ({ existingUsers = [], existingStudents = [], accounts 
   const createdStudents = []
   const enrollments = []
   const tx = {
+    $executeRaw: async () => 1,
     user: {
       findMany: async (payload) => {
         if (payload?.where?.deletedAt) {
@@ -641,10 +642,12 @@ test('an XLSX workbook ExcelJS cannot read is rejected with guidance instead of 
   makeCsv([{ name: 'Fallback Student', email: 'fallback@example.edu', rollNumber: 'CS-097', department: 'CS', semester: '1', section: 'A' }])
     .split('\n').forEach(line => sheet.addRow(line.split(',')))
   const bytes = Buffer.from(await workbook.xlsx.writeBuffer())
-  class RejectingWorkbook { constructor() { this.xlsx = { load: async () => { throw new Error('Primary reader rejected workbook') } } } }
   const { processStudentImportJob } = loadWithMocks(resolveFromTest('src', 'services', 'bulkImport.service.js'), {
     ...createServiceMocks(prisma, queueModule),
-    exceljs: { ...ExcelJS, Workbook: RejectingWorkbook },
+    '../utils/boundedSheet': {
+      isSheetLimitError: () => false,
+      readBoundedFirstSheet: async () => { throw new Error('Primary reader rejected workbook') }
+    },
     '../utils/fileStorage': { getFileBuffer: async () => bytes, isS3Configured: () => true, deleteFile: async () => {} }
   })
   await assert.rejects(processStudentImportJob({
@@ -768,4 +771,64 @@ test('a coordinator who changed department sees import counts but not the studen
     coordinator: { department: 'Business Administration', departments: ['Business Administration'] }
   }, moved)
   assert.deepEqual(moved.body.result, { message: 'Import finished', summary: { processed: 1, created: 1, failed: 0 } })
+})
+
+test('an import whose actor is deleted before the accounts are written creates nothing', async () => {
+  const { prisma, createdUsers } = createPrismaMock()
+  const runTransaction = prisma.$transaction
+  prisma.$transaction = (callback) => runTransaction((tx) => callback(Object.assign(tx, {
+    // Read under lock just before the writes: deleted after the job started.
+    $queryRaw: async () => [{ role: 'ADMIN', isActive: true, deletedAt: new Date() }]
+  })))
+  const { queueModule } = createNotificationQueueMock()
+  const { processStudentImportJob } = loadWithMocks(resolveFromTest('src', 'services', 'bulkImport.service.js'), createServiceMocks(prisma, queueModule))
+  const file = { path: await writeTempCsv('deleted-actor.csv', makeCsv([{ name: 'New Student', email: 'late@example.edu', rollNumber: 'CS-301', department: 'CS', semester: '1', section: 'A' }])), originalname: 'deleted-actor.csv', filename: 'deleted-actor.csv' }
+  try {
+    await assert.rejects(processStudentImportJob({ file, user: { id: 'admin-1', role: 'ADMIN' } }), /no longer allowed to import students/)
+    assert.equal(createdUsers.length, 0)
+  } finally {
+    await fs.promises.rm(file.path, { force: true })
+  }
+})
+
+test('a soft-deleted account cannot run its queued import', async () => {
+  const { prisma, createdUsers } = createPrismaMock({
+    accounts: { 'admin-1': { ...DEFAULT_IMPORT_ACCOUNTS['admin-1'], deletedAt: new Date() } }
+  })
+  const { queueModule } = createNotificationQueueMock()
+  const { processStudentImportJob } = loadWithMocks(resolveFromTest('src', 'services', 'bulkImport.service.js'), createServiceMocks(prisma, queueModule))
+  const file = { path: await writeTempCsv('soft-deleted.csv', makeCsv([{ name: 'New Student', email: 'soft@example.edu', rollNumber: 'CS-302', department: 'CS', semester: '1', section: 'A' }])), originalname: 'soft-deleted.csv', filename: 'soft-deleted.csv' }
+  try {
+    await assert.rejects(processStudentImportJob({ file, user: { id: 'admin-1', role: 'ADMIN' } }), /no longer allowed/)
+    assert.equal(createdUsers.length, 0)
+  } finally {
+    await fs.promises.rm(file.path, { force: true })
+  }
+})
+
+test('an XLSX sheet over the row limit is measured from its XML and never loaded', async () => {
+  const ExcelJS = require('exceljs')
+  const { readBoundedFirstSheet, measureWorksheetXml } = require('../src/utils/boundedSheet')
+  const workbook = new ExcelJS.Workbook()
+  const sheet = workbook.addWorksheet('Students')
+  sheet.addRow(['name', 'email'])
+  sheet.getCell(200000, 1).value = 'x'
+  const bytes = Buffer.from(await workbook.xlsx.writeBuffer())
+  const messages = { rows: 'too many rows', columns: 'too many columns' }
+
+  const loads = []
+  await assert.rejects(readBoundedFirstSheet({ buffer: bytes, extension: '.xlsx', maxRows: 5000, maxColumns: 30, messages }), (error) => {
+    loads.push(error.code)
+    return /too many rows/.test(error.message)
+  })
+  assert.deepEqual(loads, ['SHEET_LIMIT_EXCEEDED'])
+
+  assert.deepEqual(measureWorksheetXml(Buffer.from('<sheetData><row r="1"><c r="A1"/><c r="AB1"/></row><row><c/></row></sheetData>')), { lastRow: 2, lastColumn: 28, cells: 3 })
+})
+
+test('a CSV longer than the row limit is parsed only one row past it', async () => {
+  const { readBoundedFirstSheet } = require('../src/utils/boundedSheet')
+  const csv = Buffer.from(`name,email\n${'a,b\n'.repeat(50000)}`)
+  const sheet = await readBoundedFirstSheet({ buffer: csv, extension: '.csv', maxRows: 10, maxColumns: 30, messages: { rows: 'rows', columns: 'columns' } })
+  assert.equal(sheet?.rowCount, 12)
 })

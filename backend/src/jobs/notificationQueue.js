@@ -3,14 +3,18 @@ const { isRedisConfigured } = require('../utils/redis')
 const logger = require('../utils/logger')
 
 const NOTIFICATION_QUEUE_NAME = 'notifications'
+// Password-reset emails have a queue and worker of their own: an import job
+// holds a notification worker while it paces its welcome emails, and a reset
+// link must not wait behind it.
+const AUTH_EMAIL_QUEUE_NAME = 'auth-emails'
 const CREATE_NOTIFICATIONS_JOB = 'create-notifications'
 const NOTICE_POSTED_JOB = 'notice-posted'
 const PASSWORD_RESET_EMAIL_JOB = 'password-reset-email'
 const BULK_STUDENT_IMPORT_JOB = 'bulk-student-import'
 const ROUTINE_NOTIFICATION_JOB = 'routine-notification'
 
-/** @type {Queue | null} */
-let queue = null
+/** @type {Map<string, Queue>} */
+const queues = new Map()
 let redisWarningShown = false
 
 const getRedisUrl = () => String(process.env.REDIS_URL || '').trim()
@@ -41,14 +45,15 @@ const getNotificationQueueConnection = () => {
   }
 }
 
-const getNotificationQueue = () => {
+const getQueue = (/** @type {string} */ name) => {
   const connection = getNotificationQueueConnection()
   if (!connection) {
     return null
   }
 
+  let queue = queues.get(name)
   if (!queue) {
-    queue = new Queue(NOTIFICATION_QUEUE_NAME, {
+    queue = new Queue(name, {
       connection,
       defaultJobOptions: {
         attempts: 3,
@@ -60,14 +65,15 @@ const getNotificationQueue = () => {
         removeOnFail: 5_000
       }
     })
+    queues.set(name, queue)
   }
 
   return queue
 }
 
-const notificationQueue = {
+const createQueueClient = (/** @type {string} */ name) => ({
   add: async (/** @type {string} */ jobName, /** @type {unknown} */ payload, /** @type {import("bullmq").JobsOptions} */ options = {}) => {
-    const activeQueue = getNotificationQueue()
+    const activeQueue = getQueue(name)
     if (!activeQueue) {
       return null
     }
@@ -75,7 +81,7 @@ const notificationQueue = {
     return activeQueue.add(jobName, payload, normalizeQueueOptions(options))
   },
   getJob: async (/** @type {string} */ jobId) => {
-    const activeQueue = getNotificationQueue()
+    const activeQueue = getQueue(name)
     if (!activeQueue) {
       return null
     }
@@ -83,17 +89,22 @@ const notificationQueue = {
     return activeQueue.getJob(jobId)
   },
   close: async () => {
+    const queue = queues.get(name)
     if (!queue) {
       return
     }
 
+    queues.delete(name)
     await queue.close()
-    queue = null
   }
-}
+})
+
+const notificationQueue = createQueueClient(NOTIFICATION_QUEUE_NAME)
+const authEmailQueue = createQueueClient(AUTH_EMAIL_QUEUE_NAME)
 
 module.exports = {
   NOTIFICATION_QUEUE_NAME,
+  AUTH_EMAIL_QUEUE_NAME,
   CREATE_NOTIFICATIONS_JOB,
   NOTICE_POSTED_JOB,
   PASSWORD_RESET_EMAIL_JOB,
@@ -101,5 +112,6 @@ module.exports = {
   ROUTINE_NOTIFICATION_JOB,
   getNotificationQueueConnection,
   normalizeQueueOptions,
-  notificationQueue
+  notificationQueue,
+  authEmailQueue
 }

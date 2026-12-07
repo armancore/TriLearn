@@ -167,6 +167,7 @@ model Student {
   marks        Mark[]
   disciplinaryRecords DisciplinaryRecord[]
   subjectEnrollments SubjectEnrollment[]
+  enrollmentExclusions SubjectEnrollmentExclusion[]
 
   @@index([semester])
   @@index([department])
@@ -197,6 +198,7 @@ model Subject {
   marks        Mark[]
   routines     Routine[]
   enrollments  SubjectEnrollment[]
+  enrollmentExclusions SubjectEnrollmentExclusion[]
 
   @@index([semester])
   @@index([department])
@@ -214,6 +216,29 @@ model SubjectEnrollment {
   @@unique([subjectId, studentId])
   @@index([studentId])
   @@index([subjectId])
+}
+
+// A student staff deliberately left off a subject's roster. Cohort
+// reconciliation never re-adds them; the exclusion ends when staff enroll the
+// student again or either side's cohort changes.
+// Progress of a scheduled job that has to survive restarts, such as the last
+// campus day whose absences are fully recorded.
+model MaintenanceCheckpoint {
+  key       String   @id
+  value     DateTime
+  updatedAt DateTime @updatedAt
+}
+
+model SubjectEnrollmentExclusion {
+  id        String   @id @default(uuid())
+  subjectId String
+  subject   Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  studentId String
+  student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([subjectId, studentId])
+  @@index([studentId])
 }
 
 // ================================

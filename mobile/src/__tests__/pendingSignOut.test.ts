@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 
-import { rememberPendingSignOut, retryPendingSignOuts } from '@/src/services/pendingSignOut';
+import { rememberPendingSignOut, retryPendingSignOuts, sendPendingSignOut } from '@/src/services/pendingSignOut';
 
 const mockStore = new Map<string, string>();
 jest.mock('expo-secure-store', () => ({
@@ -16,6 +16,9 @@ jest.mock('@/src/services/auth.service', () => ({
 
 const networkError = Object.assign(new Error('Network Error'), { isAxiosError: true });
 const rejectedError = Object.assign(new Error('Unauthorized'), { isAxiosError: true, response: { status: 401 } });
+const statusError = (status: number) => Object.assign(new Error(`HTTP ${status}`), { isAxiosError: true, response: { status } });
+const storedTokens = () => (JSON.parse(mockStore.get('trilearn-pending-signouts') ?? '[]') as { refreshToken: string }[])
+  .map((entry) => entry.refreshToken);
 
 describe('pending sign-outs', () => {
   beforeEach(() => {
@@ -52,5 +55,43 @@ describe('pending sign-outs', () => {
     await retryPendingSignOuts();
 
     expect(mockLogout).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([429, 503, 408])('keeps retrying after a %i until the server confirms', async (status) => {
+    await rememberPendingSignOut('refresh-1', null);
+    mockLogout.mockRejectedValueOnce(statusError(status));
+
+    await retryPendingSignOuts();
+    expect(storedTokens()).toEqual(['refresh-1']);
+    await retryPendingSignOuts();
+
+    expect(mockLogout).toHaveBeenCalledTimes(2);
+    expect(storedTokens()).toEqual([]);
+  });
+
+  it('a sign-out stays recorded until the server acknowledges it', async () => {
+    await rememberPendingSignOut('refresh-1', null);
+    expect(storedTokens()).toEqual(['refresh-1']);
+
+    mockLogout.mockRejectedValueOnce(networkError);
+    expect(await sendPendingSignOut({ accessToken: 'access', refreshToken: 'refresh-1', pushToken: null })).toBe(false);
+    expect(storedTokens()).toEqual(['refresh-1']);
+
+    expect(await sendPendingSignOut({ accessToken: 'access', refreshToken: 'refresh-1', pushToken: null })).toBe(true);
+    expect(storedTokens()).toEqual([]);
+  });
+
+  it('a sign-out recorded while a retry is running is not lost', async () => {
+    await rememberPendingSignOut('refresh-1', null);
+    let release: () => void = () => undefined;
+    mockLogout.mockImplementationOnce(() => new Promise<undefined>((resolve) => { release = () => resolve(undefined); }));
+
+    const retry = retryPendingSignOuts();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const recorded = rememberPendingSignOut('refresh-2', null);
+    release();
+    await Promise.all([retry, recorded]);
+
+    expect(storedTokens()).toEqual(['refresh-2']);
   });
 });

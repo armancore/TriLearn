@@ -354,6 +354,55 @@ test('token refresh replaces the expiration timer and expired passive sockets di
   } finally { await h.close() }
 })
 
+test('a subscriber that never connects neither delays startup nor stops the retries', async (t) => {
+  const http = require('node:http')
+  const { Adapter } = createRequire(require.resolve('socket.io'))('socket.io-adapter')
+  const saved = { url: process.env.REDIS_URL, retry: process.env.SOCKET_ADAPTER_RETRY_MS, connect: process.env.SOCKET_ADAPTER_CONNECT_TIMEOUT_MS }
+  process.env.SOCKET_ADAPTER_RETRY_MS = '20'
+  process.env.SOCKET_ADAPTER_CONNECT_TIMEOUT_MS = '30'
+  t.after(() => {
+    for (const [key, name] of [['url', 'REDIS_URL'], ['retry', 'SOCKET_ADAPTER_RETRY_MS'], ['connect', 'SOCKET_ADAPTER_CONNECT_TIMEOUT_MS']]) {
+      if (saved[key] === undefined) delete process.env[name]
+      else process.env[name] = saved[key]
+    }
+  })
+
+  let hang = true
+  let connects = 0
+  let destroyed = 0
+  const installs = []
+  const publisher = {
+    duplicate: () => ({
+      on: () => {},
+      connect: () => { connects += 1; return hang ? new Promise(() => {}) : Promise.resolve() },
+      quit: async () => {},
+      destroy: () => { destroyed += 1 }
+    })
+  }
+  const realtime = loadWithMocks(path.resolve(__dirname, '../src/utils/realtime.js'), {
+    './redis': { isRedisConfigured: () => true, getReadyRedisClient: async () => publisher },
+    '@socket.io/redis-adapter': { createAdapter: () => { installs.push(1); return Adapter } }
+  })
+
+  const server = http.createServer()
+  const started = Date.now()
+  await realtime.initRealtime({ server })
+  t.after(() => realtime.closeRealtime())
+  assert.ok(Date.now() - started < 30, 'startup waited on the subscriber')
+
+  for (let waited = 0; connects < 2 && waited < 2000; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.ok(connects >= 2, 'a hung attempt was not retried')
+  assert.ok(destroyed >= 1)
+
+  hang = false
+  for (let waited = 0; installs.length === 0 && waited < 2000; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(installs.length, 1)
+})
+
 test('an instance that started during a Redis outage installs the adapter once Redis is back', async (t) => {
   const http = require('node:http')
   const { Adapter } = createRequire(require.resolve('socket.io'))('socket.io-adapter')

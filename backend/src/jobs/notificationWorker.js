@@ -10,6 +10,7 @@ const { emitNotificationCreated } = require('../utils/realtime')
 const { createNoticeNotifications, getNoticeIds, keepCurrentNoticeRecords } = require('../utils/noticeNotifications')
 const {
   NOTIFICATION_QUEUE_NAME,
+  AUTH_EMAIL_QUEUE_NAME,
   CREATE_NOTIFICATIONS_JOB,
   NOTICE_POSTED_JOB,
   PASSWORD_RESET_EMAIL_JOB,
@@ -20,6 +21,8 @@ const {
 
 /** @type {Worker | null} */
 let notificationWorker = null
+/** @type {Worker | null} */
+let authEmailWorker = null
 
 const parsePositiveInteger = (/** @type {string | undefined} */ value, /** @type {number} */ fallback) => {
   const parsed = Number.parseInt(String(value ?? ''), 10)
@@ -325,16 +328,48 @@ const startNotificationWorker = () => {
     captureException(error, { tags: { worker: NOTIFICATION_QUEUE_NAME } })
   })
 
+  startAuthEmailWorker(connection)
+
   return notificationWorker
 }
 
-const closeNotificationWorker = async () => {
-  if (!notificationWorker) {
-    return
+/**
+ * Sends password-reset emails on capacity no import job can take.
+ * @param {NonNullable<ReturnType<typeof getNotificationQueueConnection>>} connection
+ */
+const startAuthEmailWorker = (connection) => {
+  if (authEmailWorker) {
+    return authEmailWorker
   }
 
-  await notificationWorker.close()
+  authEmailWorker = new Worker(AUTH_EMAIL_QUEUE_NAME, processNotificationJob, {
+    connection,
+    concurrency: parsePositiveInteger(process.env.AUTH_EMAIL_WORKER_CONCURRENCY, 2)
+  })
+
+  authEmailWorker.on('failed', (job, error) => {
+    logger.error('Auth email job failed', {
+      jobId: job?.id,
+      jobName: job?.name,
+      requestId: job?.data?.requestId || null,
+      message: error.message
+    })
+    captureException(error, { tags: { jobId: job?.id, jobName: job?.name } })
+  })
+
+  authEmailWorker.on('error', (error) => {
+    logger.error('Auth email worker error', { message: error.message, stack: error.stack })
+    captureException(error, { tags: { worker: AUTH_EMAIL_QUEUE_NAME } })
+  })
+
+  return authEmailWorker
+}
+
+const closeNotificationWorker = async () => {
+  const workers = [notificationWorker, authEmailWorker].filter((worker) => worker !== null)
   notificationWorker = null
+  authEmailWorker = null
+  await Promise.all(workers.map((worker) => worker.close()))
 }
 
 module.exports = {

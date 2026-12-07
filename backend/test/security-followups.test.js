@@ -684,3 +684,27 @@ test('an instructor with no department cannot post a notice to every department'
   assert.equal(responder.result.statusCode, 403)
   assert.equal(created.length, 0)
 })
+
+test('a former instructor cannot change a mark once the subject is reassigned', async () => {
+  const written = []
+  const prisma = {
+    mark: {
+      findUnique: async () => ({ id: 'mark-1', subjectId: 'subject-1', totalMarks: 50, obtainedMarks: 30 }),
+      update: async (args) => { written.push(args); return {} }
+    },
+    subject: { findUnique: async () => ({ id: 'subject-1', instructorId: 'former', department: 'CS' }) },
+    $queryRaw: async () => [{ instructorId: 'current', department: 'CS' }]
+  }
+  prisma.$transaction = async (fn) => fn(prisma)
+  const { updateMarks } = loadWithMocks(src('services', 'marks.service.js'), {
+    '../utils/prisma': prisma,
+    '../utils/audit': { recordAuditLog: async () => {} },
+    pdfkit: class {}
+  })
+  const responder = createResponder()
+
+  await updateMarks({ user: { id: 'u', role: 'INSTRUCTOR' }, instructor: { id: 'former' }, params: { id: 'mark-1' }, body: { obtainedMarks: 40 } }, responder)
+
+  assert.equal(responder.result.statusCode, 403)
+  assert.equal(written.length, 0)
+})

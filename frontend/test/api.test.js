@@ -282,6 +282,69 @@ describe('api auth persistence', () => {
     await expect(pending).rejects.toMatchObject({ reason: 'ACCOUNT_CHANGED' })
   })
 
+  const loadWithPendingRefresh = async () => {
+    const apiClient = createAxiosClient()
+    const refreshClient = createAxiosClient()
+    const csrfClient = createAxiosClient()
+    csrfClient.get.mockResolvedValue({ data: { csrfToken: 'csrf-token-1' } })
+    let resolveRefresh
+    refreshClient.post.mockImplementation(() => new Promise((resolve) => { resolveRefresh = resolve }))
+    vi.doMock('axios', () => ({
+      default: {
+        create: vi.fn()
+          .mockReturnValueOnce(apiClient)
+          .mockReturnValueOnce(refreshClient)
+          .mockReturnValueOnce(csrfClient)
+      }
+    }))
+    const api = await import('../src/utils/api')
+    return { api, refreshClient, resolve: (data) => resolveRefresh({ data }) }
+  }
+
+  it('drops a restoring refresh when another tab signs out before it answers', async () => {
+    // A reloaded tab: no signed-in state yet, only the shared account marker.
+    window.localStorage.setItem('trilearn.auth.session', '1')
+    window.localStorage.setItem('trilearn.auth.account', 'user-7')
+    const { api, refreshClient, resolve } = await loadWithPendingRefresh()
+
+    const pending = api.refreshSession()
+    await vi.waitFor(() => expect(refreshClient.post).toHaveBeenCalled())
+
+    window.localStorage.setItem('trilearn.auth.account', '')
+    window.dispatchEvent(new StorageEvent('storage', { key: 'trilearn.auth.account', oldValue: 'user-7', newValue: '' }))
+    resolve({ user: { id: 'user-7', role: 'ADMIN' } })
+
+    await expect(pending).rejects.toMatchObject({ code: 'SIGNED_OUT' })
+    expect(api.getAuthState().user).toBeNull()
+  })
+
+  it('drops a restoring refresh when the shared marker was cleared without an event', async () => {
+    window.localStorage.setItem('trilearn.auth.account', 'user-7')
+    const { api, refreshClient, resolve } = await loadWithPendingRefresh()
+
+    const pending = api.refreshSession()
+    await vi.waitFor(() => expect(refreshClient.post).toHaveBeenCalled())
+    window.localStorage.removeItem('trilearn.auth.account')
+    resolve({ user: { id: 'user-7', role: 'ADMIN' } })
+
+    await expect(pending).rejects.toMatchObject({ code: 'SIGNED_OUT' })
+    expect(api.getAuthState().user).toBeNull()
+  })
+
+  it('does not take a refresh reply after another account signed in, nor sign the other tab out', async () => {
+    window.localStorage.setItem('trilearn.auth.account', 'user-7')
+    const { api, refreshClient, resolve } = await loadWithPendingRefresh()
+
+    const pending = api.refreshSession()
+    await vi.waitFor(() => expect(refreshClient.post).toHaveBeenCalled())
+    window.localStorage.setItem('trilearn.auth.account', 'user-8')
+    resolve({ user: { id: 'user-7', role: 'ADMIN' } })
+
+    await expect(pending).rejects.toMatchObject({ code: 'ACCOUNT_CHANGED' })
+    expect(api.getAuthState().user).toBeNull()
+    expect(window.localStorage.getItem('trilearn.auth.account')).toBe('user-8')
+  })
+
   it('drops a reply when another tab has signed in to a different account', async () => {
     const apiClient = createAxiosClient()
     const refreshClient = createAxiosClient()

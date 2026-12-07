@@ -29,6 +29,7 @@ import type {
 } from '@/src/types/instructorOps';
 import type { ExamType } from '@/src/types/marks';
 import type { Subject, SubjectsResponse } from '@/src/types/subject';
+import { buildMarksChanges, getStoredTotalMarks } from '@/src/utils/marksChanges';
 
 const EXAM_TYPES: ExamType[] = ['INTERNAL', 'MIDTERM', 'FINAL', 'PREBOARD', 'PRACTICAL'];
 
@@ -83,6 +84,13 @@ export default function InstructorMarksScreen() {
     [marksQuery.data?.marks],
   );
 
+  // Marks already stored for this exam fix its total: an edit cannot change
+  // it, so the field shows the stored value and is locked.
+  const storedTotalMarks = getStoredTotalMarks(marksQuery.data?.marks);
+  useEffect(() => {
+    if (storedTotalMarks !== null) setTotalMarks(String(storedTotalMarks));
+  }, [storedTotalMarks]);
+
   useEffect(() => {
     const nextValues: Record<string, string> = {};
     for (const student of studentsQuery.data?.students ?? []) {
@@ -106,12 +114,13 @@ export default function InstructorMarksScreen() {
       if (!rawValue) continue;
 
       const value = Number.parseInt(rawValue, 10);
+      const total = existingMarksMap.get(student.id)?.totalMarks ?? parsedTotalMarks;
       if (Number.isNaN(value) || value < 0) return `Enter valid marks for ${student.name}.`;
-      if (value > parsedTotalMarks) return `${student.name} has marks above the total.`;
+      if (value > total) return `${student.name} has marks above the total.`;
     }
 
     return '';
-  }, [marksByStudent, parsedTotalMarks, selectedSubject, studentsQuery.data?.students, totalMarksValid]);
+  }, [existingMarksMap, marksByStudent, parsedTotalMarks, selectedSubject, studentsQuery.data?.students, totalMarksValid]);
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -121,46 +130,29 @@ export default function InstructorMarksScreen() {
       }
 
       if (!selectedSubject) {
-        return;
+        return false;
       }
 
-      const newEntries: BulkMarksPayload['entries'] = [];
-      const updateRequests: Promise<unknown>[] = [];
-
-      for (const student of studentsQuery.data?.students ?? []) {
-        const rawValue = marksByStudent[student.id];
-        if (!rawValue) continue;
-
-        const obtainedMarks = Number.parseInt(rawValue, 10);
-        const existingMark = existingMarksMap.get(student.id);
-
-        if (existingMark) {
-          if (
-            existingMark.obtainedMarks !== obtainedMarks ||
-            existingMark.totalMarks !== parsedTotalMarks
-          ) {
-            updateRequests.push(
-              api.put(`/marks/${existingMark.id}`, {
-                obtainedMarks,
-                remarks: existingMark.remarks ?? '',
-              }),
-            );
-          }
-        } else {
-          newEntries.push({ studentId: student.id, obtainedMarks });
-        }
+      const { newEntries, updates } = buildMarksChanges({
+        studentIds: (studentsQuery.data?.students ?? []).map((student) => student.id),
+        marksByStudent,
+        existingMarks: existingMarksMap,
+      });
+      if (newEntries.length === 0 && updates.length === 0) {
+        return false;
       }
 
       if (newEntries.length > 0) {
         await api.post('/marks/bulk', {
           subjectId: selectedSubject.id,
           examType,
-          totalMarks: parsedTotalMarks,
+          totalMarks: storedTotalMarks ?? parsedTotalMarks,
           entries: newEntries,
         } satisfies BulkMarksPayload);
       }
 
-      await Promise.all(updateRequests);
+      await Promise.all(updates.map(({ id, obtainedMarks, remarks }) => api.put(`/marks/${id}`, { obtainedMarks, remarks })));
+      return true;
     },
     onMutate: () => setValidationError(''),
     onError: (error) => {
@@ -168,7 +160,11 @@ export default function InstructorMarksScreen() {
       setValidationError(message);
       toast.error(error, message);
     },
-    onSuccess: async () => {
+    onSuccess: async (saved) => {
+      if (!saved) {
+        toast.showInfo('No changes to save.');
+        return;
+      }
       await marksQuery.refetch();
       toast.success('Marks saved.');
       announce('Marks saved');
@@ -284,7 +280,9 @@ export default function InstructorMarksScreen() {
                   Total
                 </Text>
                 <TextInput
+                  accessibilityHint={storedTotalMarks !== null ? 'Set by the marks already saved for this exam' : undefined}
                   accessibilityLabel="Total marks for this exam"
+                  editable={storedTotalMarks === null}
                   keyboardType="number-pad"
                   maxFontSizeMultiplier={MAX_FONT_SCALE}
                   onChangeText={(value) => setTotalMarks(value.replace(/[^0-9]/g, ''))}

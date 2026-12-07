@@ -3,8 +3,8 @@ import { isAxiosError } from 'axios';
 
 import { logout as logoutRequest } from '@/src/services/auth.service';
 
-// A sign-out the server never confirmed. The refresh token is kept in secure
-// storage only so the session can still be ended on the server later.
+// A sign-out the server has not confirmed yet. The refresh token is kept in
+// secure storage only so the session can still be ended on the server later.
 type PendingSignOut = { refreshToken: string; pushToken: string | null };
 
 const STORAGE_KEY = 'trilearn-pending-signouts';
@@ -30,21 +30,60 @@ const writePending = async (entries: PendingSignOut[]) => {
   await SecureStore.setItemAsync(STORAGE_KEY, JSON.stringify(entries.slice(-MAX_PENDING))).catch(() => undefined);
 };
 
-export const rememberPendingSignOut = async (refreshToken: string | null, pushToken: string | null) => {
-  if (!refreshToken) return;
-  const entries = await readPending();
-  if (!entries.some((entry) => entry.refreshToken === refreshToken)) {
-    entries.push({ refreshToken, pushToken });
-  }
-  await writePending(entries);
+// Every change to the stored list is a read-modify-write. They run one after
+// another, so a sign-out recorded while a retry is finishing is not lost when
+// the retry writes back what is left.
+let queueTail: Promise<void> = Promise.resolve();
+const changePending = (change: (entries: PendingSignOut[]) => PendingSignOut[]): Promise<void> => {
+  const run = queueTail.then(async () => {
+    await writePending(change(await readPending()));
+  });
+  queueTail = run.catch(() => undefined);
+  return run;
 };
 
-// The server answered, so the session is gone or was never valid: either way
-// there is nothing left to retry. Only a network failure or a server error
-// keeps the entry.
-const isSettled = (error: unknown) => (
-  isAxiosError(error) && typeof error.response?.status === 'number' && error.response.status < 500
-);
+/** Records a sign-out so it is retried until the server confirms it. */
+export const rememberPendingSignOut = (refreshToken: string | null, pushToken: string | null): Promise<void> => {
+  if (!refreshToken) return Promise.resolve();
+  return changePending((entries) => (
+    entries.some((entry) => entry.refreshToken === refreshToken)
+      ? entries
+      : [...entries, { refreshToken, pushToken }]
+  ));
+};
+
+const forgetPendingSignOut = (refreshToken: string | null): Promise<void> => {
+  if (!refreshToken) return Promise.resolve();
+  return changePending((entries) => entries.filter((entry) => entry.refreshToken !== refreshToken));
+};
+
+// The server answered, so the session is gone or was never valid: nothing is
+// left to retry. A network failure, a server error, a timeout or a rate
+// limit says nothing about the session, so those keep the entry.
+const isSettled = (error: unknown) => {
+  if (!isAxiosError(error)) return false;
+  const status = error.response?.status;
+  return typeof status === 'number' && status < 500 && status !== 408 && status !== 429;
+};
+
+/**
+ * Asks the server to end a session already recorded with
+ * rememberPendingSignOut, and drops the record once the server has answered.
+ * Resolves to false when it could not be told and the sign-out stays queued.
+ */
+export const sendPendingSignOut = async (session: {
+  accessToken: string | null;
+  refreshToken: string | null;
+  pushToken: string | null;
+}): Promise<boolean> => {
+  try {
+    await logoutRequest(session.accessToken, session.refreshToken, session.pushToken);
+  } catch (error) {
+    if (!isSettled(error)) return false;
+  }
+  await forgetPendingSignOut(session.refreshToken);
+  return true;
+};
 
 let retryInFlight: Promise<void> | null = null;
 
@@ -52,17 +91,11 @@ let retryInFlight: Promise<void> | null = null;
 export const retryPendingSignOuts = (): Promise<void> => {
   if (retryInFlight) return retryInFlight;
   retryInFlight = (async () => {
+    await queueTail;
     const entries = await readPending();
-    if (entries.length === 0) return;
-    const remaining: PendingSignOut[] = [];
     for (const entry of entries) {
-      try {
-        await logoutRequest(null, entry.refreshToken, entry.pushToken);
-      } catch (error) {
-        if (!isSettled(error)) remaining.push(entry);
-      }
+      await sendPendingSignOut({ accessToken: null, refreshToken: entry.refreshToken, pushToken: entry.pushToken });
     }
-    await writePending(remaining);
   })().finally(() => {
     retryInFlight = null;
   });

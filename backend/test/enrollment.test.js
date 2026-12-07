@@ -41,19 +41,20 @@ const loadWithMocks = (targetPath, mocks) => {
 test('enrollStudentInMatchingSubjects targets shared and department subjects', async () => {
   const calls = []
   const modulePath = path.resolve(__dirname, '../src/utils/enrollment.js')
-  const { enrollStudentInMatchingSubjects } = loadWithMocks(modulePath, {
-    './prisma': {
-      subject: {
-        findMany: async (payload) => {
-          calls.push(payload)
-          return [{ id: 'subject-1' }, { id: 'subject-2' }]
-        }
-      },
-      subjectEnrollment: {
-        createMany: async () => ({ count: 2 })
+  const prismaMock = {
+    subject: {
+      findMany: async (payload) => {
+        calls.push(payload)
+        return [{ id: 'subject-1' }, { id: 'subject-2' }]
       }
-    }
-  })
+    },
+    subjectEnrollment: {
+      createMany: async () => ({ count: 2 })
+    },
+    $executeRaw: async () => 1,
+    $transaction: async (work) => work(prismaMock)
+  }
+  const { enrollStudentInMatchingSubjects } = loadWithMocks(modulePath, { './prisma': prismaMock })
 
   const result = await enrollStudentInMatchingSubjects({
     studentId: 'student-1',
@@ -177,4 +178,44 @@ test('syncStudentEnrollmentForSemester removes obsolete enrollments and adds mat
     removedCount: 1,
     removedSubjectIds: ['subject-3a']
   })
+})
+
+test('reconciliation never re-enrolls a student staff removed from the roster', async () => {
+  const created = []
+  const modulePath = path.resolve(__dirname, '../src/utils/enrollment.js')
+  const prismaMock = {
+    student: { findMany: async () => [{ id: 'kept' }, { id: 'removed-by-staff' }] },
+    subjectEnrollment: {
+      deleteMany: async () => ({ count: 0 }),
+      createMany: async ({ data }) => { created.push(...data); return { count: data.length } }
+    },
+    subjectEnrollmentExclusion: { findMany: async () => [{ studentId: 'removed-by-staff' }] },
+    $executeRaw: async () => 1,
+    $transaction: async (work) => work(prismaMock)
+  }
+  const { syncMatchingStudentsForSubject } = loadWithMocks(modulePath, { './prisma': prismaMock })
+
+  const result = await syncMatchingStudentsForSubject({ subjectId: 'subject-1', semester: 2, department: 'BCA' })
+
+  assert.deepEqual(created, [{ subjectId: 'subject-1', studentId: 'kept' }])
+  assert.deepEqual(result.studentIds, ['kept'])
+})
+
+test('a student edit that keeps the cohort leaves the roster alone', async () => {
+  let locked = 0
+  const modulePath = path.resolve(__dirname, '../src/utils/enrollment.js')
+  const prismaMock = {
+    $executeRaw: async () => { locked += 1; return 1 },
+    $transaction: async (work) => work(prismaMock)
+  }
+  const { reconcileStudentCohort } = loadWithMocks(modulePath, { './prisma': prismaMock })
+
+  const result = await reconcileStudentCohort({
+    studentId: 'student-1',
+    before: { semester: 3, department: 'BCA', isGraduated: false },
+    after: { semester: 3, department: 'BCA', isGraduated: false }
+  })
+
+  assert.equal(result, null)
+  assert.equal(locked, 0)
 })

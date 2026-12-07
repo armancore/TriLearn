@@ -92,6 +92,16 @@ const getSubjectStudents = async (subject, filters = {}) => {
   })
 }
 
+/**
+ * The attendance rate every report uses: a late arrival counts as attended,
+ * so the rate is (present + late) / recorded, as a percentage.
+ * @param {{ present: number, late: number, total: number }} counts
+ * @returns {number} 0 when nothing is recorded.
+ */
+const getAttendanceRate = ({ present, late, total }) => (
+  total > 0 ? ((present + late) / total) * 100 : 0
+)
+
 /** @param {{status: import('@prisma/client').AttendanceStatus}[]} attendance */
 const buildAttendanceSummary = (attendance) => {
   const totals = attendance.reduce((/** @type {{ [x: string]: number; total: number; }} */ acc, /** @type {{ status: string | number; }} */ record) => {
@@ -125,6 +135,7 @@ const buildStatusSummary = (groups) => {
 }
 
 module.exports = {
+  getAttendanceRate,
   ATTENDANCE_STATUSES,
   QR_VALIDITY_MINUTES,
   getOwnedSubject,

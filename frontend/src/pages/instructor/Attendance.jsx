@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router'
 import InstructorLayout from '../../layouts/InstructorLayout'
@@ -63,7 +63,19 @@ const Attendance = () => {
   const [search, setSearch] = useState('')
   const [exportingFormat, setExportingFormat] = useState('')
   const [scanningStudentId, setScanningStudentId] = useState(false)
+  // Coordinators scan for one subject of their department on a chosen day.
+  const [scanSubject, setScanSubject] = useState('')
+  const [scanDate, setScanDate] = useState(getToday())
+  // The selection the roster on screen was loaded for. Save sends exactly
+  // that, and only while it is still the one selected.
+  const [loadedSelection, setLoadedSelection] = useState(null)
+  const selectionKey = [selectedSubject, selectedDate, selectedSemester, selectedSection].join('|')
+  const currentSelectionRef = useRef(selectionKey)
   const debouncedSearch = useDebouncedValue(search, 250)
+
+  useEffect(() => {
+    currentSelectionRef.current = selectionKey
+  }, [selectionKey])
 
   const fetchSubjects = useCallback(async (signal) => {
     try {
@@ -78,6 +90,7 @@ const Attendance = () => {
 
   const fetchAttendanceWorkspace = useCallback(async (signal) => {
     const requestSignal = getOptionalSignal(signal)
+    const requestKey = [selectedSubject, selectedDate, selectedSemester, selectedSection].join('|')
 
     try {
       setLoading(true)
@@ -102,12 +115,24 @@ const Attendance = () => {
         })
       ])
 
+      // A reply for a selection that has since changed is not shown, so the
+      // roster on screen always belongs to the selection above it.
+      if (currentSelectionRef.current !== requestKey) return
+
       setRoster(rosterRes.data.roster)
       setAttendance(attendanceRes.data.attendance)
       setSummary(attendanceRes.data.summary)
+      setLoadedSelection({
+        key: requestKey,
+        subjectId: selectedSubject,
+        date: selectedDate,
+        semester: selectedSemester,
+        section: selectedSection
+      })
     } catch (fetchError) {
       if (isRequestCanceled(fetchError)) return
       logger.error(fetchError)
+      if (currentSelectionRef.current === requestKey) setLoadedSelection(null)
       setError(getFriendlyErrorMessage(fetchError, 'Unable to load attendance data.'))
     } finally {
       if (!requestSignal?.aborted) {
@@ -185,6 +210,7 @@ const Attendance = () => {
 
     if (!selectedSubject || !selectedSemester || !selectedSection) {
       setRoster([])
+      setLoadedSelection(null)
       setAttendance([])
       setMonthlyStudents([])
       setMonthlyMeta({ monthLabel: '', totalStudents: 0, totalRecords: 0, department: '', semester: '', section: '' })
@@ -243,9 +269,16 @@ const Attendance = () => {
     setRoster((currentRoster) => currentRoster.map((student) => ({ ...student, status })))
   }
 
+  const rosterMatchesSelection = loadedSelection?.key === selectionKey
+
   const saveManualAttendance = async () => {
     if (!selectedSubject) {
       setError('Please select a subject first')
+      return
+    }
+
+    if (!rosterMatchesSelection) {
+      setError('The class list is still loading for this selection. Save once it appears.')
       return
     }
 
@@ -259,10 +292,10 @@ const Attendance = () => {
       setError('')
 
       await api.post('/attendance/manual', {
-        subjectId: selectedSubject,
-        attendanceDate: selectedDate,
-        semester: parseInt(selectedSemester, 10),
-        section: selectedSection,
+        subjectId: loadedSelection.subjectId,
+        attendanceDate: loadedSelection.date,
+        semester: parseInt(loadedSelection.semester, 10),
+        section: loadedSelection.section,
         attendanceList: roster.map((student) => ({
           studentId: student.id,
           status: student.status || DEFAULT_STATUS
@@ -327,7 +360,8 @@ const Attendance = () => {
   }
 
   const scanStudentIdCard = async (qrData) => {
-    if (!isCoordinator && !selectedSubject) {
+    const subjectId = isCoordinator ? scanSubject : selectedSubject
+    if (!subjectId) {
       setError('Please select a subject before scanning a student ID card.')
       return
     }
@@ -336,13 +370,11 @@ const Attendance = () => {
       setScanningStudentId(true)
       setError('')
 
-      const payload = isCoordinator
-        ? { qrData }
-        : {
-            qrData,
-            subjectId: selectedSubject,
-            attendanceDate: selectedDate
-          }
+      const payload = {
+        qrData,
+        subjectId,
+        attendanceDate: isCoordinator ? scanDate : selectedDate
+      }
 
       const res = await api.post('/attendance/scan-student-id', payload)
       setSuccess(res.data.message)
@@ -438,7 +470,10 @@ const Attendance = () => {
                   <label className="block text-sm text-[var(--color-text-muted)] mb-2">Semester</label>
                   <select
                     value={selectedSemester}
-                    onChange={(e) => setSelectedSemester(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedSemester(e.target.value)
+                      setScanSubject('')
+                    }}
                     className="ui-form-input"
                   >
                     {Array.from({ length: 8 }, (_, index) => (
@@ -628,7 +663,7 @@ const Attendance = () => {
                   <button
                     type="button"
                     onClick={saveManualAttendance}
-                    disabled={saving || loading || roster.length === 0}
+                    disabled={saving || loading || roster.length === 0 || !rosterMatchesSelection}
                     className="grade-merit border px-5 py-2 rounded-lg text-sm font-medium transition disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {saving ? 'Saving...' : 'Save Attendance'}
@@ -697,10 +732,42 @@ const Attendance = () => {
             )}
 
             <div className="mb-6">
+              {isCoordinator ? (
+                <div className="ui-card mb-4 grid grid-cols-1 gap-4 rounded-2xl p-6 md:grid-cols-2">
+                  <div>
+                    <label htmlFor="scan-subject" className="block text-sm text-[var(--color-text-muted)] mb-2">Subject for ID card scans</label>
+                    <select
+                      id="scan-subject"
+                      value={scanSubject}
+                      onChange={(e) => setScanSubject(e.target.value)}
+                      className="ui-form-input"
+                    >
+                      <option value="">Select Subject</option>
+                      {subjects
+                        .filter((subject) => !selectedSemester || String(subject.semester) === String(selectedSemester))
+                        .map((subject) => (
+                          <option key={subject.id} value={subject.id}>
+                            {subject.name} - {subject.code}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="scan-date" className="block text-sm text-[var(--color-text-muted)] mb-2">Attendance Date</label>
+                    <input
+                      id="scan-date"
+                      type="date"
+                      value={scanDate}
+                      onChange={(e) => setScanDate(e.target.value)}
+                      className="ui-form-input"
+                    />
+                  </div>
+                </div>
+              ) : null}
               <QrScanPanel
                 title={isCoordinator ? 'Scan Student ID Card' : 'Scan Student ID Card For Subject'}
                 description={isCoordinator
-                  ? 'Coordinator can scan the student ID QR to mark attendance through the active Student QR time window.'
+                  ? 'Scan a student ID QR to mark that student present for the subject and date chosen above.'
                   : 'Instructor can scan the student ID QR to mark the selected subject attendance as present for the chosen date.'}
                 submitLabel="Mark From ID Card"
                 onSubmit={scanStudentIdCard}

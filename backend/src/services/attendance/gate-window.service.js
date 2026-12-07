@@ -140,11 +140,13 @@ const getStudentScheduledRoutinesForDay = async ({ studentId, dayOfWeek }) => {
       id: true,
       semester: true,
       section: true,
-      department: true
+      department: true,
+      isGraduated: true
     }
   })
 
-  if (!student) {
+  // Graduates keep their enrollments as a record, but attend nothing new.
+  if (!student || student.isGraduated) {
     return []
   }
 
@@ -254,15 +256,21 @@ const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
 
   // Not deduplicated by subject here: two sections can each have their own
   // routine for one subject. Duplicates per student are dropped further down.
+  // Effective-dated: when settling an earlier day, only classes that were on
+  // the timetable and enrollments that existed by the end of that day count,
+  // so a student added since is not marked absent for a class before they
+  // joined it.
   const routines = await prisma.routine.findMany({
     where: {
-      dayOfWeek: gateDay.dayOfWeek
+      dayOfWeek: gateDay.dayOfWeek,
+      createdAt: { lt: gateDay.dayRange.end }
     },
     include: {
       subject: {
         select: {
           id: true,
           enrollments: {
+            where: { createdAt: { lt: gateDay.dayRange.end } },
             select: {
               studentId: true
             }
