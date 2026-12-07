@@ -13,6 +13,7 @@ import { Button, Text } from '@/src/components/ui';
 import { ROLE_GROUP_MAP, ROLE_HOME_MAP } from '@/src/constants/routes';
 import { WEB_APP_URL } from '@/src/constants/config';
 import { restoreSession } from '@/src/services/restoreSession';
+import { retryPendingSignOuts } from '@/src/services/pendingSignOut';
 import { useAuth } from '@/src/hooks/useAuth';
 import { useNotifications } from '@/src/hooks/useNotifications';
 import { queryClient } from '@/src/services/queryClient';
@@ -20,10 +21,11 @@ import { useSocket } from '@/src/hooks/useSocket';
 import { clearDownloadedFiles } from '@/src/utils/uploadFiles';
 import { ThemeProvider, useTheme } from '@/src/theme/ThemeProvider';
 import {
-  handlePushNotificationResponse,
   handleReceivedPushNotification,
   isForSignedInAccount,
   isPushUnsupportedRuntime,
+  receivePushNotificationResponse,
+  setPushSessionReady,
 } from '@/src/services/pushNotifications';
 import '../global.css';
 
@@ -169,9 +171,13 @@ function AppLayout() {
   // nothing once the session has an access token or has been cleared.
   useEffect(() => {
     if (!sessionRestored) return undefined;
+    // A sign-out that could not reach the server is finished on launch and
+    // whenever the device comes back online.
+    void retryPendingSignOuts();
     return NetInfo.addEventListener((state) => {
       if (state.isConnected && state.isInternetReachable !== false) {
         void restoreSession();
+        void retryPendingSignOuts();
       }
     });
   }, [sessionRestored]);
@@ -222,11 +228,20 @@ function AppLayout() {
       }
 
       receivedSubscription = Notifications.addNotificationReceivedListener(handleReceivedPushNotification);
-      responseSubscription = Notifications.addNotificationResponseReceivedListener(handlePushNotificationResponse);
+      const consume = () => {
+        try {
+          Notifications.clearLastNotificationResponse();
+        } catch {
+          // Older runtimes keep the response; the handled-tap check still applies.
+        }
+      };
+      responseSubscription = Notifications.addNotificationResponseReceivedListener((response) => {
+        receivePushNotificationResponse(response, consume);
+      });
 
       void Notifications.getLastNotificationResponseAsync().then((response) => {
         if (isMounted && response) {
-          handlePushNotificationResponse(response);
+          receivePushNotificationResponse(response, consume);
         }
       });
     });
@@ -243,6 +258,11 @@ function AppLayout() {
   // Waiting on auth *and* theme so a stored light/dark choice applies before
   // the first paint. The navigator still mounts underneath — see SplashOverlay.
   const isBooting = !isHydrated || !isThemeHydrated || !sessionRestored;
+
+  // A tap that launched the app is handled once the session it belongs to is restored.
+  useEffect(() => {
+    setPushSessionReady(isHydrated && sessionRestored);
+  }, [isHydrated, sessionRestored]);
 
   // Routing decisions wait until the session is known; until then the render
   // below draws the navigator with the boot overlay on top.

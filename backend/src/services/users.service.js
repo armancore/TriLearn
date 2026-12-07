@@ -1565,27 +1565,30 @@ const updateUser = async (context, result = createServiceResponder()) => {
   if (user.role === 'STUDENT') {
     const shouldResetGraduation = semester !== undefined
 
-    const updatedStudent = await prisma.student.update({
-      where: { userId: id },
-      data: omitUndefined({
-        rollNumber: normalizedStudentId,
-        semester,
-        section: normalizedSection,
-        department: normalizedDepartment ?? undefined,
-        ...(shouldResetGraduation
-          ? {
-              isGraduated: false,
-              graduationYear: null,
-              graduatedAt: null
-            }
-          : {})
+    // The cohort change and the enrollments it implies commit together.
+    await prisma.$transaction(async (tx) => {
+      const updatedStudent = await tx.student.update({
+        where: { userId: id },
+        data: omitUndefined({
+          rollNumber: normalizedStudentId,
+          semester,
+          section: normalizedSection,
+          department: normalizedDepartment ?? undefined,
+          ...(shouldResetGraduation
+            ? {
+                isGraduated: false,
+                graduationYear: null,
+                graduatedAt: null
+              }
+            : {})
+        })
       })
-    })
 
-    await syncStudentEnrollmentForSemester({
-      studentId: updatedStudent.id,
-      semester: updatedStudent.semester,
-      department: updatedStudent.department
+      await syncStudentEnrollmentForSemester({
+        studentId: updatedStudent.id,
+        semester: updatedStudent.semester,
+        department: updatedStudent.department
+      }, tx)
     })
   }
 
@@ -1892,19 +1895,17 @@ const bulkAssignStudentSection = async (context, result = createServiceResponder
         }
       })
 
+      await syncStudentEnrollmentForSemester({
+        studentId: updatedStudent.id,
+        semester: updatedStudent.semester,
+        department: updatedStudent.department
+      }, tx)
+
       updates.push(updatedStudent)
     }
 
     return updates
   })
-
-  await Promise.all(updatedStudents.map((student) => (
-    syncStudentEnrollmentForSemester({
-      studentId: student.id,
-      semester: student.semester,
-      department: student.department
-    })
-  )))
 
   result.ok({
     message: `Updated sections for ${updatedStudents.length} student${updatedStudents.length === 1 ? '' : 's'}.`,
@@ -2008,29 +2009,32 @@ const promoteStudentSemester = async (context, result = createServiceResponder()
   }
 
   const nextSemester = user.student.semester + 1
-  const updatedStudent = await prisma.student.update({
-    where: { userId: id },
-    data: {
-      semester: nextSemester,
-      isGraduated: false,
-      graduationYear: null,
-      graduatedAt: null
-    },
-    select: {
-      id: true,
-      semester: true,
-      department: true,
-      section: true,
-      rollNumber: true,
-      isGraduated: true,
-      graduationYear: true
-    }
-  })
+  const updatedStudent = await prisma.$transaction(async (tx) => {
+    const promoted = await tx.student.update({
+      where: { userId: id },
+      data: {
+        semester: nextSemester,
+        isGraduated: false,
+        graduationYear: null,
+        graduatedAt: null
+      },
+      select: {
+        id: true,
+        semester: true,
+        department: true,
+        section: true,
+        rollNumber: true,
+        isGraduated: true,
+        graduationYear: true
+      }
+    })
 
-  await syncStudentEnrollmentForSemester({
-    studentId: updatedStudent.id,
-    semester: updatedStudent.semester,
-    department: updatedStudent.department
+    await syncStudentEnrollmentForSemester({
+      studentId: promoted.id,
+      semester: promoted.semester,
+      department: promoted.department
+    }, tx)
+    return promoted
   })
 
   result.ok({

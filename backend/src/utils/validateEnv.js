@@ -1,5 +1,6 @@
 const logger = require('./logger')
 const { getAccessTokenLifetimeSeconds } = require('./tokenLifetime')
+const { assertPublicAppUrl } = require('./publicUrl')
 
 const required = [
   'DATABASE_URL',
@@ -131,6 +132,15 @@ const validateEnv = () => {
     getAccessTokenLifetimeSeconds()
   } catch (error) {
     throw new Error(`FATAL: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  // Account emails link to one address; refuse to start without a usable one.
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      assertPublicAppUrl()
+    } catch (error) {
+      throw new Error(`FATAL: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   if (process.env.NODE_ENV === 'production' && !process.env.REDIS_URL) {

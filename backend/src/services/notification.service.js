@@ -90,7 +90,9 @@ const markNotificationRead = async (context, result = createServiceResponder()) 
 
   emitNotificationRead(context.user.id, updated.id, updated.readAt, unreadCount)
 
-  result.ok({ notification: updated })
+  // The remaining count, so a client sets its badge from the server whichever
+  // of this response and the socket event reaches it first.
+  result.ok({ notification: updated, unreadCount })
 }
 
 /**

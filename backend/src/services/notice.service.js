@@ -116,7 +116,16 @@ const resolveNoticeTargeting = (/** @type {ReturnType<typeof import('../utils/co
       }
     }
 
-    if (!targetDepartment && instructorDepartments.length > 0) {
+    // An instructor posts to a department they belong to. With none assigned
+    // there is nothing they may target, and an open target would reach every
+    // department.
+    if (instructorDepartments.length === 0) {
+      return {
+        error: { status: 403, message: 'You need a department before you can post notices' }
+      }
+    }
+
+    if (!targetDepartment) {
       normalizedTarget.targetDepartment = instructorDepartments[0]
     }
   }
@@ -149,7 +158,6 @@ const resolveNoticeTargeting = (/** @type {ReturnType<typeof import('../utils/co
 
   if (
     context.user.role === 'INSTRUCTOR' &&
-    getInstructorDepartments(context.instructor).length > 0 &&
     targetDepartment &&
     !instructorHasDepartment(context.instructor, targetDepartment)
   ) {

@@ -6,6 +6,8 @@ import { login as loginRequest, logout as logoutRequest } from '@/src/services/a
 import { useAuthStore } from '@/src/store/auth.store';
 import { clearDownloadedFiles } from '@/src/utils/uploadFiles';
 import { clearDeliveredNotifications } from '@/src/services/pushNotifications';
+import { rememberPendingSignOut } from '@/src/services/pendingSignOut';
+import Toast from 'react-native-toast-message';
 import { useNotificationsStore } from '@/src/store/notifications.store';
 import type { LoginRequest } from '@/src/types/auth';
 
@@ -49,8 +51,17 @@ export const useAuth = () => {
     disconnectSocket();
     void clearDownloadedFiles();
     void clearDeliveredNotifications();
-    return revocation.catch(() => {
-      console.warn('Signed out locally, but server session revocation failed.');
+    return revocation.catch(async () => {
+      // This device is signed out either way. The server session is kept to be
+      // ended as soon as the server can be reached, and the user is told.
+      await rememberPendingSignOut(session.refreshToken, session.pushToken);
+      Toast.show({
+        type: 'info',
+        text1: 'Signed out on this device',
+        text2: 'TriLearn could not reach the server. It will end that session there once you are back online.',
+        visibilityTime: 6000,
+        autoHide: true,
+      });
     });
   }, [clearSession, resetNotifications]);
 

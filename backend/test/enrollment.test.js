@@ -80,7 +80,7 @@ test('syncMatchingStudentsForSubject removes every enrollment when no students m
   const transactions = []
   const deleteCalls = []
   const modulePath = path.resolve(__dirname, '../src/utils/enrollment.js')
-  const { syncMatchingStudentsForSubject } = loadWithMocks(modulePath, {
+  const mocks = {
     './prisma': {
       student: {
         findMany: async () => []
@@ -92,12 +92,15 @@ test('syncMatchingStudentsForSubject removes every enrollment when no students m
         },
         createMany: (payload) => ({ action: 'createMany', payload })
       },
-      $transaction: async (operations) => {
-        transactions.push(operations)
-        return operations
+      $executeRaw: async () => 1,
+      $transaction: async (work) => {
+        transactions.push(work)
+        return work(prismaMock)
       }
     }
-  })
+  }
+  const prismaMock = mocks['./prisma']
+  const { syncMatchingStudentsForSubject } = loadWithMocks(modulePath, mocks)
 
   const result = await syncMatchingStudentsForSubject({
     subjectId: 'subject-77',
@@ -105,8 +108,9 @@ test('syncMatchingStudentsForSubject removes every enrollment when no students m
     department: 'BIM'
   })
 
-  assert.equal(transactions.length, 0)
-  assert.deepEqual(deleteCalls, [{ where: { subjectId: 'subject-77' } }])
+  // One transaction holding the enrollment lock; graduates keep their records.
+  assert.equal(transactions.length, 1)
+  assert.deepEqual(deleteCalls, [{ where: { subjectId: 'subject-77', student: { isGraduated: false } } }])
   assert.deepEqual(result, {
     enrolledCount: 0,
     studentIds: []
@@ -118,7 +122,7 @@ test('syncStudentEnrollmentForSemester removes obsolete enrollments and adds mat
   const deleteCalls = []
   const createCalls = []
   const modulePath = path.resolve(__dirname, '../src/utils/enrollment.js')
-  const { syncStudentEnrollmentForSemester } = loadWithMocks(modulePath, {
+  const mocks = {
     './prisma': {
       subject: {
         findMany: async () => [{ id: 'subject-4a' }, { id: 'subject-4b' }]
@@ -137,12 +141,15 @@ test('syncStudentEnrollmentForSemester removes obsolete enrollments and adds mat
           return { action: 'createMany', payload }
         }
       },
-      $transaction: async (operations) => {
-        transactions.push(operations)
-        return operations
+      $executeRaw: async () => 1,
+      $transaction: async (work) => {
+        transactions.push(work)
+        return work(prismaMock)
       }
     }
-  })
+  }
+  const prismaMock = mocks['./prisma']
+  const { syncStudentEnrollmentForSemester } = loadWithMocks(modulePath, mocks)
 
   const result = await syncStudentEnrollmentForSemester({
     studentId: 'student-1',

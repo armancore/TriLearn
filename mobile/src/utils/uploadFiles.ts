@@ -3,6 +3,7 @@ import * as Sharing from 'expo-sharing';
 import * as WebBrowser from 'expo-web-browser';
 
 import { BACKEND_ORIGIN } from '@/src/constants/config';
+import { refreshSessionToken } from '@/src/services/api';
 import { useAuthStore } from '@/src/store/auth.store';
 
 const CLEANUP_DELAY_MS = 5 * 60 * 1000;
@@ -109,18 +110,32 @@ export const downloadFile = async (
   const localUri = `${downloadsDirectory}${Date.now()}_${safeFilename}`;
   let shouldScheduleCleanup = false;
 
+  const download = (token?: string) => FileSystem.downloadAsync(
+    url,
+    localUri,
+    token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+  );
+
   try {
-    const result = await FileSystem.downloadAsync(
-      url,
-      localUri,
-      accessToken
-        ? {
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-            },
-          }
-        : undefined
-    );
+    let result = await download(accessToken);
+
+    // An access token that expired while the screen sat idle is renewed once,
+    // as API requests are, instead of failing while the session is still valid.
+    if (result.status === 401 && accessToken && useAuthStore.getState().refreshToken) {
+      await FileSystem.deleteAsync(localUri, { idempotent: true });
+      if (!isSameSession(sessionVersion, true)) {
+        throw new Error('You signed out while this file was downloading.');
+      }
+      const renewedToken = await refreshSessionToken();
+      if (!isSameSession(sessionVersion, true)) {
+        throw new Error('You signed out while this file was downloading.');
+      }
+      result = await download(renewedToken);
+    }
+
+    if (result.status === 401) {
+      throw new Error('Please log in again to open this file.');
+    }
 
     if (result.status < 200 || result.status >= 300) {
       throw new Error(`Could not download file. Server returned ${result.status}.`);

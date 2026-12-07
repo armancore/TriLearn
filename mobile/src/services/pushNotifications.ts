@@ -91,10 +91,58 @@ export const handlePushNotificationResponse = (response: NotificationResponse): 
 
   useNotificationsStore.getState().markAsRead(notificationId);
   void queryClient.invalidateQueries({ queryKey: ['notifications'] });
-  void api.patch(`/notifications/${notificationId}/read`).catch(() => {});
+  void api.patch<{ unreadCount?: number }>(`/notifications/${notificationId}/read`)
+    .then((reply) => {
+      const remaining = reply.data?.unreadCount;
+      if (typeof remaining === 'number') useNotificationsStore.getState().setUnreadCount(remaining);
+    })
+    .catch(() => {});
 
   if (route) {
     router.push(route);
+  }
+};
+
+// A tap that opens the app arrives before the saved session is restored, when
+// no account is signed in yet. It waits here until the session is known, so a
+// tap addressed to the restoring account is not dropped as someone else's.
+let pushSessionReady = false;
+let pendingResponse: { response: NotificationResponse; consume?: () => void } | null = null;
+const handledResponseKeys = new Set<string>();
+
+const responseKey = (response: NotificationResponse) => (
+  `${response.notification.request.identifier}:${response.actionIdentifier ?? ''}`
+);
+
+/**
+ * Takes a tap on a push. Each tap is handled once: `consume` clears the
+ * platform's saved launch response, so the same tap is not replayed on the
+ * next launch, and a tap reported twice (by the listener and the launch
+ * lookup) is ignored the second time.
+ */
+export const receivePushNotificationResponse = (response: NotificationResponse, consume?: () => void): void => {
+  const key = responseKey(response);
+  if (handledResponseKeys.has(key)) {
+    consume?.();
+    return;
+  }
+  if (!pushSessionReady) {
+    pendingResponse = { response, consume };
+    return;
+  }
+
+  handledResponseKeys.add(key);
+  consume?.();
+  handlePushNotificationResponse(response);
+};
+
+/** Called once the saved session has been restored (or found missing). */
+export const setPushSessionReady = (ready: boolean): void => {
+  pushSessionReady = ready;
+  if (ready && pendingResponse) {
+    const { response, consume } = pendingResponse;
+    pendingResponse = null;
+    receivePushNotificationResponse(response, consume);
   }
 };
 

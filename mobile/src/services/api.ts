@@ -23,6 +23,46 @@ export const resetRefreshState = (): void => {
   refreshVersion = null;
 };
 
+/**
+ * Exchanges the saved refresh token for a new access token, sharing one request
+ * between every caller that needs it. Resolves to the new access token.
+ * Callers must check that a refresh token exists first.
+ */
+export const refreshSessionToken = async (): Promise<string> => {
+  const authState = useAuthStore.getState();
+  const savedRefreshToken = authState.refreshToken;
+  if (!savedRefreshToken) throw new Error('Please log in again.');
+  try {
+    if (!refreshPromise || refreshVersion !== authState.sessionVersion) {
+      refreshVersion = authState.sessionVersion;
+      refreshPromise = refreshAccessToken(savedRefreshToken);
+    }
+
+    const refreshed = await refreshPromise;
+    if (useAuthStore.getState().sessionVersion !== authState.sessionVersion) {
+      await revokeSession(refreshed.accessToken, refreshed.refreshToken ?? savedRefreshToken, null).catch(() => {});
+      throw new Error('Session changed');
+    }
+
+    authState.setTokens({
+      accessToken: refreshed.accessToken,
+      refreshToken: refreshed.refreshToken ?? savedRefreshToken,
+    });
+    updateSocketToken(refreshed.accessToken);
+    refreshPromise = null;
+    return refreshed.accessToken;
+  } catch (refreshError) {
+    refreshPromise = null;
+    if (useAuthStore.getState().sessionVersion !== authState.sessionVersion) throw refreshError;
+    // Only a definitive refusal signs the user out. A dropped connection,
+    // 429 or 503 keeps the saved session so the next request can refresh.
+    if (isSessionRejected(refreshError)) {
+      authState.clearSession();
+    }
+    throw refreshError;
+  }
+};
+
 export const api = axios.create({
   baseURL: API_BASE_URL,
   timeout: 15000,
@@ -85,27 +125,10 @@ api.interceptors.response.use(
     originalRequest._retry = true;
 
     try {
-      if (!refreshPromise || refreshVersion !== authState.sessionVersion) {
-        refreshVersion = authState.sessionVersion;
-        refreshPromise = refreshAccessToken(authState.refreshToken);
-      }
-
-      const refreshed = await refreshPromise;
-      if (useAuthStore.getState().sessionVersion !== authState.sessionVersion) {
-        await revokeSession(refreshed.accessToken, refreshed.refreshToken ?? authState.refreshToken, null).catch(() => {});
-        return Promise.reject(new Error('Session changed'));
-      }
-      const nextRefreshToken = refreshed.refreshToken ?? authState.refreshToken;
-
-      authState.setTokens({
-        accessToken: refreshed.accessToken,
-        refreshToken: nextRefreshToken,
-      });
-      updateSocketToken(refreshed.accessToken);
-      refreshPromise = null;
+      const accessToken = await refreshSessionToken();
 
       originalRequest.headers = originalRequest.headers ?? {};
-      (originalRequest.headers as Record<string, string>).Authorization = `Bearer ${refreshed.accessToken}`;
+      (originalRequest.headers as Record<string, string>).Authorization = `Bearer ${accessToken}`;
       (originalRequest.headers as Record<string, string>)['X-Client-Type'] = CLIENT_TYPE;
       (originalRequest.headers as Record<string, string>)['X-Client-Version'] = APP_VERSION;
       (originalRequest.headers as Record<string, string>)['X-App-Version'] = APP_VERSION;
@@ -113,13 +136,6 @@ api.interceptors.response.use(
 
       return api(originalRequest);
     } catch (refreshError) {
-      refreshPromise = null;
-      if (useAuthStore.getState().sessionVersion !== authState.sessionVersion) return Promise.reject(refreshError);
-      // Only a definitive refusal signs the user out. A dropped connection,
-      // 429 or 503 keeps the saved session so the next request can refresh.
-      if (isSessionRejected(refreshError)) {
-        authState.clearSession();
-      }
       return Promise.reject(refreshError);
     }
   },

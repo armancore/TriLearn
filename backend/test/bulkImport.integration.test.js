@@ -713,3 +713,59 @@ test('a queued coordinator import is cancelled after the coordinator changes dep
     await fs.promises.rm(file.path, { force: true })
   }
 })
+
+test('a queued import claims its upload under the id of the job that reads it', async () => {
+  const { prisma } = createPrismaMock()
+  const claims = []
+  prisma.uploadedFile.updateMany = async (payload) => { claims.push(payload); return { count: 1 } }
+  const added = []
+  const { queueModule } = createNotificationQueueMock()
+  const add = queueModule.notificationQueue.add
+  queueModule.notificationQueue.add = async (name, payload, options) => {
+    added.push(options)
+    return add(name, payload)
+  }
+  const { importStudents } = loadWithMocks(resolveFromTest('src', 'controllers', 'bulkImport.controller.js'), createServiceMocks(prisma, queueModule))
+  const res = createResponse()
+  await importStudents({
+    file: { path: '/uploads/claimed.csv', filename: 'claimed.csv', originalname: 'claimed.csv', mimetype: 'text/csv', size: 10 },
+    user: { id: 'admin-1', role: 'ADMIN' }
+  }, res)
+
+  assert.equal(res.statusCode, 202)
+  assert.equal(claims.length, 1)
+  assert.deepEqual(claims[0].where, { fileName: 'claimed.csv', entityType: null })
+  assert.equal(claims[0].data.entityType, 'STUDENT_IMPORT')
+  assert.equal(claims[0].data.entityId, added[0].jobId)
+})
+
+test('a coordinator who changed department sees import counts but not the students', async () => {
+  const { prisma } = createPrismaMock()
+  const { jobs, queueModule } = createNotificationQueueMock()
+  const job = await queueModule.notificationQueue.add('bulk-student-import', {
+    user: { id: 'coordinator-1', role: 'COORDINATOR' },
+    coordinator: { id: 'coordinator-profile-1', department: 'Computer Science', departments: ['Computer Science'] }
+  })
+  jobs.get(job.id).returnvalue = {
+    message: 'Import finished',
+    summary: { processed: 1, created: 1, failed: 0 },
+    created: [{ email: 'asha@example.edu', studentId: 'CS-001' }]
+  }
+  const { getStudentImportJob } = loadWithMocks(resolveFromTest('src', 'controllers', 'bulkImport.controller.js'), createServiceMocks(prisma, queueModule))
+
+  const stayed = createResponse()
+  await getStudentImportJob({
+    params: { jobId: job.id },
+    user: { id: 'coordinator-1', role: 'COORDINATOR' },
+    coordinator: { department: 'Computer Science', departments: ['Computer Science'] }
+  }, stayed)
+  assert.equal(stayed.body.result.created.length, 1)
+
+  const moved = createResponse()
+  await getStudentImportJob({
+    params: { jobId: job.id },
+    user: { id: 'coordinator-1', role: 'COORDINATOR' },
+    coordinator: { department: 'Business Administration', departments: ['Business Administration'] }
+  }, moved)
+  assert.deepEqual(moved.body.result, { message: 'Import finished', summary: { processed: 1, created: 1, failed: 0 } })
+})

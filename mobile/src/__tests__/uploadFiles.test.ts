@@ -52,6 +52,12 @@ jest.mock('@/src/services/queryClient', () => ({
   },
 }));
 
+const mockRefreshSessionToken = jest.fn(async () => 'renewed-access-token');
+
+jest.mock('@/src/services/api', () => ({
+  refreshSessionToken: () => mockRefreshSessionToken(),
+}));
+
 jest.mock('@/src/constants/config', () => ({
   BACKEND_ORIGIN: 'https://api.trilearn.test',
 }));
@@ -100,6 +106,28 @@ describe('openAuthenticatedUpload', () => {
         },
       }
     );
+  });
+
+  it('renews an expired access token once and downloads again', async () => {
+    mockDownloadAsync.mockImplementationOnce(async () => ({ status: 401, uri: 'file://download.pdf' }));
+
+    await openAuthenticatedUpload('/api/v1/uploads/week-1.pdf');
+
+    expect(mockRefreshSessionToken).toHaveBeenCalledTimes(1);
+    expect(mockDownloadAsync).toHaveBeenCalledTimes(2);
+    expect(mockDownloadAsync.mock.calls[1]?.[2]).toEqual({ headers: { Authorization: 'Bearer renewed-access-token' } });
+    expect(mockShareAsync).toHaveBeenCalled();
+  });
+
+  it('asks the user to sign in again when the renewed token is refused too', async () => {
+    mockDownloadAsync
+      .mockImplementationOnce(async () => ({ status: 401, uri: 'file://download.pdf' }))
+      .mockImplementationOnce(async () => ({ status: 401, uri: 'file://download.pdf' }));
+
+    await expect(openAuthenticatedUpload('/api/v1/uploads/week-1.pdf')).rejects.toThrow('log in again');
+
+    expect(mockRefreshSessionToken).toHaveBeenCalledTimes(1);
+    expect(mockShareAsync).not.toHaveBeenCalled();
   });
 
   it('downloads into the cache folder rather than backed-up documents', async () => {

@@ -353,3 +353,45 @@ test('token refresh replaces the expiration timer and expired passive sockets di
     assert.equal(refreshed.connected, true)
   } finally { await h.close() }
 })
+
+test('an instance that started during a Redis outage installs the adapter once Redis is back', async (t) => {
+  const http = require('node:http')
+  const { Adapter } = createRequire(require.resolve('socket.io'))('socket.io-adapter')
+  const previousUrl = process.env.REDIS_URL
+  const previousRetry = process.env.SOCKET_ADAPTER_RETRY_MS
+  process.env.SOCKET_ADAPTER_RETRY_MS = '20'
+  t.after(() => {
+    if (previousRetry === undefined) delete process.env.SOCKET_ADAPTER_RETRY_MS
+    else process.env.SOCKET_ADAPTER_RETRY_MS = previousRetry
+    if (previousUrl === undefined) delete process.env.REDIS_URL
+    else process.env.REDIS_URL = previousUrl
+  })
+
+  let redisUp = false
+  const installs = []
+  const subscriber = { on: () => {}, connect: async () => {}, quit: async () => {}, destroy: () => {} }
+  const publisher = { duplicate: () => subscriber }
+  const realtime = loadWithMocks(path.resolve(__dirname, '../src/utils/realtime.js'), {
+    './redis': {
+      isRedisConfigured: () => true,
+      getReadyRedisClient: async () => (redisUp ? publisher : null)
+    },
+    '@socket.io/redis-adapter': {
+      createAdapter: (pub, sub) => { installs.push({ pub, sub }); return Adapter }
+    }
+  })
+
+  const server = http.createServer()
+  await realtime.initRealtime({ server })
+  t.after(() => realtime.closeRealtime())
+  assert.equal(installs.length, 0)
+
+  redisUp = true
+  for (let waited = 0; installs.length === 0 && waited < 2000; waited += 20) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  await new Promise((resolve) => setTimeout(resolve, 100))
+
+  assert.equal(installs.length, 1)
+  assert.equal(installs[0].sub, subscriber)
+})

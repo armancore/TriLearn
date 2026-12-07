@@ -16,6 +16,13 @@ const loadWithMocks = (targetPath, mocks) => {
   const previousCacheKeys = new Set(Object.keys(require.cache))
   const touched = []
 
+  // Services run related writes in a transaction; a plain prisma mock stands in
+  // for its own transaction client.
+  const prismaMock = mocks['../utils/prisma']
+  if (prismaMock && typeof prismaMock === 'object' && !prismaMock.$transaction) {
+    prismaMock.$transaction = async (work) => (typeof work === 'function' ? work(prismaMock) : Promise.all(work))
+  }
+
   const mockEntries = Object.entries(mocks)
   if (mocks['./shared']) {
     mockEntries.push(['../../services/attendance/shared.service', mocks['./shared']])

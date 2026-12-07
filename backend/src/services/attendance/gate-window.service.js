@@ -234,8 +234,10 @@ const syncClosedRoutineAbsences = async (referenceDate = new Date()) => {
     return
   }
 
+  // Graduates are no longer on any timetable, so they collect no absences.
   const students = await prisma.student.findMany({
     where: {
+      isGraduated: false,
       user: { isActive: true, deletedAt: null }
     },
     select: {

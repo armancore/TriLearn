@@ -55,8 +55,18 @@ export default function NotificationsScreen({
   emptyDescription,
 }: NotificationsScreenProps) {
   const { colors } = useTheme();
-  const { notifications, unreadCount, isLoading, isError, refetch, markAsRead, markAllAsRead } =
-    useNotifications();
+  const {
+    notifications,
+    unreadCount,
+    isLoading,
+    isError,
+    refetch,
+    markAsRead,
+    markAllAsRead,
+    hasMore,
+    isLoadingMore,
+    loadMore,
+  } = useNotifications();
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [readingId, setReadingId] = useState<string | null>(null);
   const [isMarkingAll, setIsMarkingAll] = useState(false);
@@ -118,6 +128,24 @@ export default function NotificationsScreen({
         }}
         data={notifications}
         keyExtractor={(item) => item.id}
+        onEndReached={loadMore}
+        onEndReachedThreshold={0.5}
+        ListFooterComponent={
+          hasMore ? (
+            <View style={{ paddingTop: 6 }}>
+              <Button
+                accessibilityHint="Loads older notifications"
+                fullWidth={false}
+                icon="chevron-down"
+                label="Load older"
+                loading={isLoadingMore}
+                onPress={loadMore}
+                size="sm"
+                variant="ghost"
+              />
+            </View>
+          ) : null
+        }
         ListEmptyComponent={
           isLoading ? (
             <SkeletonList count={4} />

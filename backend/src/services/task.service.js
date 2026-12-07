@@ -7,6 +7,18 @@ const { sanitizePlainText } = require('../utils/sanitize')
 const { errorInfo } = require('../utils/errorInfo')
 const { lockSubjectAuthority } = require('../utils/subjectLock')
 
+/**
+ * Whether the acting instructor still teaches the subject, read under a share
+ * lock that holds until the caller's transaction ends.
+ * @param {import('@prisma/client').Prisma.TransactionClient} tx
+ * @param {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} context
+ * @param {string} subjectId
+ */
+const stillTeachesSubject = async (tx, context, subjectId) => {
+  const subject = await lockSubjectAuthority(tx, subjectId)
+  return Boolean(subject && context.instructor?.id && subject.instructorId === context.instructor.id)
+}
+
 const resolveInstructorTaskSubject = async (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, /** @type {string} */ subjectId) => {
   const { user, instructor } = context
 
@@ -221,20 +233,26 @@ const updateTask = async (/** @type {ReturnType<typeof import('../utils/controll
     return result.withStatus(access.error.status, { message: access.error.message })
   }
 
-  // The task, the retired question paper and the new one change together.
+  // The task, the retired question paper and the new one change together. The
+  // paper is written only when one was uploaded, so a text edit cannot restore
+  // a paper another edit has just replaced.
   const updated = await prisma.$transaction(async (tx) => {
+    if (!await stillTeachesSubject(tx, context, task.subjectId)) return null
     const saved = await tx.task.update({
       where: { id },
       data: {
         title: sanitizePlainText(title),
         description: sanitizePlainText(description),
-        questionPdfUrl: questionPdfUrl || task.questionPdfUrl,
+        ...(questionPdfUrl ? { questionPdfUrl } : {}),
         dueDate: new Date(dueDate)
       }
     })
     await attachUploadedFileToEntity(context.file, 'TASK', saved.id, tx)
     return saved
   })
+  if (!updated) {
+    return result.withStatus(403, { message: 'You can only manage tasks for your assigned subjects' })
+  }
 
   result.ok({ message: 'Task updated successfully!', task: updated })
 }
@@ -252,7 +270,16 @@ const deleteTask = async (/** @type {ReturnType<typeof import('../utils/controll
     return result.withStatus(access.error.status, { message: access.error.message })
   }
 
-  await prisma.task.delete({ where: { id } })
+  // Checked again under the subject lock, so a handover that commits after the
+  // check above cannot let the former instructor delete the task.
+  const deleted = await prisma.$transaction(async (tx) => {
+    if (!await stillTeachesSubject(tx, context, task.subjectId)) return false
+    await tx.task.delete({ where: { id } })
+    return true
+  })
+  if (!deleted) {
+    return result.withStatus(403, { message: 'You can only manage tasks for your assigned subjects' })
+  }
   result.ok({ message: 'Task deleted successfully!' })
 }
 

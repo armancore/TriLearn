@@ -524,7 +524,8 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for Docker setup and local dev.
 | JWT_REFRESH_SECRET | Yes | Secret used to sign rotating refresh tokens. |
 | QR_SIGNING_SECRET | Yes | Secret used to sign digital student ID and attendance QR payloads. |
 | LOGIN_CAPTCHA_SECRET | Yes | Secret used to sign login captcha challenges. |
-| FRONTEND_URL | Yes | Trusted frontend origin for CORS, password reset links, and browser Socket.IO connections. |
+| FRONTEND_URL | Yes | Trusted frontend origins (comma separated) for CORS, CSRF and browser Socket.IO connections. |
+| PUBLIC_APP_URL | No | The single web app address used in password reset, email verification and admissions links. Defaults to the first FRONTEND_URL entry. |
 | NODE_ENV | Yes | Runtime mode, normally development, test, or production. |
 | REDIS_URL | Production | Redis connection string for JTI revocation, rate limits, Socket.IO scaling, and BullMQ. |
 | S3_BUCKET | Production | S3-compatible bucket; local disk is development-only. |

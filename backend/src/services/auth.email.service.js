@@ -14,6 +14,7 @@ const { hashPassword } = require('../utils/security')
 const { normalizeEmail } = require('../utils/adminHelpers')
 const { hashToken } = require('../utils/token')
 const { waitForMinimumDuration } = require('./auth.shared.service')
+const { buildPublicAppLink } = require('../utils/publicUrl')
 
 const isPasswordResetEnabled = () => process.env.ENABLE_PASSWORD_RESET === 'true'
 const FORGOT_PASSWORD_MIN_RESPONSE_MS = 75
@@ -97,7 +98,7 @@ const forgotPassword = async (context, result = createServiceResponder()) => {
       }
     })
 
-    const resetUrl = `${process.env.FRONTEND_URL}/reset-password?token=${resetToken}`
+    const resetUrl = buildPublicAppLink('/reset-password', { token: resetToken })
     const { subject, html, text } = passwordResetTemplate({
       name: user.name,
       resetUrl

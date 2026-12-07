@@ -4,6 +4,7 @@ const logger = require('./logger')
 const DEFAULT_REDIS_CONNECT_TIMEOUT_MS = 5_000
 const DEFAULT_REDIS_READY_TIMEOUT_MS = 2_000
 const DEFAULT_REDIS_PING_INTERVAL_MS = 30_000
+const DEFAULT_REDIS_COMMAND_TIMEOUT_MS = 2_000
 
 /** @type {ReturnType<typeof createClient> | null} */
 let redisClient = null
@@ -34,6 +35,53 @@ const markConnectionLost = () => {
   redisClientReady = false
 }
 
+const getCommandTimeoutMs = () => parsePositiveInteger(process.env.REDIS_COMMAND_TIMEOUT_MS, DEFAULT_REDIS_COMMAND_TIMEOUT_MS)
+
+class RedisCommandTimeoutError extends Error {
+  constructor(/** @type {number} */ timeoutMs) {
+    super(`Redis did not answer within ${timeoutMs}ms`)
+    this.name = 'RedisCommandTimeoutError'
+  }
+}
+
+/**
+ * Gives every command a deadline for its reply. node-redis only times out
+ * commands still waiting to be written: once sent, a command on a socket that
+ * stays open but never answers would wait forever, and so would the request
+ * behind it. A missed deadline drops the socket, which rejects everything else
+ * waiting on it, and the next caller connects again.
+ * @param {any} client A node-redis client.
+ */
+const enforceCommandDeadline = (client) => {
+  if (typeof client.sendCommand !== 'function') return
+  /** @type {any} */
+  const patchable = client
+  const sendCommand = client.sendCommand.bind(client)
+  patchable.sendCommand = (/** @type {any} */ args, /** @type {any} */ options) => {
+    const reply = sendCommand(args, options)
+    const timeoutMs = getCommandTimeoutMs()
+    /** @type {NodeJS.Timeout | undefined} */
+    let timer
+    const deadline = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => {
+        // The reply is abandoned; its eventual rejection must not go unhandled.
+        reply.catch(() => {})
+        markConnectionLost()
+        logger.warn('Redis command timed out; dropping the connection', { timeoutMs })
+        if (client.isOpen) {
+          try {
+            client.destroy()
+          } catch (error) {
+            logger.warn('Could not drop a stalled Redis connection', { message: /** @type {Error} */ (error).message })
+          }
+        }
+        reject(new RedisCommandTimeoutError(timeoutMs))
+      }, timeoutMs)
+    })
+    return Promise.race([reply, deadline]).finally(() => clearTimeout(timer))
+  }
+}
+
 const ensureRedisClient = () => {
   if (shouldDisableRedis() || !isRedisConfigured()) {
     return null
@@ -45,9 +93,14 @@ const ensureRedisClient = () => {
       socket: {
         connectTimeout: parsePositiveInteger(process.env.REDIS_CONNECT_TIMEOUT_MS, DEFAULT_REDIS_CONNECT_TIMEOUT_MS)
       },
+      // Commands issued while disconnected fail at once instead of queueing
+      // without bound, and a command still unsent after the deadline is dropped.
+      disableOfflineQueue: true,
+      commandOptions: { timeout: getCommandTimeoutMs() },
       // Notices a half-open connection and replaces it instead of leaving it to hang.
       pingInterval: parsePositiveInteger(process.env.REDIS_PING_INTERVAL_MS, DEFAULT_REDIS_PING_INTERVAL_MS)
     })
+    enforceCommandDeadline(redisClient)
     redisClient.on('ready', () => {
       redisClientReady = true
       redisConnectionFailing = false
@@ -170,6 +223,8 @@ const warmRedisConnection = async ({ context = 'startup' } = {}) => {
 }
 
 module.exports = {
+  RedisCommandTimeoutError,
+  enforceCommandDeadline,
   isRedisConfigured,
   getRedisClient,
   getReadyRedisClient,

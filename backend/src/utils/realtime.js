@@ -15,6 +15,10 @@ let io = null
 /** @type {ReturnType<typeof import("./redis").getRedisClient>} */
 let redisAdapterSubClient = null
 let memoryAdapterWarningShown = false
+/** @type {NodeJS.Timeout | null} */
+let adapterRetryTimer = null
+/** @type {Promise<boolean> | null} */
+let adapterAttempt = null
 const socketSessions = new WeakMap(/** @type {[import("socket.io").Socket, {token: string, expiresAt: number, timer: NodeJS.Timeout}][]} */ ([]))
 const AUTHORIZED_DELIVERY_EVENT = 'trilearn:authorized-delivery'
 const socketEventCounts = new Map(/** @type {[string, {count: number, windowStart: number}][]} */ ([]))
@@ -25,6 +29,7 @@ const parsePositiveInteger = (/** @type {string | undefined} */ value, /** @type
 const SOCKET_EVENT_RATE_LIMIT_MAX = parsePositiveInteger(process.env.SOCKET_EVENT_RATE_LIMIT_MAX, 60)
 const SOCKET_EVENT_RATE_LIMIT_WINDOW_MS = parsePositiveInteger(process.env.SOCKET_EVENT_RATE_LIMIT_WINDOW_MS, 10_000)
 const SOCKET_MAX_HTTP_BUFFER_SIZE = parsePositiveInteger(process.env.SOCKET_MAX_HTTP_BUFFER_SIZE, 1_000_000)
+const SOCKET_ADAPTER_RETRY_MS = parsePositiveInteger(process.env.SOCKET_ADAPTER_RETRY_MS, 15_000)
 
 const getRoomName = (/** @type {string} */ userId) => `user:${userId}`
 
@@ -236,19 +241,15 @@ const isSocketPacketWithinSizeLimit = (/** @type {import("socket.io").Event} */ 
   }
 }
 
-const attachRedisAdapter = async (/** @type {import("socket.io").Server} */ socketServer) => {
-  if (!isRedisConfigured()) {
-    if (!memoryAdapterWarningShown) {
-      memoryAdapterWarningShown = true
-      logger.warn('Warning: REDIS_URL not set - Socket.io uses the per-process in-memory adapter that is not shared across cluster workers or instances')
-    }
-
-    return
-  }
-
+/**
+ * Installs the Redis adapter. Returns whether this instance now shares delivery
+ * with the others; false means it should be tried again.
+ * @param {import("socket.io").Server} socketServer
+ */
+const attachRedisAdapter = async (socketServer) => {
   const pubClient = await getReadyRedisClient({ context: 'Socket.io Redis adapter publisher' })
   if (!pubClient) {
-    return
+    return false
   }
 
   const subClient = pubClient.duplicate()
@@ -258,8 +259,15 @@ const attachRedisAdapter = async (/** @type {import("socket.io").Server} */ sock
 
   try {
     await subClient.connect()
+    if (io !== socketServer) {
+      // The server closed while this attempt was connecting.
+      await subClient.quit().catch(() => subClient.destroy())
+      return true
+    }
     socketServer.adapter(createAdapter(pubClient, subClient))
     redisAdapterSubClient = subClient
+    logger.info('Socket.io Redis adapter installed')
+    return true
   } catch (error) {
     logger.warn(`Warning: Socket.io Redis adapter unavailable, falling back to in-memory adapter (${errorInfo(error).message})`)
     try {
@@ -267,7 +275,45 @@ const attachRedisAdapter = async (/** @type {import("socket.io").Server} */ sock
     } catch {
       subClient.destroy()
     }
+    return false
   }
+}
+
+/**
+ * Installs the Redis adapter, and keeps trying while Redis is unavailable so an
+ * instance that started during an outage joins cross-instance delivery once
+ * Redis is back instead of staying local until a restart. One attempt runs at a
+ * time, so the instance ends up with a single subscriber.
+ * @param {import("socket.io").Server} socketServer
+ */
+const installRedisAdapter = (socketServer) => {
+  if (!isRedisConfigured()) {
+    if (!memoryAdapterWarningShown) {
+      memoryAdapterWarningShown = true
+      logger.warn('Warning: REDIS_URL not set - Socket.io uses the per-process in-memory adapter that is not shared across cluster workers or instances')
+    }
+    return Promise.resolve(false)
+  }
+  if (redisAdapterSubClient) return Promise.resolve(true)
+  if (adapterAttempt) return adapterAttempt
+
+  adapterAttempt = attachRedisAdapter(socketServer)
+    .catch((error) => {
+      logger.warn(`Warning: Socket.io Redis adapter installation failed (${errorInfo(error).message})`)
+      return false
+    })
+    .then((installed) => {
+      adapterAttempt = null
+      if (!installed && io === socketServer && !adapterRetryTimer) {
+        adapterRetryTimer = setTimeout(() => {
+          adapterRetryTimer = null
+          if (io === socketServer) void installRedisAdapter(socketServer)
+        }, SOCKET_ADAPTER_RETRY_MS)
+        adapterRetryTimer.unref?.()
+      }
+      return installed
+    })
+  return adapterAttempt
 }
 
 /** @param {{server: import("http").Server, allowedOrigins?: string[]}} options */
@@ -285,7 +331,7 @@ const initRealtime = async ({ server, allowedOrigins = [] }) => {
     }
   })
 
-  await attachRedisAdapter(io)
+  await installRedisAdapter(io)
   io.on(AUTHORIZED_DELIVERY_EVENT, (userId, eventName, payload) => {
     void deliverToLocalUser(userId, eventName, payload)
   })
@@ -402,6 +448,10 @@ const closeRealtime = async () => {
 
   await io.close()
   io = null
+  if (adapterRetryTimer) {
+    clearTimeout(adapterRetryTimer)
+    adapterRetryTimer = null
+  }
   if (redisAdapterSubClient) {
     try {
       await redisAdapterSubClient.quit()

@@ -149,9 +149,14 @@ const AppShell = ({
 
   const markNotificationRead = async (notification) => {
     try {
-      await api.patch(`/notifications/${notification.id}/read`)
+      const response = await api.patch(`/notifications/${notification.id}/read`)
       setNotifications((current) => current.filter((item) => item.id !== notification.id))
-      setUnreadCount((current) => Math.max(0, current - (notification.isRead ? 0 : 1)))
+      // The server's remaining count, as the socket event carries: setting it
+      // twice is harmless, where subtracting on both paths counted the read twice.
+      const remaining = response?.data?.unreadCount
+      if (typeof remaining === 'number') {
+        setUnreadCount(Math.max(0, remaining))
+      }
 
       if (notification.link && notification.link.startsWith('/')) {
         navigate(notification.link)

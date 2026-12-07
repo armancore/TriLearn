@@ -76,5 +76,66 @@ test('scheduleMaintenance runs closed-routine absence sync on startup', async ()
   await new Promise((resolve) => setTimeout(resolve, 0))
   maintenance.stop()
 
-  assert.equal(syncCalls, 1)
+  // Yesterday is settled again first, then today.
+  assert.equal(syncCalls, 2)
+})
+
+const loadAbsenceCatchUp = () => {
+  const references = []
+  const { runClosedRoutineAbsenceSync } = loadWithMocks(resolveFromTest('src', 'utils', 'maintenance.js'), {
+    './logger': { info: () => {}, warn: () => {}, error: () => {} },
+    '../controllers/attendance/shared': {
+      syncClosedRoutineAbsences: async (referenceDate) => { references.push(referenceDate) }
+    }
+  })
+  return { runClosedRoutineAbsenceSync, references }
+}
+
+test('a campus day missed during an outage is settled when the job runs again', async () => {
+  const previousTimezone = process.env.ATTENDANCE_TIMEZONE
+  process.env.ATTENDANCE_TIMEZONE = 'Asia/Kathmandu'
+  try {
+    const { runClosedRoutineAbsenceSync, references } = loadAbsenceCatchUp()
+    // 3 December was settled; the job then could not run until 6 December.
+    const state = { settledThrough: new Date('2026-12-02T18:15:00.000Z') }
+
+    await runClosedRoutineAbsenceSync(state, new Date('2026-12-06T04:00:00.000Z'))
+
+    const days = references.map((date) => date.toISOString())
+    assert.deepEqual(days, [
+      '2026-12-04T18:14:59.999Z', // end of 4 December, Kathmandu time
+      '2026-12-05T18:14:59.999Z', // end of 5 December
+      '2026-12-06T04:00:00.000Z' // today so far
+    ])
+    assert.equal(state.settledThrough.toISOString(), '2026-12-04T18:15:00.000Z')
+  } finally {
+    if (previousTimezone === undefined) delete process.env.ATTENDANCE_TIMEZONE
+    else process.env.ATTENDANCE_TIMEZONE = previousTimezone
+  }
+})
+
+test('a failed day stays unsettled and is retried on the next run', async () => {
+  const previousTimezone = process.env.ATTENDANCE_TIMEZONE
+  process.env.ATTENDANCE_TIMEZONE = 'Asia/Kathmandu'
+  try {
+    let fail = true
+    const { runClosedRoutineAbsenceSync } = loadWithMocks(resolveFromTest('src', 'utils', 'maintenance.js'), {
+      './logger': { info: () => {}, warn: () => {}, error: () => {} },
+      '../controllers/attendance/shared': {
+        syncClosedRoutineAbsences: async () => { if (fail) throw new Error('database unavailable') }
+      }
+    })
+    // 3 December is settled; 4 December is not.
+    const state = { settledThrough: new Date('2026-12-02T18:15:00.000Z') }
+
+    await assert.rejects(runClosedRoutineAbsenceSync(state, new Date('2026-12-05T04:00:00.000Z')))
+    assert.equal(state.settledThrough.toISOString(), '2026-12-02T18:15:00.000Z')
+
+    fail = false
+    await runClosedRoutineAbsenceSync(state, new Date('2026-12-05T04:05:00.000Z'))
+    assert.equal(state.settledThrough.toISOString(), '2026-12-03T18:15:00.000Z')
+  } finally {
+    if (previousTimezone === undefined) delete process.env.ATTENDANCE_TIMEZONE
+    else process.env.ATTENDANCE_TIMEZONE = previousTimezone
+  }
 })

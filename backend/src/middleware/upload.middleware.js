@@ -341,6 +341,11 @@ const validateUploadedPdf = async (/** @type {import('express').Request} */ req,
     next()
   } catch (error) {
     logger.error(errorInfo(error).message, { stack: errorInfo(error).stack })
+    // A file stored before a later step failed (registering it, say) is
+    // removed here: without a registry row nothing else would find it.
+    if (req.file?.path) {
+      await deleteFile(req.file.path).catch(() => {})
+    }
     res.status(400).json({ message: 'Unable to validate uploaded file' })
   }
 }
@@ -459,6 +464,11 @@ const validateUploadedSpreadsheet = async (/** @type {import('express').Request}
       })
     }
 
+    // Recorded as the type the content was checked to be, not the label the
+    // client sent, so later handling does not depend on that label.
+    req.file.mimetype = isCsv && !isAllowedSpreadsheetType
+      ? 'text/csv'
+      : detectedType?.mime || req.file.mimetype
     const fileName = generateUploadedFileName(req.file.originalname)
     const storedFile = await storeValidatedUpload(req.file.buffer, fileName, req.file.mimetype)
 

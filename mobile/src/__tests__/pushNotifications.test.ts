@@ -5,7 +5,9 @@ import {
   handlePushNotificationResponse,
   handleReceivedPushNotification,
   isForSignedInAccount,
+  receivePushNotificationResponse,
   routeForNotification,
+  setPushSessionReady,
 } from '@/src/services/pushNotifications';
 import type { NotificationItem } from '@/src/types/notification';
 
@@ -28,6 +30,7 @@ jest.mock('@/src/store/notifications.store', () => ({
     getState: () => ({
       addNotification: mockAddNotification,
       markAsRead: mockMarkAsRead,
+      setUnreadCount: jest.fn(),
     }),
   },
 }));
@@ -111,5 +114,32 @@ describe('push notifications after an account switch', () => {
     expect(isForSignedInAccount(pushFor('user-b'))).toBe(true);
     expect(isForSignedInAccount(pushFor('user-a'))).toBe(false);
     expect(isForSignedInAccount(pushFor())).toBe(false);
+  });
+});
+
+describe('a tap that launches the app', () => {
+  it('waits for the session to be restored, then is handled once and consumed', () => {
+    const { router } = jest.requireMock('expo-router') as { router: { push: jest.Mock } };
+    router.push.mockClear();
+    const consume = jest.fn();
+    const launchTap = {
+      notification: { ...pushFor('user-b'), request: { ...pushFor('user-b').request, identifier: 'launch-1' } },
+      actionIdentifier: 'default',
+    } as unknown as NotificationResponse;
+
+    setPushSessionReady(false);
+    mockSignedInUserId = null;
+    receivePushNotificationResponse(launchTap, consume);
+    expect(router.push).not.toHaveBeenCalled();
+
+    // The saved session for user-b is restored.
+    mockSignedInUserId = 'user-b';
+    setPushSessionReady(true);
+    expect(router.push).toHaveBeenCalledTimes(1);
+    expect(consume).toHaveBeenCalledTimes(1);
+
+    // The same tap reported again (listener and launch lookup) does nothing more.
+    receivePushNotificationResponse(launchTap, consume);
+    expect(router.push).toHaveBeenCalledTimes(1);
   });
 });

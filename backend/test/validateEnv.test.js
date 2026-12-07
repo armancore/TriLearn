@@ -48,6 +48,7 @@ const baseEnv = {
 
 const productionEnv = {
   NODE_ENV: 'production',
+  FRONTEND_URL: 'https://app.example.edu',
   REDIS_URL: 'redis://localhost:6379',
   HEALTHCHECK_KEY: 'h'.repeat(32),
   MAIL_FROM: 'TriLearn <no-reply@example.com>',
@@ -421,6 +422,18 @@ test('validateEnv refuses an access-token lifetime longer than revocations are k
 
   try {
     assert.throws(() => validateEnv(), /FATAL: ACCESS_TOKEN_EXPIRES_IN must not exceed 24h/)
+  } finally {
+    restoreEnv(originalEnv)
+  }
+})
+
+test('validateEnv refuses a production link origin that is not https', async () => {
+  const originalEnv = { ...process.env }
+  Object.assign(process.env, baseEnv, { ...productionEnv, FRONTEND_URL: 'http://app.example.edu,https://app.example.edu' })
+  delete process.env.PUBLIC_APP_URL
+
+  try {
+    assert.throws(() => validateEnv(), /FATAL: PUBLIC_APP_URL must use https in production/)
   } finally {
     restoreEnv(originalEnv)
   }

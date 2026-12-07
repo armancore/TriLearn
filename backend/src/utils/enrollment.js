@@ -1,5 +1,27 @@
 const prisma = require('./prisma')
 
+/** @typedef {import('@prisma/client').Prisma.TransactionClient} TransactionClient */
+
+/**
+ * Runs an enrollment reconciliation under one lock shared by every cohort
+ * change. Pass the transaction that changed the student or subject: the
+ * reconciliation then commits with that change, and whichever of two
+ * overlapping changes takes the lock second reads the first one's committed
+ * cohort, so no stale enrollment survives the pair. Without a transaction
+ * one is opened here.
+ * @template T
+ * @param {TransactionClient | typeof prisma} client
+ * @param {(tx: TransactionClient) => Promise<T>} work
+ * @returns {Promise<T>}
+ */
+const withEnrollmentLock = (client, work) => {
+  const run = async (/** @type {TransactionClient} */ tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('trilearn:enrollment'))`
+    return work(tx)
+  }
+  return client === prisma ? prisma.$transaction(run) : run(/** @type {TransactionClient} */ (client))
+}
+
 const getMatchingSubjectFilter = (/** @type {number} */ semester, /** @type {string | null | undefined} */ department) => ({
   semester,
   OR: [
@@ -33,13 +55,13 @@ const enrollStudentInMatchingSubjects = async (/** @type {{studentId: string, se
   }
 }
 
-const syncStudentEnrollmentForSemester = async (/** @type {{studentId: string, semester: number, department?: string | null}} */ { studentId, semester, department }) => {
+const syncStudentEnrollmentForSemester = (/** @type {{studentId: string, semester: number, department?: string | null}} */ { studentId, semester, department }, /** @type {TransactionClient | typeof prisma} */ client = prisma) => withEnrollmentLock(client, async (tx) => {
   const [matchingSubjects, existingEnrollments] = await Promise.all([
-    prisma.subject.findMany({
+    tx.subject.findMany({
       where: getMatchingSubjectFilter(/** @type {number} */ semester, /** @type {string | null | undefined} */ department),
       select: { id: true }
     }),
-    prisma.subjectEnrollment.findMany({
+    tx.subjectEnrollment.findMany({
       where: { studentId },
       select: {
         subjectId: true,
@@ -59,21 +81,19 @@ const syncStudentEnrollmentForSemester = async (/** @type {{studentId: string, s
     .filter((enrollment) => !matchingSubjectIdSet.has(enrollment.subjectId))
     .map((enrollment) => enrollment.subjectId)
 
-  await prisma.$transaction([
-    prisma.subjectEnrollment.deleteMany({
-      where: {
-        studentId,
-        ...(obsoleteSubjectIds.length > 0 ? { subjectId: { in: obsoleteSubjectIds } } : { subjectId: { in: [] } })
-      }
-    }),
-    prisma.subjectEnrollment.createMany({
-      data: matchingSubjectIds.map((subjectId) => ({
-        subjectId,
-        studentId
-      })),
-      skipDuplicates: true
-    })
-  ])
+  await tx.subjectEnrollment.deleteMany({
+    where: {
+      studentId,
+      ...(obsoleteSubjectIds.length > 0 ? { subjectId: { in: obsoleteSubjectIds } } : { subjectId: { in: [] } })
+    }
+  })
+  await tx.subjectEnrollment.createMany({
+    data: matchingSubjectIds.map((subjectId) => ({
+      subjectId,
+      studentId
+    })),
+    skipDuplicates: true
+  })
 
   return {
     enrolledCount: matchingSubjectIds.length,
@@ -81,10 +101,12 @@ const syncStudentEnrollmentForSemester = async (/** @type {{studentId: string, s
     removedCount: obsoleteSubjectIds.length,
     removedSubjectIds: obsoleteSubjectIds
   }
-}
+})
 
+// Graduates keep the enrollments they had, but join no new subjects.
 const getMatchingStudentFilter = (/** @type {number} */ semester, /** @type {string | null | undefined} */ department) => ({
   semester,
+  isGraduated: false,
   user: { isActive: true, deletedAt: null },
   ...(department ? { department } : {})
 })
@@ -113,8 +135,8 @@ const enrollMatchingStudentsInSubject = async (/** @type {{subjectId: string, se
   }
 }
 
-const syncMatchingStudentsForSubject = async (/** @type {{subjectId: string, semester: number, department?: string | null}} */ { subjectId, semester, department }) => {
-  const matchingStudents = await prisma.student.findMany({
+const syncMatchingStudentsForSubject = (/** @type {{subjectId: string, semester: number, department?: string | null}} */ { subjectId, semester, department }, /** @type {TransactionClient | typeof prisma} */ client = prisma) => withEnrollmentLock(client, async (tx) => {
+  const matchingStudents = await tx.student.findMany({
     where: getMatchingStudentFilter(/** @type {number} */ semester, /** @type {string | null | undefined} */ department),
     select: { id: true }
   })
@@ -123,8 +145,9 @@ const syncMatchingStudentsForSubject = async (/** @type {{subjectId: string, sem
 
   if (matchingStudentIds.length === 0) {
     // No student matches the subject's cohort any more, so every existing
-    // enrollment is obsolete and must not keep granting access.
-    await prisma.subjectEnrollment.deleteMany({ where: { subjectId } })
+    // enrollment is obsolete and must not keep granting access. Graduates
+    // keep the record of what they took.
+    await tx.subjectEnrollment.deleteMany({ where: { subjectId, student: { isGraduated: false } } })
 
     return {
       enrolledCount: 0,
@@ -132,27 +155,26 @@ const syncMatchingStudentsForSubject = async (/** @type {{subjectId: string, sem
     }
   }
 
-  await prisma.$transaction([
-    prisma.subjectEnrollment.deleteMany({
-      where: {
-        subjectId,
-        studentId: { notIn: matchingStudentIds }
-      }
-    }),
-    prisma.subjectEnrollment.createMany({
-      data: matchingStudentIds.map((studentId) => ({
-        subjectId,
-        studentId
-      })),
-      skipDuplicates: true
-    })
-  ])
+  await tx.subjectEnrollment.deleteMany({
+    where: {
+      subjectId,
+      studentId: { notIn: matchingStudentIds },
+      student: { isGraduated: false }
+    }
+  })
+  await tx.subjectEnrollment.createMany({
+    data: matchingStudentIds.map((studentId) => ({
+      subjectId,
+      studentId
+    })),
+    skipDuplicates: true
+  })
 
   return {
     enrolledCount: matchingStudentIds.length,
     studentIds: matchingStudentIds
   }
-}
+})
 
 module.exports = {
   enrollStudentInMatchingSubjects,

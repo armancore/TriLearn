@@ -621,3 +621,66 @@ test('the CSRF check compares the cookie the server sets', async (t) => {
   assert.equal(send(token).passed, true)
   assert.equal(send('forged.token').status, 403)
 })
+
+test('a former instructor cannot delete a task once the subject is reassigned', async () => {
+  const deleted = []
+  const prisma = {
+    task: {
+      findUnique: async () => ({ id: 'task-1', subjectId: 'subject-1' }),
+      delete: async (args) => { deleted.push(args); return {} }
+    },
+    subject: { findUnique: async () => ({ id: 'subject-1', instructorId: 'former' }) },
+    $queryRaw: async (strings) => {
+      assert.match(strings.join('?'), /FOR SHARE/)
+      return [{ instructorId: 'current', department: 'CS' }]
+    }
+  }
+  prisma.$transaction = async (fn) => fn(prisma)
+  const { deleteTask } = loadWithMocks(src('services', 'task.service.js'), { '../utils/prisma': prisma })
+  const responder = createResponder()
+
+  await deleteTask({ user: { id: 'u', role: 'INSTRUCTOR' }, instructor: { id: 'former' }, params: { id: 'task-1' } }, responder)
+
+  assert.equal(responder.result.statusCode, 403)
+  assert.equal(deleted.length, 0)
+})
+
+test('an assignment total cannot drop below a grade already given', async () => {
+  const prisma = {
+    assignment: {
+      findUnique: async () => ({ id: 'a-1', totalMarks: 50 }),
+      update: async () => ({ id: 'a-1' })
+    },
+    submission: { aggregate: async () => ({ _max: { obtainedMarks: 42 } }) }
+  }
+  let committed = false
+  prisma.$transaction = async (fn) => { const value = await fn(prisma); committed = true; return value }
+  const { updateAssignment } = loadWithMocks(src('services', 'assignment.service.js'), { '../utils/prisma': prisma })
+  const responder = createResponder()
+
+  await updateAssignment({
+    user: { id: 'u', role: 'INSTRUCTOR' },
+    params: { id: 'a-1' },
+    body: { title: 'Essay', description: 'Write', dueDate: '2030-01-01T00:00:00.000Z', totalMarks: '40' }
+  }, responder)
+
+  assert.equal(responder.result.statusCode, 400)
+  assert.match(responder.result.body.message, /lower than a grade already given \(42\)/)
+  assert.equal(committed, false)
+})
+
+test('an instructor with no department cannot post a notice to every department', async () => {
+  const created = []
+  const prisma = { notice: { create: async (args) => { created.push(args); return {} } } }
+  const { createNotice } = loadWithMocks(src('services', 'notice.service.js'), { '../utils/prisma': prisma })
+  const responder = createResponder()
+
+  await createNotice({
+    user: { id: 'u', role: 'INSTRUCTOR' },
+    instructor: { id: 'i', department: null, departments: [] },
+    body: { title: 'Lab closed', content: 'No lab today', audience: 'ALL' }
+  }, responder)
+
+  assert.equal(responder.result.statusCode, 403)
+  assert.equal(created.length, 0)
+})

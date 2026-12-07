@@ -5,6 +5,7 @@ const { startTokenCleanupJob } = require('../jobs/cleanupTokens')
 const { createNotifications } = require('./notifications')
 const { syncClosedRoutineAbsences } = require('../controllers/attendance/shared')
 const { sweepStaleTemporaryUploads } = require('./temporaryUploads')
+const { getDayRange } = require('../services/attendance/time.helpers')
 
 const DEFAULT_AUDIT_LOG_RETENTION_DAYS = 180
 const DEFAULT_AUDIT_LOG_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000
@@ -86,8 +87,44 @@ const runAssignmentDueNotifications = async (/** @type {import('@prisma/client')
   }
 }
 
-const runClosedRoutineAbsenceSync = async () => {
-  await syncClosedRoutineAbsences(new Date())
+// How many earlier campus days a run goes back to settle. A day is settled once
+// every absence after its final cutoff is recorded.
+const MAX_ABSENCE_CATCH_UP_DAYS = 7
+// A newly started process does not know what the previous one finished, so it
+// settles yesterday again (recording is idempotent) but goes no further back,
+// so a fresh deployment does not invent absences for days it never ran.
+const getStartupCatchUpDays = () => Math.min(
+  parsePositiveInteger(process.env.ATTENDANCE_CATCH_UP_DAYS, 1),
+  MAX_ABSENCE_CATCH_UP_DAYS
+)
+
+/**
+ * Records absences for today's closed windows, after first settling any
+ * earlier campus day this process has not settled. A final cutoff missed
+ * while the job could not run, such as an outage over midnight, is then still
+ * recorded once the job runs again.
+ * @param {{ settledThrough: Date | null }} state - Start of the latest settled campus day.
+ * @param {Date} [now]
+ */
+const runClosedRoutineAbsenceSync = async (state, now = new Date()) => {
+  const today = getDayRange(now)
+  if (!today) throw new Error('Invalid attendance date')
+
+  const pendingDays = []
+  let day = getDayRange(new Date(today.start.getTime() - 1))
+  const lookBack = state.settledThrough ? MAX_ABSENCE_CATCH_UP_DAYS : getStartupCatchUpDays()
+  while (day && pendingDays.length < lookBack && (!state.settledThrough || day.start > state.settledThrough)) {
+    pendingDays.unshift(day)
+    day = getDayRange(new Date(day.start.getTime() - 1))
+  }
+
+  // Oldest first, so a failure leaves the checkpoint on the last day done.
+  for (const pending of pendingDays) {
+    await syncClosedRoutineAbsences(new Date(pending.end.getTime() - 1))
+    state.settledThrough = pending.start
+  }
+
+  await syncClosedRoutineAbsences(now)
 }
 
 const scheduleMaintenance = (/** @type {import('@prisma/client').Prisma.TransactionClient} */ prisma) => {
@@ -134,7 +171,8 @@ const scheduleMaintenance = (/** @type {import('@prisma/client').Prisma.Transact
 
   const auditLogTask = createScheduledTask('audit-log-cleanup', runAuditLogCleanup)
   const assignmentDueNotificationTask = createScheduledTask('assignment-due-notifications', runAssignmentDueNotifications)
-  const closedRoutineAbsenceSyncTask = createScheduledTask('closed-routine-absence-sync', runClosedRoutineAbsenceSync)
+  const absenceSyncState = { settledThrough: /** @type {Date | null} */ (null) }
+  const closedRoutineAbsenceSyncTask = createScheduledTask('closed-routine-absence-sync', () => runClosedRoutineAbsenceSync(absenceSyncState))
   const temporaryUploadSweepTask = createScheduledTask('temporary-upload-sweep', () => sweepStaleTemporaryUploads())
   runScheduledTask('audit-log-cleanup', auditLogTask)
   runScheduledTask('temporary-upload-sweep', temporaryUploadSweepTask)
@@ -165,5 +203,6 @@ const scheduleMaintenance = (/** @type {import('@prisma/client').Prisma.Transact
 }
 
 module.exports = {
-  scheduleMaintenance
+  scheduleMaintenance,
+  runClosedRoutineAbsenceSync
 }

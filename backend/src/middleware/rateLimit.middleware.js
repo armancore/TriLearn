@@ -106,7 +106,16 @@ const createLimiter = ({ max, message, windowMs = 15 * 60 * 1000, keyGenerator, 
         return next(error)
       }
 
-      return limiter(req, res, next)
+      // A store that fails mid-request (a Redis command past its deadline)
+      // refuses the request, as an unreachable store does above.
+      return limiter(req, res, (/** @type {unknown} */ limiterError) => {
+        if (!limiterError) return next()
+        logger.warn('Rate limiting store failed', {
+          message: errorInfo(limiterError).message,
+          limiter: prefixSuffix || 'global'
+        })
+        return res.status(429).json({ message: 'Too many requests, please try again later' })
+      })
     })
   }
 }

@@ -28,7 +28,7 @@ const {
 } = require('../utils/adminHelpers')
 const { normalizeDepartmentList } = require('../utils/instructorDepartments')
 const { assertZipWithinLimits } = require('../utils/zipLimits')
-const { disposeTemporaryUpload } = require('../utils/temporaryUploads')
+const { disposeTemporaryUpload, STUDENT_IMPORT_UPLOAD } = require('../utils/temporaryUploads')
 
 /** @typedef {{rowNumber: number, name: string, email: string, studentId: string, phone: string, address: string, department: string, semester: string, section: string}} ImportRow */
 /** @typedef {Omit<ImportRow, 'phone' | 'address' | 'semester'> & {phone: string | null, address: string | null, semester: number}} NormalizedRow */
@@ -672,7 +672,17 @@ const importStudents = async (/** @type {ReturnType<typeof import("../utils/cont
   }
 
   try {
+    // The input is claimed for the job before it is queued, so the stale-upload
+    // sweep leaves it alone however long the job waits.
+    const jobId = crypto.randomUUID()
+    if (context.file.filename && prisma.uploadedFile?.updateMany) {
+      await prisma.uploadedFile.updateMany({
+        where: { fileName: path.basename(String(context.file.filename)), entityType: null },
+        data: { entityType: STUDENT_IMPORT_UPLOAD, entityId: jobId }
+      })
+    }
     const job = await notificationQueue.add(BULK_STUDENT_IMPORT_JOB, buildStudentImportJobPayload(context), {
+      jobId,
       removeOnComplete: 100,
       removeOnFail: 500
     })
@@ -758,6 +768,27 @@ const processStudentImportJob = async (/** @type {ReturnType<typeof buildStudent
   return serviceResult.body
 }
 
+/**
+ * A coordinator sees the students an import created only while they still
+ * manage the department it ran for. One who has since moved department keeps
+ * the outcome counts but not the names, emails and IDs.
+ * @param {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} context
+ * @param {any} jobData
+ */
+const canSeeImportedStudents = (context, jobData) => {
+  if (context.user?.role === 'ADMIN') return true
+  const currentDepartments = getCoordinatorDepartments(context)
+  const jobDepartments = normalizeDepartmentList([
+    ...(Array.isArray(jobData?.coordinator?.departments) ? jobData.coordinator.departments : []),
+    jobData?.coordinator?.department
+  ])
+  return jobDepartments.length > 0 && jobDepartments.every((department) => currentDepartments.includes(department))
+}
+
+const withoutStudentRows = (/** @type {any} */ jobResult) => (
+  jobResult ? { message: jobResult.message, summary: jobResult.summary } : null
+)
+
 const getStudentImportJob = async (/** @type {ReturnType<typeof import('../utils/controllerAdapter').buildServiceContext>} */ context, result = createServiceResponder()) => {
   const jobId = String(context.params.jobId || '').trim()
   if (!jobId) {
@@ -772,12 +803,13 @@ const getStudentImportJob = async (/** @type {ReturnType<typeof import('../utils
   }
 
   const state = await job.getState()
+  const jobResult = state === 'completed' ? job.returnvalue || null : null
   return result.ok({
     id: String(job.id),
     state,
     progress: job.progress,
     failedReason: job.failedReason || null,
-    result: state === 'completed' ? job.returnvalue || null : null
+    result: canSeeImportedStudents(context, job.data) ? jobResult : withoutStudentRows(jobResult)
   })
 }
 

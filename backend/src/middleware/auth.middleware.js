@@ -129,7 +129,16 @@ const protect = async (/** @type {import('express').Request} */ req, /** @type {
         ...(decoded.jti ? [`${REVOKED_JTI_PREFIX}${decoded.jti}`] : []),
         ...(decoded.sid ? [`${REVOKED_SESSION_PREFIX}${decoded.sid}`] : [])
       ]
-      if (redis && Number(await redis.exists(revocationKeys.length === 1 ? revocationKeys[0] : revocationKeys)) > 0) {
+      // A Redis failure here is an outage, not a bad token: answer as above
+      // rather than signing the user out with "Invalid token".
+      let revoked = false
+      try {
+        revoked = Boolean(redis) && Number(await redis?.exists(revocationKeys.length === 1 ? revocationKeys[0] : revocationKeys)) > 0
+      } catch (error) {
+        logger.warn('Access token revocation check failed', { message: errorInfo(error).message })
+        return res.status(503).json({ message: 'Service temporarily unavailable. Please try again shortly.' })
+      }
+      if (revoked) {
         if (decoded.jti) cacheRevokedJti(decoded.jti)
         return res.status(401).json({ message: 'Token has been revoked' })
       }

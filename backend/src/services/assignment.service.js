@@ -337,6 +337,13 @@ const getAssignmentById = async (context, result = createServiceResponder()) => 
   result.ok({ assignment })
 }
 
+class TotalBelowGradeError extends Error {
+  constructor (/** @type {number} */ highestGrade) {
+    super('Total marks are below a saved grade')
+    this.highestGrade = highestGrade
+  }
+}
+
 // ================================
 // UPDATE ASSIGNMENT
 // ================================
@@ -378,21 +385,45 @@ const updateAssignment = async (context, result = createServiceResponder()) => {
   const sanitizedDescription = sanitizePlainText(description)
 
   // The assignment, the retired question paper and the new one change together.
-  const updated = await prisma.$transaction(async (tx) => {
-    const saved = await tx.assignment.update({
-      where: { id },
-      data: {
-        title: sanitizedTitle,
-        description: sanitizedDescription,
-        questionPdfUrl: questionPdfUrl || assignment.questionPdfUrl,
-        dueDate: parsedDueDate,
-        extendedDueDate: parsedExtendedDueDate,
-        totalMarks: parsedTotalMarks
+  // The paper is written only when one was uploaded: writing back the one read
+  // above could restore a paper another edit has just replaced.
+  let updated
+  try {
+    updated = await prisma.$transaction(async (tx) => {
+      const saved = await tx.assignment.update({
+        where: { id },
+        data: {
+          title: sanitizedTitle,
+          description: sanitizedDescription,
+          ...(questionPdfUrl ? { questionPdfUrl } : {}),
+          dueDate: parsedDueDate,
+          extendedDueDate: parsedExtendedDueDate,
+          totalMarks: parsedTotalMarks
+        }
+      })
+      if (parsedTotalMarks !== undefined) {
+        // The update holds the assignment's row lock, and grading reads the
+        // total under a share lock, so no grade can land in between.
+        const highest = await tx.submission.aggregate({
+          where: { assignmentId: id },
+          _max: { obtainedMarks: true }
+        })
+        const highestGrade = highest._max.obtainedMarks
+        if (highestGrade !== null && highestGrade !== undefined && highestGrade > parsedTotalMarks) {
+          throw new TotalBelowGradeError(highestGrade)
+        }
       }
+      await attachUploadedFileToEntity(context.file, 'ASSIGNMENT', saved.id, tx)
+      return saved
     })
-    await attachUploadedFileToEntity(context.file, 'ASSIGNMENT', saved.id, tx)
-    return saved
-  })
+  } catch (error) {
+    if (error instanceof TotalBelowGradeError) {
+      return result.withStatus(400, {
+        message: `Total marks cannot be lower than a grade already given (${error.highestGrade})`
+      })
+    }
+    throw error
+  }
 
   result.ok({ message: 'Assignment updated successfully!', assignment: updated })
 }
@@ -600,11 +631,18 @@ const gradeSubmission = async (context, result = createServiceResponder()) => {
 
   // Authority is checked again against the subject as it stands when the grade
   // is written, so a reassignment in between cannot be outrun.
-  const updated = await prisma.$transaction(async (tx) => {
+  const outcome = await prisma.$transaction(async (tx) => {
     const subject = await lockSubjectAuthority(tx, submission.assignment.subjectId)
-    if (context.user.role === 'INSTRUCTOR' && subject?.instructorId !== context.instructor?.id) return null
-    if (context.user.role === 'COORDINATOR' && subject?.department !== context.coordinator?.department) return null
-    return tx.submission.update({
+    if (context.user.role === 'INSTRUCTOR' && subject?.instructorId !== context.instructor?.id) return { forbidden: true }
+    if (context.user.role === 'COORDINATOR' && subject?.department !== context.coordinator?.department) return { forbidden: true }
+    // The total is read under a share lock, so a change to it waits for this
+    // grade, or this grade sees the changed total.
+    const totals = /** @type {{ totalMarks: number }[]} */ (
+      await tx.$queryRaw`SELECT "totalMarks" FROM "Assignment" WHERE "id" = ${submission.assignmentId} FOR SHARE`
+    )
+    const currentTotal = totals[0]?.totalMarks
+    if (typeof currentTotal === 'number' && obtainedMarks > currentTotal) return { totalMarks: currentTotal }
+    const saved = await tx.submission.update({
       where: { id: submissionId },
       data: {
         obtainedMarks,
@@ -612,12 +650,16 @@ const gradeSubmission = async (context, result = createServiceResponder()) => {
         status: 'GRADED'
       }
     })
+    return { saved }
   })
-  if (!updated) {
+  if ('forbidden' in outcome) {
     return result.withStatus(403, { message: 'You can no longer grade submissions for this assignment' })
   }
+  if (!('saved' in outcome)) {
+    return result.withStatus(400, { message: `Marks cannot exceed total marks (${outcome.totalMarks})` })
+  }
 
-  result.ok({ message: 'Submission graded successfully!', submission: updated })
+  result.ok({ message: 'Submission graded successfully!', submission: outcome.saved })
 }
 
 /**

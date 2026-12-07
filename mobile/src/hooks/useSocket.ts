@@ -43,12 +43,12 @@ export const useSocket = (): void => {
     };
 
     const handleNotificationRead = (
-      payload: { id?: string; notificationId?: string; notification?: NotificationItem }
+      payload: { id?: string; notificationId?: string; notification?: NotificationItem; unreadCount?: number }
     ): void => {
       const notificationId = payload?.id ?? payload?.notificationId ?? payload?.notification?.id;
 
       if (!disposed && useAuthStore.getState().sessionVersion === version && notificationId) {
-        markAsRead(notificationId);
+        markAsRead(notificationId, typeof payload.unreadCount === 'number' ? payload.unreadCount : undefined);
       }
     };
 

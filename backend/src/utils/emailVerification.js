@@ -3,6 +3,7 @@ const crypto = require('crypto')
 const logger = require('./logger')
 const { sendMail } = require('./mailer')
 const { emailVerificationTemplate } = require('./emailTemplates')
+const { buildPublicAppLink } = require('./publicUrl')
 
 const EMAIL_VERIFICATION_EXPIRY_HOURS = 24
 
@@ -20,8 +21,7 @@ const createEmailVerificationToken = () => {
 }
 
 const buildEmailVerificationUrl = (/** @type {string | number | boolean} */ token) => {
-  const frontendUrl = String(process.env.FRONTEND_URL || '').replace(/\/$/, '')
-  return `${frontendUrl}/verify-email?token=${encodeURIComponent(token)}`
+  return buildPublicAppLink('/verify-email', { token: String(token) })
 }
 
 const sendEmailVerificationEmail = async (/** @type {{email: string, name: string, token: string, userId: string}} */ { email, name, token, userId }) => {

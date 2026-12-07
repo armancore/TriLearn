@@ -18,6 +18,7 @@ const { sendMail } = require('../utils/mailer')
 const { applicationRevisionTemplate } = require('../utils/emailTemplates')
 const logger = require('../utils/logger')
 const { errorInfo } = require('../utils/errorInfo')
+const { buildPublicAppLink } = require('../utils/publicUrl')
 
 const STUDENT_INTAKE_MIN_RESPONSE_MS = 75
 const GENERIC_ELIGIBILITY_MESSAGE = 'If this email is eligible, you will receive further instructions.'
@@ -25,8 +26,7 @@ const GENERIC_ELIGIBILITY_MESSAGE = 'If this email is eligible, you will receive
 const INVALID_REVISION_LINK_MESSAGE = 'This confirmation link is invalid or has expired. Please submit the application form again.'
 
 const buildApplicationRevisionUrl = (/** @type {string} */ token) => {
-  const frontendUrl = String(process.env.FRONTEND_URL || '').replace(/\/$/, '')
-  return `${frontendUrl}/student-intake/confirm?token=${encodeURIComponent(token)}`
+  return buildPublicAppLink('/student-intake/confirm', { token })
 }
 
 /** @param {{email: string, name: string, token: string, applicationId: string}} options */

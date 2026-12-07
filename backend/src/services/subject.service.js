@@ -371,16 +371,20 @@ const updateSubject = async (context, result = createServiceResponder()) => {
     }
   }
 
-  const updatedSubject = await prisma.subject.update({
-    where: { id },
-    data: { name, description, semester, department: normalizedDepartment, instructorId },
-    include: subjectListInclude
-  })
-
-  await syncMatchingStudentsForSubject({
-    subjectId: updatedSubject.id,
-    semester: updatedSubject.semester,
-    department: updatedSubject.department
+  // The cohort change and the roster it implies commit together: students no
+  // longer in the cohort cannot keep access because reconciliation failed.
+  const updatedSubject = await prisma.$transaction(async (tx) => {
+    const saved = await tx.subject.update({
+      where: { id },
+      data: { name, description, semester, department: normalizedDepartment, instructorId },
+      include: subjectListInclude
+    })
+    await syncMatchingStudentsForSubject({
+      subjectId: saved.id,
+      semester: saved.semester,
+      department: saved.department
+    }, tx)
+    return saved
   })
 
   result.ok({
