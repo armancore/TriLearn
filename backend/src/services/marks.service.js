@@ -1221,23 +1221,29 @@ const publishMarks = async (context, result = createServiceResponder()) => {
   // is still deduplicated.
   const publishedAt = new Date()
   const unpublished = { ...where, isPublished: false }
+  // The students told are those whose marks this update actually published,
+  // as returned by it: a mark selected first and then corrected (and so
+  // unpublished) in between would otherwise be published with no one told.
   const { publishResult, publishedMarks } = await prisma.$transaction(async (tx) => {
-    const marks = await tx.mark.findMany({
-      where: unpublished,
-      select: {
-        student: { select: { userId: true } },
-        subject: { select: { name: true } }
-      }
-    })
-    const updated = await tx.mark.updateMany({
+    const updated = await tx.mark.updateManyAndReturn({
       where: unpublished,
       data: {
         isPublished: true,
         publishedAt,
         publishedBy: context.user.id
-      }
+      },
+      select: { studentId: true, subjectId: true }
     })
-    return { publishResult: updated, publishedMarks: marks }
+    const [students, subjects] = updated.length
+      ? await Promise.all([
+          tx.student.findMany({ where: { id: { in: [...new Set(updated.map((mark) => mark.studentId))] } }, select: { userId: true } }),
+          tx.subject.findMany({ where: { id: { in: [...new Set(updated.map((mark) => mark.subjectId))] } }, select: { name: true } })
+        ])
+      : [[], []]
+    return {
+      publishResult: { count: updated.length },
+      publishedMarks: { userIds: students.map((student) => student.userId), subjectName: subjects[0]?.name }
+    }
   })
 
   const scopeLabel = subjectId ? 'module' : 'selected scope'
@@ -1247,11 +1253,11 @@ const publishMarks = async (context, result = createServiceResponder()) => {
   })
 
   await createNotifications({
-    userIds: [...new Set(publishedMarks.map((mark) => mark.student.userId))],
+    userIds: [...new Set(publishedMarks.userIds)],
     type: 'MARKS_PUBLISHED',
     title: `${examType} results published`,
     message: subjectId
-      ? `Your ${examType.toLowerCase()} result for ${publishedMarks[0]?.subject?.name || 'the selected module'} is now available.`
+      ? `Your ${examType.toLowerCase()} result for ${publishedMarks.subjectName || 'the selected module'} is now available.`
       : `Your ${examType.toLowerCase()} results are now available.`,
     link: '/student/marks',
     metadata: {

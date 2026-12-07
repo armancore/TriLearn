@@ -7,6 +7,10 @@ const { assertZipWithinLimits } = require('./zipLimits')
 // in the entry name, so the check does too.
 const WORKSHEET_ENTRY = /xl\/worksheets\/sheet(\d+)[.]xml/
 const ADDRESS = /^\$?([A-Za-z]{1,3})\$?(\d+)$/
+// The widest sheet a spreadsheet can have (XFD). Column definitions may reach
+// it legitimately (formatting a whole row), and ExcelJS builds one column
+// object per defined column, so this many is affordable and more is not.
+const MAX_DEFINED_COLUMNS = 16384
 
 const createSheetLimitError = (/** @type {string} */ message) => Object.assign(new Error(message), { code: 'SHEET_LIMIT_EXCEEDED' })
 
@@ -39,9 +43,10 @@ const measureRange = (reference) => {
 /**
  * Measures a worksheet's XML without building it, with the parser ExcelJS
  * uses: the last row and right-most column any row or cell uses, how many
- * cells it holds, and how many cells its merged ranges and data validations
- * cover. ExcelJS builds a cell for every one of those when it loads the
- * sheet, so each is bounded before it does.
+ * cells it holds, how many cells its merged ranges and data validations
+ * cover, and the right-most column its column definitions (`<col>`) reach.
+ * ExcelJS builds a cell for every one of those, and a column object for every
+ * defined column, when it loads the sheet, so each is bounded before it does.
  * @param {Buffer} xml
  */
 const measureWorksheetXml = (xml) => {
@@ -49,6 +54,7 @@ const measureWorksheetXml = (xml) => {
   let lastColumn = 0
   let cells = 0
   let expandedCells = 0
+  let definedColumns = 0
   /** @param {{ bottom: number, right: number }} range */
   const reach = ({ bottom, right }) => {
     lastRow = Math.max(lastRow, bottom)
@@ -68,6 +74,13 @@ const measureWorksheetXml = (xml) => {
         cells += 1
         if (attributes.r) reach(measureRange(attributes.r))
         break
+      case 'col': {
+        // Read as ExcelJS reads it; its column list runs up to the largest max.
+        const max = Number.parseInt(attributes.max || '0', 10)
+        const min = Number.parseInt(attributes.min || '0', 10)
+        definedColumns = Math.max(definedColumns, Number.isNaN(max) ? 0 : max, Number.isNaN(min) ? 0 : min)
+        break
+      }
       case 'mergeCell': {
         const range = measureRange(attributes.ref)
         reach(range)
@@ -85,7 +98,7 @@ const measureWorksheetXml = (xml) => {
     }
   })
   parser.write(xml.toString('utf8')).close()
-  return { lastRow, lastColumn, cells, expandedCells }
+  return { lastRow, lastColumn, cells, expandedCells, definedColumns }
 }
 
 // The CSV parser ExcelJS itself uses, loaded from where ExcelJS loads it, so
@@ -164,11 +177,13 @@ const readBoundedFirstSheet = async ({ buffer, extension, maxRows, maxColumns, m
   assertZipWithinLimits(buffer, {
     inspectEntry: (name, data) => {
       if (!WORKSHEET_ENTRY.test(name)) return
-      const { lastRow, lastColumn, cells, expandedCells } = measureWorksheetXml(data)
+      const { lastRow, lastColumn, cells, expandedCells, definedColumns } = measureWorksheetXml(data)
       // The header row is allowed on top of maxRows data rows.
       if (lastRow > maxRows + 1) throw createSheetLimitError(messages.rows)
       const cellBudget = (maxRows + 1) * maxColumns
-      if (lastColumn > maxColumns || cells > cellBudget || expandedCells > cellBudget) throw createSheetLimitError(messages.columns)
+      if (lastColumn > maxColumns || cells > cellBudget || expandedCells > cellBudget || definedColumns > MAX_DEFINED_COLUMNS) {
+        throw createSheetLimitError(messages.columns)
+      }
     }
   })
 

@@ -19,4 +19,18 @@ describe('fetchAllPages', () => {
     expect(mockGet).toHaveBeenCalledTimes(3);
     expect(mockGet.mock.calls[2][1].params).toEqual({ date: '2026-12-07', page: 3, limit: 100 });
   });
+
+  it('reads past 5,000 records without dropping the last one', async () => {
+    mockGet.mockReset();
+    const records = Array.from({ length: 5001 }, (_, index) => ({ id: index }));
+    mockGet.mockImplementation(async (_url, { params }) => {
+      const page = Number(params.page);
+      return { data: { total: records.length, marks: records.slice((page - 1) * 100, page * 100) } };
+    });
+
+    const all = await fetchAllPages<{ id: number }>('/marks', 'marks');
+
+    expect(all).toHaveLength(5001);
+    expect(all[5000]).toEqual({ id: 5000 });
+  });
 });

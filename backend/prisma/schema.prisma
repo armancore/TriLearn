@@ -709,6 +709,9 @@ model StudentApplication {
   pendingRevision          Json?
   pendingRevisionTokenHash String?   @unique
   pendingRevisionExpiresAt DateTime?
+  // Set when the owner of the email confirms the application from the link
+  // sent there. Until then it cannot be made into an account.
+  emailConfirmedAt         DateTime?
   createdAt           DateTime          @default(now())
   updatedAt           DateTime          @updatedAt
 

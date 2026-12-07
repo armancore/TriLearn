@@ -4,7 +4,7 @@ const ExcelJS = require('exceljs')
 const fs = require('fs')
 const path = require('path')
 const prisma = require('../utils/prisma')
-const { enrollStudentInMatchingSubjects, reconcileStudentCohort } = require('../utils/enrollment')
+const { enrollStudentInMatchingSubjects, reconcileStudentCohort, withEnrollmentLock } = require('../utils/enrollment')
 const { getPagination } = require('../utils/pagination')
 const logger = require('../utils/logger')
 const { ensureDepartmentExists } = require('./department.service')
@@ -1556,16 +1556,26 @@ const updateUser = async (context, result = createServiceResponder()) => {
     }
   }
 
-  const updatedUser = Object.keys(userUpdateData).length > 0
-    ? await prisma.user.update({
-        where: { id },
-        data: userUpdateData,
-        select: PUBLIC_USER_SELECT
-      })
-    : user
-
   if (instructorDepartments?.primaryDepartment) {
-    await prisma.$transaction(async (tx) => {
+    const departmentsChanged = await prisma.$transaction(async (tx) => {
+      // A coordinator's choice of primary department was made against the
+      // instructor's departments as read above. They are locked and read
+      // again here: if an administrator changed them since, writing this
+      // request would restore what it replaced, so it is refused instead.
+      if (context.user?.role === 'COORDINATOR') {
+        const [locked] = /** @type {{ id: string, department: string | null }[]} */ (await tx.$queryRaw`
+          SELECT "id", "department" FROM "Instructor" WHERE "userId" = ${id} FOR UPDATE`)
+        const memberships = locked
+          ? await tx.instructorDepartmentMembership.findMany({ where: { instructorId: locked.id }, select: { department: { select: { name: true } } } })
+          : []
+        const sameList = (/** @type {string[]} */ left, /** @type {string[]} */ right) => (
+          JSON.stringify([...left].sort()) === JSON.stringify([...right].sort())
+        )
+        if (!locked || (locked.department || null) !== (user.instructor?.department || null) ||
+          !sameList(memberships.map((membership) => membership.department.name), getInstructorDepartments(user.instructor))) {
+          return true
+        }
+      }
       const updatedInstructor = await tx.instructor.update({
         where: { userId: id },
         data: {
@@ -1579,8 +1589,21 @@ const updateUser = async (context, result = createServiceResponder()) => {
         updatedInstructor.id,
         instructorDepartments.departments
       )
+      return false
     })
+    if (departmentsChanged) {
+      return result.withStatus(409, { message: "This instructor's departments changed while you were editing. Reload and try again." })
+    }
   }
+
+  // Written after the department check, so a refused request changes nothing.
+  const updatedUser = Object.keys(userUpdateData).length > 0
+    ? await prisma.user.update({
+        where: { id },
+        data: userUpdateData,
+        select: PUBLIC_USER_SELECT
+      })
+    : user
 
   if (user.role === 'COORDINATOR' && normalizedDepartment !== null) {
     await prisma.coordinator.update({
@@ -1699,7 +1722,7 @@ const toggleUserStatus = async (context, result = createServiceResponder()) => {
     return result.withStatus(403, { message: ACCOUNT_OUTSIDE_SCOPE_MESSAGE })
   }
 
-  const updateResult = await prisma.user.updateMany({
+  const writeStatus = (/** @type {any} */ client) => client.user.updateMany({
     where: {
       id,
       isActive: user.isActive
@@ -1710,6 +1733,12 @@ const toggleUserStatus = async (context, result = createServiceResponder()) => {
       ? { isActive: false, sessionsRevokedAt: new Date() }
       : { isActive: true }
   })
+  // Attendance and grades are written only for active students, under the
+  // enrollment lock in shared mode. Disabling a student takes it exclusively,
+  // so a write already past that check commits first instead of landing after.
+  const updateResult = user.isActive && user.student
+    ? await withEnrollmentLock(prisma, writeStatus)
+    : await writeStatus(prisma)
 
   if (updateResult.count === 0) {
     return result.withStatus(409, {
@@ -1801,6 +1830,12 @@ const deleteUser = async (context, result = createServiceResponder()) => {
   }
 
   await prisma.$transaction(async (tx) => {
+    // Removing a student's enrollments is a roster change: like every other
+    // one it takes the enrollment lock exclusively, so an attendance or grade
+    // write already past its enrollment check commits before the student goes.
+    if (user.student) {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('trilearn:enrollment'))`
+    }
     const deletedAt = new Date()
 
     await tx.user.update({

@@ -236,6 +236,9 @@ const StudentApplications = () => {
                           }`}>
                             {application.status}
                           </span>
+                          {application.status !== 'CONVERTED' && !application.emailConfirmedAt ? (
+                            <p className="mt-1 text-xs text-[var(--color-text-muted)]">Email not confirmed</p>
+                          ) : null}
                         </td>
                         <td className="px-6 py-4">
                           <div className="flex gap-2">
@@ -285,6 +288,9 @@ const StudentApplications = () => {
               <div className="space-y-3 rounded-xl border border-[var(--color-card-border)] p-4">
                 <h3 className="font-semibold text-[var(--color-heading)]">Create Student Account</h3>
                 {error ? <Alert type="error" message={error} /> : null}
+                {!selectedApplication.emailConfirmedAt ? (
+                  <Alert type="info" message="The applicant has not confirmed this application from their email yet. An account can be created once they do." />
+                ) : null}
                 <div className="rounded-lg border border-[var(--color-card-border)] bg-[var(--color-surface-muted)] px-3 py-2">
                   <p className="text-xs font-medium text-[var(--color-text-muted)]">Student ID</p>
                   <p className="mt-1 text-sm font-semibold text-[var(--color-heading)]">Generated automatically when the account is created</p>
@@ -301,7 +307,7 @@ const StudentApplications = () => {
                   <input value={accountForm.semester} disabled className="ui-form-input" />
                   <input value={accountForm.section} onChange={(e) => setAccountForm((current) => ({ ...current, section: e.target.value.toUpperCase() }))} placeholder="Section" className="ui-form-input" />
                 </div>
-                <button type="button" disabled={creatingAccount} onClick={createAccount} className="ui-role-fill w-full rounded-lg py-2 font-medium disabled:opacity-50">
+                <button type="button" disabled={creatingAccount || !selectedApplication.emailConfirmedAt} onClick={createAccount} className="ui-role-fill w-full rounded-lg py-2 font-medium disabled:opacity-50">
                   {creatingAccount ? 'Creating Account...' : 'Create Student Account'}
                 </button>
                 <button type="button" onClick={() => setApplicationToDelete(selectedApplication)} className="status-absent w-full rounded-lg border py-2 font-medium">

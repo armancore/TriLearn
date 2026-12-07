@@ -458,7 +458,8 @@ test('a coordinator can only resend sign-in details to a student still in their 
   assert.deepEqual(userUpdates[0].where.student, { is: { department: { in: ['BCA'] } } })
 })
 
-const loadConversionService = ({ applicationWrites = 1, failFirstCreateWithDuplicateRollNumber = false } = {}) => {
+const loadConversionService = ({ applicationWrites = 1, failFirstCreateWithDuplicateRollNumber = false, confirmed = true } = {}) => {
+  const applicationWhere = []
   const createdRollNumbers = []
   const sentMail = []
   const takenRollNumbers = []
@@ -472,10 +473,14 @@ const loadConversionService = ({ applicationWrites = 1, failFirstCreateWithDupli
         status: 'REVIEWED',
         preferredDepartment: 'BCA',
         linkedUserId: null,
+        emailConfirmedAt: confirmed ? new Date('2026-11-30T00:00:00Z') : null,
         updatedAt: new Date('2026-12-01T00:00:00Z'),
         dateOfBirth: new Date('2005-01-01T00:00:00Z')
       }),
-      updateMany: async () => ({ count: applicationWrites })
+      updateMany: async ({ where }) => {
+        applicationWhere.push(where)
+        return { count: applicationWrites }
+      }
     },
     user: {
       findUnique: async () => null,
@@ -506,7 +511,7 @@ const loadConversionService = ({ applicationWrites = 1, failFirstCreateWithDupli
     '../utils/audit': { recordAuditLog: async () => {} },
     '../utils/mailer': { sendMail: async (mail) => { sentMail.push(mail) } }
   })
-  return { ...service, createdRollNumbers, sentMail, locks }
+  return { ...service, createdRollNumbers, sentMail, locks, applicationWhere }
 }
 
 const conversionContext = {
@@ -514,6 +519,24 @@ const conversionContext = {
   params: { id: 'application-1' },
   body: { department: 'BCA', semester: 1, section: 'A' }
 }
+
+test('an application its email owner has not confirmed cannot be made into an account', async () => {
+  const { createStudentFromApplication, createdRollNumbers, sentMail } = loadConversionService({ confirmed: false })
+  const responder = createResponder()
+
+  await createStudentFromApplication(conversionContext, responder)
+
+  assert.equal(responder.result.statusCode, 409)
+  assert.match(responder.result.body.message, /not confirmed/)
+  assert.deepEqual(createdRollNumbers, [])
+  assert.deepEqual(sentMail, [])
+})
+
+test('a conversion is written only while the application is still confirmed', async () => {
+  const { createStudentFromApplication, applicationWhere } = loadConversionService()
+  await createStudentFromApplication(conversionContext, createResponder())
+  assert.deepEqual(applicationWhere[0].emailConfirmedAt, { not: null })
+})
 
 test('conversions into one department take a lock before reading the next roll number', async () => {
   const { createStudentFromApplication, locks } = loadConversionService()

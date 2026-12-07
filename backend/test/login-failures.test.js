@@ -78,3 +78,26 @@ test('the memory fallback sweep removes expired one-off addresses', async () => 
   sweepExpiredMemoryCounters(Date.now() + 1000)
   assert.equal(getMemoryCounterCount(), 0)
 })
+
+test('failures counted before the password changed do not lock out the new password', async () => {
+  const commands = []
+  // Redis was unavailable when the reset tried to clear the counter: it comes
+  // back still holding five failures whose window began ten minutes ago.
+  const redis = {
+    sendCommand: async (args) => {
+      commands.push(args)
+      return [5, 5 * 60_000]
+    },
+    del: async (key) => { commands.push(['DEL', key]) }
+  }
+  const { getLoginFailures } = loadCounter(redis)
+  const windowMs = 15 * 60_000
+
+  const tenMinutesAgo = new Date(Date.now() - 10 * 60_000)
+  assert.equal((await getLoginFailures('owner@example.com', { windowMs, notBefore: null })).count, 5)
+  assert.equal((await getLoginFailures('owner@example.com', { windowMs, notBefore: new Date(tenMinutesAgo.getTime() - 60_000) })).count, 5, 'failures after the change still count')
+
+  const changedAfterFailures = new Date(Date.now() - 60_000)
+  assert.equal((await getLoginFailures('owner@example.com', { windowMs, notBefore: changedAfterFailures })).count, 0)
+  assert.ok(commands.some((command) => command[0] === 'DEL'), 'the stale counter is cleared')
+})

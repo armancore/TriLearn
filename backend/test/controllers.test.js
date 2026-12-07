@@ -155,7 +155,8 @@ const authControllerMocks = (overrides = {}) => ({
   },
   '../utils/emailTemplates': {
     passwordResetTemplate: () => ({ subject: 'Reset', html: '<p>Reset</p>', text: 'Reset' }),
-    applicationRevisionTemplate: ({ confirmUrl }) => ({ subject: 'Confirm', html: confirmUrl, text: confirmUrl })
+    applicationRevisionTemplate: ({ confirmUrl }) => ({ subject: 'Confirm', html: confirmUrl, text: confirmUrl }),
+    applicationConfirmTemplate: ({ confirmUrl }) => ({ subject: 'Confirm application', html: confirmUrl, text: confirmUrl })
   },
   'qrcode': {
     toDataURL: async () => 'data:image/png;base64,qr'
@@ -3465,6 +3466,7 @@ test('soft-deleted user cannot refresh with the prior session token', async () =
         return { count }
       }
     },
+    $executeRaw: async () => 1,
     $transaction: async (callback) => callback(prismaMock)
   }
   const commonMocks = {
@@ -4554,6 +4556,41 @@ test('a resubmission for a pending application waits for the mailbox owner to co
   assert.equal(updates[0].data.pendingRevision.fullName, 'Arman Dev')
   assert.equal(updates[0].data.fullName, undefined)
   assert.equal(mails[0].to, 'arman@example.com')
+  // The application was never confirmed, so the email asks the owner to
+  // confirm it, under the name being confirmed, not the one someone typed first.
+  assert.equal(mails[0].subject, 'Confirm application')
+})
+
+test('a first application is held until the owner of its email confirms it', async () => {
+  process.env.QR_SIGNING_SECRET = 'test-qr-secret'
+  const creates = []
+  const mails = []
+  const { submitStudentIntake } = loadWithMocks(resolveFromTest('src', 'controllers', 'auth.controller.js'), authControllerMocks({
+    '../utils/mailer': { sendMail: async (mail) => { mails.push(mail) } },
+    '../utils/prisma': {
+      studentApplication: {
+        findUnique: async () => null,
+        create: async (payload) => { creates.push(payload); return { id: 'application-1' } }
+      },
+      user: { findUnique: async () => null }
+    }
+  }))
+  const res = createResponse()
+  await submitStudentIntake({
+    body: {
+      fullName: 'Arman Dev', email: 'arman@example.com', phone: '9800000000', fatherName: 'Father Name', motherName: 'Mother Name',
+      fatherPhone: '9800000001', motherPhone: '9800000002', localGuardianName: 'Guardian Name', localGuardianAddress: 'Kathmandu',
+      localGuardianPhone: '9800000003', permanentAddress: 'Bhaktapur', temporaryAddress: 'Lalitpur', dateOfBirth: '2005-01-01', preferredDepartment: 'BCA'
+    }
+  }, res)
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(creates[0].data.emailConfirmedAt, null)
+  assert.ok(creates[0].data.pendingRevisionTokenHash)
+  assert.equal(mails.length, 1)
+  assert.equal(mails[0].to, 'arman@example.com')
+  assert.equal(mails[0].subject, 'Confirm application')
+  assert.match(mails[0].text, /\/student-intake\/confirm\?token=/)
 })
 
 test('toggleUserStatus returns 409 when another request already changed the status', async () => {
@@ -4586,7 +4623,8 @@ test('toggleUserStatus returns 409 when another request already changed the stat
       hash: async () => 'hashed'
     },
     '../utils/enrollment': {
-      enrollStudentInMatchingSubjects: async () => {}
+      enrollStudentInMatchingSubjects: async () => {},
+      withEnrollmentLock: async (client, work) => work(client)
     },
     '../utils/logger': {
       error: () => {}
@@ -5539,20 +5577,21 @@ test('publishMarks publishes marks for an admin-selected scope and returns count
           countCalls.push(payload)
           return 2
         },
-        updateMany: async (payload) => {
+        // The students told are read from the rows the update changed.
+        updateManyAndReturn: async (payload) => {
           updateManyCalls.push(payload)
-          return { count: 2 }
+          return [
+            { studentId: 'student-1', subjectId: 'subject-1' },
+            { studentId: 'student-2', subjectId: 'subject-1' }
+          ]
         },
-        findMany: async () => ([
-          {
-            student: { userId: 'user-student-1' },
-            subject: { name: 'Database Systems' }
-          },
-          {
-            student: { userId: 'user-student-2' },
-            subject: { name: 'Database Systems' }
-          }
-        ])
+        findMany: async () => { throw new Error('recipients come from the update, not a separate read') }
+      },
+      student: {
+        findMany: async ({ where }) => where.id.in.map((id) => ({ userId: `user-${id}` }))
+      },
+      subject: {
+        findMany: async () => [{ name: 'Database Systems' }]
       }
   }
   db.$transaction = async (work) => work(db)
@@ -5591,6 +5630,8 @@ test('publishMarks publishes marks for an admin-selected scope and returns count
   assert.equal(updateManyCalls[0].where.isPublished, false)
   const publishedAt = updateManyCalls[0].data.publishedAt.toISOString()
   assert.equal(notified[0].dedupeKeyFactory('user-student-1'), `marks-published:user-student-1:MIDTERM:subject-1:${publishedAt}`)
+  assert.deepEqual(notified[0].userIds, ['user-student-1', 'user-student-2'])
+  assert.match(notified[0].message, /Database Systems/)
 })
 
 test('deleteMarks blocks coordinators from deleting marks outside their department', async () => {
@@ -6737,7 +6778,12 @@ test('submitStudentIntake sanitizes profile fields before persisting the applica
 
   assert.equal(res.statusCode, 200)
   assert.equal(upsertCalls.length, 1)
-  const { dateOfBirth, ...createPayload } = upsertCalls[0].data
+  const { dateOfBirth, emailConfirmedAt, pendingRevision, pendingRevisionTokenHash, pendingRevisionExpiresAt, ...createPayload } = upsertCalls[0].data
+  // A first application waits for the email owner to confirm it.
+  assert.equal(emailConfirmedAt, null)
+  assert.equal(pendingRevision.fullName, 'Arman Dev')
+  assert.ok(pendingRevisionTokenHash)
+  assert.ok(pendingRevisionExpiresAt instanceof Date)
   assert.ok(dateOfBirth instanceof Date)
   assert.equal(dateOfBirth.toISOString(), '2005-01-01T00:00:00.000Z')
   assert.deepEqual(createPayload, {
@@ -7007,9 +7053,10 @@ test('a coordinator reordering the departments of an instructor outside them kee
   const primaryWrites = []
   const membershipWrites = []
   const tx = {
+    $queryRaw: async () => [{ id: 'i', department: 'EE' }],
     instructor: { update: async (payload) => { primaryWrites.push(payload.data.department); return { id: 'i' } } },
     instructorDepartmentMembership: {
-      findMany: async () => [],
+      findMany: async () => [{ department: { name: 'EE' } }, { department: { name: 'CS' } }],
       deleteMany: async () => ({ count: 0 }),
       createMany: async (payload) => { membershipWrites.push(payload) },
       create: async (payload) => { membershipWrites.push(payload) }
@@ -7039,6 +7086,44 @@ test('a coordinator reordering the departments of an instructor outside them kee
 
   assert.equal(res.statusCode, 200)
   assert.deepEqual(primaryWrites, ['EE'])
+})
+
+test("a coordinator's department change is refused when an administrator changed them meanwhile", async () => {
+  const writes = []
+  const tx = {
+    // An administrator made CS the primary department after this request read EE.
+    $queryRaw: async () => [{ id: 'i', department: 'CS' }],
+    instructor: { update: async (payload) => { writes.push(payload); return { id: 'i' } } },
+    instructorDepartmentMembership: {
+      findMany: async () => [{ department: { name: 'EE' } }, { department: { name: 'CS' } }],
+      deleteMany: async (payload) => { writes.push(payload); return { count: 0 } },
+      create: async (payload) => { writes.push(payload) }
+    }
+  }
+  const updateUser = loadUpdateUserWith({
+    user: {
+      findFirst: async () => ({
+        id: 'instructor-user',
+        role: 'INSTRUCTOR',
+        student: null,
+        coordinator: null,
+        instructor: { department: 'EE', departmentMemberships: [{ department: { name: 'EE' } }, { department: { name: 'CS' } }] }
+      }),
+      update: async (payload) => { writes.push(payload); return payload }
+    },
+    department: { findMany: async () => [{ name: 'CS' }, { name: 'EE' }], findFirst: async ({ where } = {}) => ({ name: where?.name?.equals || where?.name || 'CS' }) },
+    $transaction: async (callback) => callback(tx)
+  })
+  const res = createResponse()
+  await updateUser({
+    params: { id: 'instructor-user' },
+    body: { departments: ['CS', 'EE'] },
+    user: { id: 'coord-user', role: 'COORDINATOR' },
+    coordinator: { department: 'CS' }
+  }, res)
+
+  assert.equal(res.statusCode, 409)
+  assert.deepEqual(writes, [])
 })
 
 test('a coordinator passes the department check when suspending their own gatekeeper', async () => {

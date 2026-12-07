@@ -98,15 +98,36 @@ const getRedis = async () => {
 }
 
 /**
- * @param {string} email
- * @param {{ windowMs?: number }} [options]
+ * Whether a counter's failures all predate `notBefore`. A counter's window
+ * starts at its first failure and starts again at the lockout, so it began
+ * `windowMs - ttlMs` ago.
+ * @param {number} ttlMs
+ * @param {number} windowMs
+ * @param {Date | null | undefined} notBefore
  */
-const getLoginFailures = async (email, { windowMs = DEFAULT_WINDOW_MS } = {}) => {
+const startedBefore = (ttlMs, windowMs, notBefore) => (
+  Boolean(notBefore) && Date.now() - (windowMs - ttlMs) < /** @type {Date} */ (notBefore).getTime()
+)
+
+/**
+ * The failures counted for an email. With `notBefore` (when the account's
+ * password last changed), a counter that started before it is set aside and
+ * cleared: those failures were against the old password. A reset clears the
+ * counter itself, but if Redis was down or refused the deletion, the counter
+ * would otherwise come back with Redis and lock out the new password.
+ * @param {string} email
+ * @param {{ windowMs?: number, notBefore?: Date | null }} [options]
+ */
+const getLoginFailures = async (email, { windowMs = DEFAULT_WINDOW_MS, notBefore = null } = {}) => {
   const key = getKey(email)
   const redis = await getRedis()
   if (redis) {
     try {
       const { count, ttl } = await runScript(redis, READ_FAILURES_SCRIPT, key, [String(windowMs)])
+      if (count > 0 && startedBefore(ttl, windowMs, notBefore)) {
+        await clearLoginFailures(email)
+        return toState(0, 0)
+      }
       return toState(count, ttl)
     } catch (error) {
       logger.warn('Login failure counter read failed', { message: errorInfo(error).message })
@@ -114,6 +135,10 @@ const getLoginFailures = async (email, { windowMs = DEFAULT_WINDOW_MS } = {}) =>
   }
 
   const entry = readMemory(key)
+  if (entry && startedBefore(entry.expiresAt - Date.now(), windowMs, notBefore)) {
+    memoryCounters.delete(key)
+    return toState(0, 0)
+  }
   return entry ? toState(entry.count, entry.expiresAt - Date.now()) : toState(0, 0)
 }
 
@@ -145,7 +170,7 @@ const recordLoginFailure = async (email, { windowMs = DEFAULT_WINDOW_MS, lockAt 
 }
 
 /** @param {string} email */
-const clearLoginFailures = async (email) => {
+async function clearLoginFailures (email) {
   const key = getKey(email)
   memoryCounters.delete(key)
   const redis = await getRedis()
@@ -157,6 +182,7 @@ const clearLoginFailures = async (email) => {
     }
   }
 }
+
 
 module.exports = {
   MAX_MEMORY_ENTRIES,

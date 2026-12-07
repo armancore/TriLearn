@@ -15,7 +15,7 @@ const { waitForMinimumDuration } = require('./auth.shared.service')
 const { ensureDepartmentExists } = require('./department.service')
 const { createEmailVerificationToken, hashEmailVerificationToken } = require('../utils/emailVerification')
 const { sendMail } = require('../utils/mailer')
-const { applicationRevisionTemplate } = require('../utils/emailTemplates')
+const { applicationRevisionTemplate, applicationConfirmTemplate } = require('../utils/emailTemplates')
 const logger = require('../utils/logger')
 const { errorInfo } = require('../utils/errorInfo')
 const { buildPublicAppLink } = require('../utils/publicUrl')
@@ -29,9 +29,12 @@ const buildApplicationRevisionUrl = (/** @type {string} */ token) => {
   return buildPublicAppLink('/student-intake/confirm', { token })
 }
 
-/** @param {{email: string, name: string, token: string, applicationId: string}} options */
-const sendApplicationRevisionEmail = async ({ email, name, token, applicationId }) => {
-  const { subject, html, text } = applicationRevisionTemplate({ name, confirmUrl: buildApplicationRevisionUrl(token) })
+/** @param {{email: string, name: string, token: string, applicationId: string, firstConfirmation?: boolean}} options */
+const sendApplicationRevisionEmail = async ({ email, name, token, applicationId, firstConfirmation = false }) => {
+  // An application not yet confirmed is asked to be confirmed; a confirmed one
+  // is asked whether new details should replace it.
+  const template = firstConfirmation ? applicationConfirmTemplate : applicationRevisionTemplate
+  const { subject, html, text } = template({ name, confirmUrl: buildApplicationRevisionUrl(token) })
   try {
     await sendMail({ to: email, subject, html, text })
   } catch (error) {
@@ -120,47 +123,68 @@ const submitStudentIntake = async (context, result = createServiceResponder()) =
       return respondGenericEligibility(result, startedAt)
     }
 
+    // Anyone can type an email address, so submitted details count only once
+    // the owner of that address confirms them from the link sent there. A
+    // first application stays unconfirmed, and cannot be made into an account,
+    // until then; new details over an existing application, pending or
+    // reviewed, replace it only once confirmed. So an application made by
+    // someone else can neither hold the address nor become the account: its
+    // owner can still put their own details in its place.
+    const revisionToken = createEmailVerificationToken()
+    const pendingRevision = {
+      ...sanitizedApplication,
+      // The department is kept by id: a rename, or a new department taking
+      // the old name before confirmation, cannot redirect the application.
+      departmentId: 'id' in department ? department.id : null,
+      dateOfBirth: dateOfBirth instanceof Date ? dateOfBirth.toISOString() : String(dateOfBirth)
+    }
+    const pendingFields = {
+      pendingRevision,
+      pendingRevisionTokenHash: revisionToken.tokenHash,
+      pendingRevisionExpiresAt: revisionToken.expiresAt
+    }
+
     if (!existingApplication) {
-      await prisma.studentApplication.create({
+      const created = await prisma.studentApplication.create({
         data: {
           ...sanitizedApplication,
           email: normalizedEmail,
           dateOfBirth,
           preferredSemester: 1,
-          preferredSection: null
-        }
+          preferredSection: null,
+          emailConfirmedAt: null,
+          ...pendingFields
+        },
+        select: { id: true }
       }).catch((/** @type {unknown} */ error) => {
         // A concurrent submission for the same email created it first.
         if (errorInfo(error).code !== 'P2002') throw error
+        return null
       })
+      if (created) {
+        await sendApplicationRevisionEmail({
+          email: normalizedEmail,
+          name: sanitizedApplication.fullName,
+          token: revisionToken.token,
+          applicationId: created.id,
+          firstConfirmation: true
+        })
+      }
       return respondGenericEligibility(result, startedAt)
     }
 
-    // Anyone can type an email address, so new details never replace an
-    // existing application directly, pending or reviewed. They wait until the
-    // owner of the application email confirms them from the link sent there.
-    // So a first application made by someone else cannot hold the address:
-    // its owner can still put their own details in its place.
-    const revisionToken = createEmailVerificationToken()
     await prisma.studentApplication.update({
       where: { id: existingApplication.id },
-      data: {
-        pendingRevision: {
-          ...sanitizedApplication,
-          // The department is kept by id: a rename, or a new department taking
-          // the old name before confirmation, cannot redirect the application.
-          departmentId: 'id' in department ? department.id : null,
-          dateOfBirth: dateOfBirth instanceof Date ? dateOfBirth.toISOString() : String(dateOfBirth)
-        },
-        pendingRevisionTokenHash: revisionToken.tokenHash,
-        pendingRevisionExpiresAt: revisionToken.expiresAt
-      }
+      data: pendingFields
     })
+    const firstConfirmation = !existingApplication.emailConfirmedAt
     await sendApplicationRevisionEmail({
       email: normalizedEmail,
-      name: existingApplication.fullName,
+      // An unconfirmed application's name is only what someone typed.
+      name: firstConfirmation ? sanitizedApplication.fullName : existingApplication.fullName,
       token: revisionToken.token,
-      applicationId: existingApplication.id
+      applicationId: existingApplication.id,
+      firstConfirmation
     })
 
     return respondGenericEligibility(result, startedAt)
@@ -242,6 +266,7 @@ const confirmStudentIntake = async (context, result = createServiceResponder()) 
         reviewedAt: null,
         reviewedBy: null,
         linkedUserId: null,
+        emailConfirmedAt: new Date(),
         ...clearRevision
       }
     })

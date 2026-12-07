@@ -60,6 +60,7 @@ const loginUserSelect = {
   profileCompleted: true,
   failedLoginAttempts: true,
   lockedUntil: true,
+  passwordChangedAt: true,
   deletedAt: true
 }
 
@@ -110,7 +111,12 @@ const login = async (context, result = createServiceResponder()) => {
   // from the per-email counter, which behaves the same whether or not the
   // email belongs to an account. The account's own counter and lockout below
   // remain the authoritative protection.
-  const failures = await getLoginFailures(email)
+  // Failures counted before the password last changed were against the old
+  // one, and do not hold back the new one.
+  const failures = await getLoginFailures(email, {
+    windowMs: LOGIN_LOCKOUT_MINUTES * 60 * 1000,
+    notBefore: user?.passwordChangedAt ?? null
+  })
   if (failures.count >= MAX_FAILED_LOGIN_ATTEMPTS) {
     await waitForMinimumDuration(startedAt, LOGIN_MIN_RESPONSE_MS)
     return result.withStatus(401, {

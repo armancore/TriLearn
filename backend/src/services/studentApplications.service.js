@@ -406,6 +406,12 @@ const createStudentFromApplication = async (context, result = createServiceRespo
     return result.withStatus(403, { message: 'You can only create students in your own department' })
   }
 
+  // Until the owner of the email confirms the application, its details are
+  // only what someone typed, and the account would go to whoever that was.
+  if (!application.emailConfirmedAt) {
+    return result.withStatus(409, { message: 'The applicant has not confirmed this application from their email yet.' })
+  }
+
   const validDepartment = await ensureDepartmentExists(normalizedDepartment)
   if (!validDepartment) {
     return result.withStatus(400, { message: 'Please select a valid department' })
@@ -499,6 +505,7 @@ const createStudentFromApplication = async (context, result = createServiceRespo
         id,
         updatedAt: application.updatedAt,
         status: { not: 'CONVERTED' },
+        emailConfirmedAt: { not: null },
         ...applicationScopeWhere(coordinatorDepartments)
       },
       data: {

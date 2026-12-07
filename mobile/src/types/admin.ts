@@ -63,6 +63,8 @@ export interface StudentApplication {
   preferredSemester: number;
   preferredSection?: string | null;
   status: ApplicationStatus;
+  /** Set once the applicant confirms from their email; only then can it become an account. */
+  emailConfirmedAt?: string | null;
   createdAt: string;
 }
 

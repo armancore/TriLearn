@@ -717,13 +717,17 @@ test('reading one timetable entry applies the same scope as the timetable list',
 test('disabling an account revokes its refresh tokens and sets a session cutoff', async () => {
   const userWrites = []
   const refreshRevocations = []
-  const { toggleUserStatus } = load('users.service', {
+  const locks = []
+  const db = {
     user: {
       findFirst: async () => ({ id: 'student-user', role: 'STUDENT', isActive: userWrites.length ? userWrites[0].data.isActive : true, student: { department: 'CS' } }),
-      updateMany: async (args) => { userWrites.push(args); return { count: 1 } }
+      updateMany: async (args) => { userWrites.push({ ...args, afterLock: locks.length > 0 }); return { count: 1 } }
     },
-    refreshToken: { updateMany: async (args) => { refreshRevocations.push(args); return { count: 2 } } }
-  }, {
+    refreshToken: { updateMany: async (args) => { refreshRevocations.push(args); return { count: 2 } } },
+    $executeRaw: async (/** @type {string[]} */ strings) => { locks.push(strings.join('')); return 1 }
+  }
+  db.$transaction = async (/** @type {(tx: any) => any} */ work) => work(db)
+  const { toggleUserStatus } = load('users.service', db, {
     '../utils/accessTokenRevocation': { revokeAllAccessTokensForUser: async () => 0 }
   })
 
@@ -731,6 +735,10 @@ test('disabling an account revokes its refresh tokens and sets a session cutoff'
 
   assert.equal(userWrites[0].data.isActive, false)
   assert.ok(userWrites[0].data.sessionsRevokedAt instanceof Date)
+  // Disabling a student is a roster change: it waits for teaching writes
+  // already past their enrollment check.
+  assert.match(locks[0], /pg_advisory_xact_lock\(hashtext\('trilearn:enrollment'\)\)/)
+  assert.equal(userWrites[0].afterLock, true)
   assert.deepEqual(refreshRevocations[0].where, { userId: 'student-user', revokedAt: null })
 })
 
@@ -1090,4 +1098,50 @@ test('a coordinator cannot decide an absence appeal once the student or coordina
   coordinatorDepartment = 'EEE'
   assert.equal((await review()).statusCode, 403)
   assert.deepEqual(claims, [])
+})
+
+test('a timetable notice queued for storage is dropped if the class changed before it is stored', async () => {
+  const { keepCurrentRoutineRecords } = require('../src/utils/routineNotificationRecords')
+  const announced = { event: 'ROUTINE_UPDATED', routineId: 'r1', subjectId: 's1', department: 'BCA', semester: 1, section: 'A', dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00', classType: 'LECTURE', note: 'Bring the lab manual' }
+  const record = (/** @type {string} */ userId, metadata = announced) => ({ userId, type: 'ROUTINE_UPDATED', title: 'Routine updated', message: 'm', metadata })
+  const queries = []
+  const client = (/** @type {Record<string, any>[]} */ rows) => ({ $queryRaw: async (/** @type {any} */ sql) => { queries.push(sql); return rows } })
+  const asNow = { id: 'r1', subjectId: 's1', department: 'BCA', semester: 1, section: 'A', dayOfWeek: 'MONDAY', startTime: '09:00', endTime: '10:00', classType: 'LECTURE', note: 'Bring the lab manual' }
+  const other = { userId: 'u9', type: 'MARKS_PUBLISHED', title: 't', message: 'm', metadata: { subjectId: 's1' } }
+
+  // Still as announced: stored. The class rows were locked for the insert.
+  assert.equal((await keepCurrentRoutineRecords([record('u1'), other], { client: client([asNow]) })).length, 2)
+  assert.match(queries[0].join(''), /FOR SHARE/)
+  // Staff withdrew the note in between: not stored, other records unaffected.
+  assert.deepEqual(await keepCurrentRoutineRecords([record('u1'), other], { client: client([{ ...asNow, note: null }]) }), [other])
+  // The class was removed: not stored.
+  assert.deepEqual(await keepCurrentRoutineRecords([record('u1')], { client: client([]) }), [])
+  // A removal notice describes a class that is gone and is kept.
+  const removal = record('u1', { ...announced, event: 'ROUTINE_DELETED', note: null })
+  assert.deepEqual(await keepCurrentRoutineRecords([removal], { client: client([]) }), [removal])
+})
+
+test('deleting a student takes the enrollment lock before removing their enrollments', async () => {
+  const steps = []
+  const db = {
+    user: {
+      findFirst: async () => ({ id: 'student-user', role: 'STUDENT', email: 'student@example.com', student: { id: 'student-1', department: 'CS' }, instructor: null, coordinator: null, gatekeeper: null }),
+      update: async () => { steps.push('user'); return {} }
+    },
+    subjectEnrollment: { deleteMany: async () => { steps.push('enrollments'); return { count: 3 } } },
+    refreshToken: { updateMany: async () => ({ count: 0 }) },
+    $executeRaw: async (/** @type {string[]} */ strings) => { steps.push(strings.join('')); return 1 }
+  }
+  db.$transaction = async (/** @type {(tx: any) => any} */ work) => work(db)
+  const { deleteUser } = load('users.service', db, {
+    '../utils/accessTokenRevocation': { revokeAllAccessTokensForUser: async () => 0 },
+    '../utils/audit': { recordAuditLog: async () => {} }
+  })
+
+  await call(deleteUser, { user: { id: 'admin', role: 'ADMIN' }, params: { id: 'student-user' } })
+
+  // An attendance or grade write already past its enrollment check holds the
+  // lock in shared mode, so it commits before the student is removed.
+  assert.match(steps[0], /pg_advisory_xact_lock\(hashtext\('trilearn:enrollment'\)\)/)
+  assert.deepEqual(steps.slice(1), ['user', 'enrollments'])
 })

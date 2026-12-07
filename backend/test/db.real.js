@@ -109,9 +109,41 @@ test('POST /api/v1/auth/student-intake persists an application in the real datab
     assert.equal(saved.email, email)
     assert.equal(saved.status, 'PENDING')
     assert.equal(saved.preferredDepartment, 'BCA')
+    // Not yet confirmed by the owner of the email, so not yet convertible.
+    assert.equal(saved.emailConfirmedAt, null)
+    assert.ok(saved.pendingRevisionTokenHash)
+
+    const token = crypto.randomBytes(32).toString('hex')
+    await prisma.studentApplication.update({
+      where: { email },
+      data: { pendingRevisionTokenHash: hashEmailVerificationToken(token) }
+    })
+    const confirmation = await agent
+      .post('/api/v1/auth/student-intake/confirm')
+      .set('Origin', trustedOrigin)
+      .set('Cookie', [`csrfToken=${csrfToken}`])
+      .set('X-CSRF-Token', csrfToken)
+      .send({ token })
+    assert.equal(confirmation.status, 200)
+
+    const confirmed = await prisma.studentApplication.findUnique({ where: { email } })
+    assert.ok(confirmed?.emailConfirmedAt instanceof Date)
+    assert.equal(confirmed?.fullName, 'DB Test Student')
+    assert.equal(confirmed?.pendingRevisionTokenHash, null)
   } finally {
     await cleanupStudentIntakeRecords(email)
   }
+})
+
+test('publishing reads the students to tell from the rows the update changed', async () => {
+  // The query shape publishMarks relies on: an update that returns the rows
+  // it changed, with the fields used to find their students.
+  const changed = await prisma.mark.updateManyAndReturn({
+    where: { id: crypto.randomUUID(), isPublished: false },
+    data: { isPublished: true, publishedAt: new Date() },
+    select: { studentId: true, subjectId: true }
+  })
+  assert.deepEqual(changed, [])
 })
 
 test('a resubmission over a reviewed application waits for email confirmation in the real database', async () => {

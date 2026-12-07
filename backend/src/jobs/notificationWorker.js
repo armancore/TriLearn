@@ -8,6 +8,7 @@ const { sendPushNotification } = require('../utils/fcm')
 const { deleteFile } = require('../utils/fileStorage')
 const { emitNotificationCreated } = require('../utils/realtime')
 const { createNoticeNotifications, getNoticeIds, keepCurrentNoticeRecords } = require('../utils/noticeNotifications')
+const { keepCurrentRoutineRecords, getRoutineMeta } = require('../utils/routineNotificationRecords')
 const {
   NOTIFICATION_QUEUE_NAME,
   AUTH_EMAIL_QUEUE_NAME,
@@ -185,11 +186,15 @@ const createNotificationRecords = async (/** @type {import("@prisma/client").Pri
     : [])
 
   // A notice may have been edited, narrowed or deleted after this job was
-  // queued: store only what still matches the notice as it is now. The check
-  // and the insert share one transaction that holds the notices, so a change
-  // cannot commit between them.
-  const createdNotifications = getNoticeIds(normalized).length
-    ? await prisma.$transaction(async (tx) => insert(tx, await keepCurrentNoticeRecords(normalized, { client: tx, lock: true })))
+  // queued, and a class moved, removed or given a different note: store only
+  // what still matches the notice or class as it is now. The check and the
+  // insert share one transaction that holds them, so a change cannot commit
+  // between them.
+  const createdNotifications = getNoticeIds(normalized).length || normalized.some(getRoutineMeta)
+    ? await prisma.$transaction(async (tx) => {
+      const current = await keepCurrentRoutineRecords(await keepCurrentNoticeRecords(normalized, { client: tx, lock: true }), { client: tx })
+      return insert(tx, current)
+    })
     : await insert(prisma, normalized)
   if (!createdNotifications.length) {
     return { count: 0 }

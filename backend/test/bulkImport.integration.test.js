@@ -823,7 +823,7 @@ test('an XLSX sheet over the row limit is measured from its XML and never loaded
   })
   assert.deepEqual(loads, ['SHEET_LIMIT_EXCEEDED'])
 
-  assert.deepEqual(measureWorksheetXml(Buffer.from('<sheetData><row r="1"><c r="A1"/><c r="AB1"/></row><row><c/></row></sheetData>')), { lastRow: 2, lastColumn: 28, cells: 3, expandedCells: 0 })
+  assert.deepEqual(measureWorksheetXml(Buffer.from('<sheetData><row r="1"><c r="A1"/><c r="AB1"/></row><row><c/></row></sheetData>')), { lastRow: 2, lastColumn: 28, cells: 3, expandedCells: 0, definedColumns: 0 })
 })
 
 test('an XLSX sheet is measured as ExcelJS reads it: any attribute form, merged ranges and validations', async () => {
@@ -859,6 +859,32 @@ test('an XLSX file whose validations would build too many cells is refused befor
     readBoundedFirstSheet({ buffer: bytes, extension: '.xlsx', maxRows: 10, maxColumns: 30, messages: { rows: 'too many rows', columns: 'too many columns' } }),
     /too many columns/
   )
+})
+
+test('an XLSX file whose column definitions run past the widest sheet is refused, and a whole-row format is read', async () => {
+  const path = require('node:path')
+  const ExcelJS = require('exceljs')
+  // eslint-disable-next-line n/no-extraneous-require
+  const JSZip = require(require.resolve('jszip', { paths: [path.dirname(require.resolve('exceljs/package.json'))] }))
+  const { readBoundedFirstSheet, measureWorksheetXml } = require('../src/utils/boundedSheet')
+  assert.equal(measureWorksheetXml(Buffer.from("<worksheet><cols><col min='3' max = '9'/></cols></worksheet>")).definedColumns, 9)
+  const messages = { rows: 'too many rows', columns: 'too many columns' }
+  const withColumns = async (/** @type {string} */ cols) => {
+    const workbook = new ExcelJS.Workbook()
+    workbook.addWorksheet('Students').addRow(['name', 'email'])
+    const zip = await JSZip.loadAsync(await workbook.xlsx.writeBuffer())
+    const sheetXml = await zip.file('xl/worksheets/sheet1.xml').async('string')
+    zip.file('xl/worksheets/sheet1.xml', sheetXml.replace(/<cols>.*?<\/cols>/, '').replace('<sheetData', `<cols>${cols}</cols><sheetData`))
+    return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' })
+  }
+  // ExcelJS would build a column object for each of two billion columns.
+  await assert.rejects(
+    readBoundedFirstSheet({ buffer: await withColumns('<col min="1" max="2000000000" width="9"/>'), extension: '.xlsx', maxRows: 10, maxColumns: 30, messages }),
+    /too many columns/
+  )
+  // Formatting every column of a row, as spreadsheet apps do, stays readable.
+  const sheet = await readBoundedFirstSheet({ buffer: await withColumns('<col min="1" max="16384" width="9"/>'), extension: '.xlsx', maxRows: 10, maxColumns: 30, messages })
+  assert.equal(sheet?.getRow(1).getCell(1).value, 'name')
 })
 
 test('a CSV longer than the row limit is refused, and one at the limit is read whole', async () => {

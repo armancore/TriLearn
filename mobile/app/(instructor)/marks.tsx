@@ -134,8 +134,21 @@ export default function InstructorMarksScreen() {
     return '';
   }, [existingMarksMap, marksByStudent, parsedTotalMarks, selectedSubject, studentsQuery.data?.students, totalMarksValid]);
 
+  // After a failed save, part of it may be stored already. Saving again is
+  // held until the stored marks are reloaded, so nothing already saved is sent
+  // a second time as a new mark (which the server refuses as a duplicate).
+  const [reloadBeforeSave, setReloadBeforeSave] = useState(false);
+  const reloadStoredMarks = useCallback(async () => {
+    const reloaded = await marksQuery.refetch();
+    if (!reloaded.isError) setReloadBeforeSave(false);
+  }, [marksQuery]);
+  const saveBlocked = reloadBeforeSave || marksQuery.isFetching;
+
   const saveMutation = useMutation({
     mutationFn: async () => {
+      if (saveBlocked) {
+        throw new Error('Reloading the saved marks. Try again in a moment.');
+      }
       const error = validateEntries();
       if (error) {
         throw new Error(error);
@@ -174,7 +187,9 @@ export default function InstructorMarksScreen() {
       // Part of the save may have gone through (new marks are created before
       // edits are sent). Reload what is stored: what was saved then shows as
       // stored, and the edits still outstanding stay in the form to retry.
-      void marksQuery.refetch();
+      // Saving stays off until that reload succeeds.
+      setReloadBeforeSave(true);
+      void reloadStoredMarks();
     },
     onSuccess: async (saved) => {
       if (!saved) {
@@ -190,11 +205,11 @@ export default function InstructorMarksScreen() {
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await Promise.all([subjectsQuery.refetch(), studentsQuery.refetch(), marksQuery.refetch()]);
+      await Promise.all([subjectsQuery.refetch(), studentsQuery.refetch(), reloadStoredMarks()]);
     } finally {
       setRefreshing(false);
     }
-  }, [marksQuery, studentsQuery, subjectsQuery]);
+  }, [reloadStoredMarks, studentsQuery, subjectsQuery]);
 
   const isLoading = subjectsQuery.isLoading || studentsQuery.isLoading || marksQuery.isLoading;
   const enteredCount = Object.values(marksByStudent).filter((value) => value.length > 0).length;
@@ -213,7 +228,7 @@ export default function InstructorMarksScreen() {
         <>
           <Button
             accessibilityHint={`Saves marks for ${enteredCount} students`}
-            disabled={isOffline || !totalMarksValid}
+            disabled={isOffline || !totalMarksValid || saveBlocked}
             icon="save-outline"
             label="Save all marks"
             loading={saveMutation.isPending}
@@ -222,6 +237,10 @@ export default function InstructorMarksScreen() {
           {isOffline ? (
             <Text center style={{ marginTop: 8 }} tone="warning" variant="caption">
               Saving is unavailable while offline.
+            </Text>
+          ) : reloadBeforeSave && !marksQuery.isFetching ? (
+            <Text center style={{ marginTop: 8 }} tone="warning" variant="caption">
+              Could not reload the saved marks. Pull down to refresh before saving again.
             </Text>
           ) : null}
         </>

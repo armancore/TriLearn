@@ -1,6 +1,6 @@
-import { useMutation, useQuery } from '@tanstack/react-query';
-import { useCallback, useState } from 'react';
-import { FlatList, RefreshControl, View } from 'react-native';
+import { useInfiniteQuery, useMutation } from '@tanstack/react-query';
+import { useCallback, useMemo, useState } from 'react';
+import { ActivityIndicator, FlatList, RefreshControl, View } from 'react-native';
 
 import {
   Button,
@@ -45,15 +45,25 @@ export default function AdminApplicationsScreen() {
   // The roll number is assigned by the server, so the form has no field for it.
   const [form, setForm] = useState({ department: '', semester: '', section: '' });
 
-  const query = useQuery({
+  // Read a page at a time as the list scrolls, so every converted account,
+  // however old, can still be found and sent its sign-in details again.
+  const query = useInfiniteQuery({
     queryKey: ['admin', 'applications', list],
-    queryFn: async () =>
+    queryFn: async ({ pageParam }) =>
       (
         await api.get<StudentApplicationsResponse>('/admin/student-applications', {
-          params: { status: list, page: 1, limit: 50 },
+          params: { status: list, page: pageParam, limit: 50 },
         })
       ).data,
+    initialPageParam: 1,
+    getNextPageParam: (lastPage) =>
+      lastPage.page * lastPage.limit < lastPage.total ? lastPage.page + 1 : undefined,
   });
+  const applications = useMemo(
+    () => query.data?.pages.flatMap((page) => page.applications) ?? [],
+    [query.data?.pages],
+  );
+  const total = query.data?.pages[0]?.total;
 
   const resendMutation = useMutation({
     mutationFn: async (id: string) =>
@@ -133,7 +143,7 @@ export default function AdminApplicationsScreen() {
       <Screen
         header={{
           title: 'Applications',
-          subtitle: query.data ? `${query.data.total} ${list === 'PENDING' ? 'pending' : 'converted'}` : 'Student intake requests.',
+          subtitle: total !== undefined ? `${total} ${list === 'PENDING' ? 'pending' : 'converted'}` : 'Student intake requests.',
           showBack: false,
         }}
         padded={false}
@@ -147,7 +157,20 @@ export default function AdminApplicationsScreen() {
             paddingBottom: 32,
             flexGrow: 1,
           }}
-          data={query.data?.applications ?? []}
+          data={applications}
+          ListFooterComponent={
+            query.isFetchingNextPage ? (
+              <View accessibilityLabel="Loading more applications" style={{ paddingVertical: 20 }}>
+                <ActivityIndicator color={colors.primaryText} />
+              </View>
+            ) : null
+          }
+          onEndReached={() => {
+            if (query.hasNextPage && !query.isFetchingNextPage) {
+              void query.fetchNextPage();
+            }
+          }}
+          onEndReachedThreshold={0.4}
           ListHeaderComponent={
             <FilterChips
               formatLabel={(option) => (option === 'PENDING' ? 'Pending' : 'Converted')}
@@ -198,6 +221,7 @@ export default function AdminApplicationsScreen() {
 
               <Text style={{ marginTop: 12 }} tone="subtle" variant="caption">
                 Applied {formatDate(item.createdAt)}
+                {item.status !== 'CONVERTED' && !item.emailConfirmedAt ? ' · Email not confirmed yet' : ''}
               </Text>
 
               {item.status === 'CONVERTED' ? (
@@ -227,8 +251,13 @@ export default function AdminApplicationsScreen() {
                 </View>
                 <View style={{ flex: 1 }}>
                   <Button
-                    accessibilityHint={`Opens the account form for ${item.fullName}`}
+                    accessibilityHint={
+                      item.emailConfirmedAt
+                        ? `Opens the account form for ${item.fullName}`
+                        : 'Available once the applicant confirms the application from their email'
+                    }
                     accessibilityLabel={`Create account for ${item.fullName}`}
+                    disabled={!item.emailConfirmedAt}
                     label="Create account"
                     onPress={() => openCreate(item)}
                     size="sm"
