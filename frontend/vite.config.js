@@ -24,7 +24,9 @@ export default defineConfig(() => ({
   test: {
     environment: 'jsdom',
     include: ['test/**/*.test.{js,jsx}'],
-    setupFiles: './test/setup.js'
+    setupFiles: './test/setup.js',
+    // Node 25+ has its own global localStorage that hides jsdom's in tests
+    execArgv: ['--no-webstorage']
   },
   build: {
     sourcemap: 'hidden',
